@@ -2373,33 +2373,38 @@ async function handleArtStudioApi(req, res) {
         "[/Kindle Scribe Art Studio]"
       );
 
-      let result;
-      if (useDirectHermesApi) {
-        result = await callChat({
-          endpoint: hermesEndpoint,
-          model: defaultTextModel,
-          token: hermesToken,
-          sessionKey: `kindle-art-${session.id}`,
-          text: lines.join("\n"),
-          imageDataUrl: hasSketch ? body.sketchDataUrl : "",
-          mode: hasSketch ? "vision" : "text"
-        });
-      } else {
-        const verifiedOwner = await verifyKindleAdapterIdentity();
-        result = await callKindleChannel({
-          text: lines.join("\n"),
-          chatId: session.channelThreadId,
-          verifiedOwner
-        });
-      }
+      const result = await callActiveAgentPrompt({
+        req,
+        agentHost: body.agentHost,
+        promptText: lines.join("\n"),
+        imageDataUrl: hasSketch ? body.sketchDataUrl : "",
+        sessionKey: `kindle-art-${session.id}`,
+        maxTokens: 2048
+      });
 
-      const { paths: mediaPaths, cleanText } = extractMediaPaths(result.text || "");
+      const { paths: mediaPaths, dataUrls: mediaDataUrls, urls: mediaUrls, cleanText } = extractMediaPaths(result.text || "");
       let imageChanged = false;
       let artwork = artStudioStore.currentEntry() ? artStudioStore.snapshot().artwork : null;
 
       if (artwork && artwork.revision !== beforeRevision) {
         imageChanged = true;
-      } else if (mediaPaths.length > 0) {
+      } else if (mediaDataUrls.length > 0) {
+        for (let i = mediaDataUrls.length - 1; i >= 0; i -= 1) {
+          try {
+            const committed = await artStudioStore.importArtworkDataUrl(mediaDataUrls[i], {
+              title: prompt || session.title,
+              prompt,
+              sessionId: session.id
+            });
+            artwork = committed.entry;
+            imageChanged = true;
+            break;
+          } catch {
+            /* try earlier data URL */
+          }
+        }
+      }
+      if (!imageChanged && mediaPaths.length > 0) {
         for (let i = mediaPaths.length - 1; i >= 0; i -= 1) {
           try {
             const committed = await artStudioStore.importArtworkFile(mediaPaths[i], {
@@ -2415,8 +2420,24 @@ async function handleArtStudioApi(req, res) {
           }
         }
       }
+      if (!imageChanged && mediaUrls.length > 0) {
+        for (let i = mediaUrls.length - 1; i >= 0; i -= 1) {
+          try {
+            const committed = await artStudioStore.importArtworkUrl(mediaUrls[i], {
+              title: prompt || session.title,
+              prompt,
+              sessionId: session.id
+            });
+            artwork = committed.entry;
+            imageChanged = true;
+            break;
+          } catch {
+            /* try earlier URL */
+          }
+        }
+      }
 
-      const replyText = cleanText || (imageChanged ? "Your artwork is ready on the canvas." : (result.text || ""));
+      const replyText = cleanText || (imageChanged ? "Your artwork is ready on the canvas." : (result.text || "").slice(0, 800));
       if (isNewSession) sessions.unshift(session);
       const now = new Date().toISOString();
       session.messages.push({

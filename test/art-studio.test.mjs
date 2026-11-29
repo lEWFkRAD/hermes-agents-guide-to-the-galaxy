@@ -13,11 +13,17 @@ const SAMPLE_PNG = Buffer.from(
 );
 const SAMPLE_PNG_DATA_URL = `data:image/png;base64,${SAMPLE_PNG.toString("base64")}`;
 
-test("extractMediaPaths separates MEDIA lines from human caption text", () => {
+test("extractMediaPaths separates MEDIA lines and inline Markdown data URLs from caption text", () => {
   const raw = "Here is your ink-wash castle!\nMEDIA:/tmp/out/castle_01.png\nLet me know what to tweak.";
   const parsed = extractMediaPaths(raw);
   assert.deepEqual(parsed.paths, ["/tmp/out/castle_01.png"]);
   assert.equal(parsed.cleanText, "Here is your ink-wash castle!\nLet me know what to tweak.");
+
+  const inline = `Done!\n![image](${SAMPLE_PNG_DATA_URL})\nLooks crisp.`;
+  const parsedInline = extractMediaPaths(inline);
+  assert.equal(parsedInline.dataUrls.length, 1);
+  assert.equal(parsedInline.dataUrls[0], SAMPLE_PNG_DATA_URL);
+  assert.equal(parsedInline.cleanText, "Done!\n\nLooks crisp.");
 });
 
 test("decodeImageDataUrl validates real image headers and rejects bogus payloads", () => {

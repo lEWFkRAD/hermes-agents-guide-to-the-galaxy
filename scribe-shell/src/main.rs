@@ -287,6 +287,27 @@ fn main() {
             .unwrap_or("/mnt/us/hermes-shell/config.json"),
     );
 
+    // Strict single-instance guard (flock) so launcher loops or restarts can NEVER run two shells
+    // reading /dev/input/* simultaneously and sending duplicate requests!
+    let _instance_lock = {
+        use std::os::unix::io::AsRawFd;
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open("/tmp/hermes-shell.lock")
+        {
+            Ok(file) => {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 {
+                    eprintln!("hermes-shell: another instance is already running, exiting cleanly");
+                    std::process::exit(0);
+                }
+                Some(file)
+            }
+            Err(_) => None,
+        }
+    };
+
     let cfg = ShellConfig::load_or_import(&cfg_path);
     let mut display = match Display::open_hardware() {
         Ok(d) => d,

@@ -264,6 +264,14 @@ enum BtnAction {
     RebootKindle,
 }
 
+pub struct ToastState {
+    pub full_text: String,
+    pub char_offset: usize,
+    pub last_step: Instant,
+    pub created_at: Instant,
+    pub finished_at: Option<Instant>,
+}
+
 struct PendingPaperJob {
     rx: Receiver<Result<SendReply, String>>,
     started: Instant,
@@ -287,7 +295,8 @@ pub struct App {
     pub exit_action: ExitAction,
 
     pub bridge_status: String,
-    pub toast: Option<(String, Instant)>,
+    pub toast: Option<ToastState>,
+    last_tap_at: Option<Instant>,
 
     // Hardware sleep & executive PIN lock state
     pub sleeping: bool,
@@ -421,6 +430,7 @@ impl App {
             exit_action: ExitAction::None,
             bridge_status,
             toast: None,
+            last_tap_at: None,
             sleeping: false,
             saved_frontlight: (0, 0),
             pin_entry: String::new(),
@@ -493,7 +503,22 @@ impl App {
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        let collapsed: String = msg
+            .into()
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let trimmed: String = collapsed.chars().take(650).collect();
+        let now = Instant::now();
+        self.toast = Some(ToastState {
+            full_text: trimmed,
+            char_offset: 0,
+            last_step: now,
+            created_at: now,
+            finished_at: None,
+        });
     }
 
     pub fn status_json(&self) -> String {
@@ -694,27 +719,48 @@ impl App {
             self.draw_host_dropdown(&mut display.canvas, w, h);
         } else if let Some((ref mut kb, _)) = self.keyboard {
             kb.draw(&mut display.canvas, &self.fonts);
-        } else if let Some((ref msg, ts)) = self.toast {
-            if ts.elapsed().as_secs() < 5 {
-                let tw = (w - 160).min(1200);
-                let tr = Rect::new((w - tw) / 2, h - 148, tw, 84);
-                display.canvas.fill_rounded_rect(tr, 16, BLACK, None);
-                self.fonts.draw_centered(
-                    &mut display.canvas,
-                    tr.x + tr.w / 2,
-                    tr.y + tr.h / 2,
-                    msg,
-                    28.0,
-                    true,
-                    WHITE,
-                    Some(tr.w - 48),
-                );
-            } else {
-                self.toast = None;
-            }
+        } else if self.toast.is_some() {
+            self.paint_toast_box(&mut display.canvas, w, h);
         }
 
         display.flush_full(waveform);
+    }
+
+    fn toast_box_rect(w: i32, h: i32) -> Rect {
+        let tw = (w - 160).min(1260);
+        Rect::new((w - tw) / 2, h - 148, tw, 84)
+    }
+
+    fn paint_toast_box(&self, canvas: &mut Canvas, w: i32, h: i32) {
+        let Some(ref t) = self.toast else { return };
+        let tr = Self::toast_box_rect(w, h);
+        canvas.fill_rounded_rect(tr, 16, BLACK, None);
+        let chars: Vec<char> = t.full_text.chars().collect();
+        let window_chars = 66usize;
+        let slice_str: String = if chars.len() <= window_chars {
+            t.full_text.clone()
+        } else {
+            let start = t.char_offset.min(chars.len().saturating_sub(window_chars));
+            let end = (start + window_chars).min(chars.len());
+            let mut s: String = chars[start..end].iter().collect();
+            if start > 0 {
+                s = format!("…{}", s.trim_start());
+            }
+            if end < chars.len() {
+                s = format!("{}…", s.trim_end());
+            }
+            s
+        };
+        self.fonts.draw_centered(
+            canvas,
+            tr.x + tr.w / 2,
+            tr.y + tr.h / 2,
+            &slice_str,
+            28.0,
+            true,
+            WHITE,
+            Some(tr.w - 44),
+        );
     }
 
     fn terminal_strip_rect(w: i32, h: i32) -> Rect {
@@ -792,6 +838,50 @@ impl App {
             let h = display.height();
             self.paint_terminal_status_strip(&mut display.canvas, w, h);
             display.flush(Self::terminal_strip_rect(w, h), Waveform::Du);
+        }
+
+        // Smoothly scroll long responses inside the black bottom toast box instead of truncating statically!
+        let mut toast_needs_redraw = false;
+        let mut toast_expired = false;
+        if self.keyboard.is_none() && !self.host_dropdown_open {
+            if let Some(ref mut t) = self.toast {
+                let total_chars = t.full_text.chars().count();
+                let window_chars = 66usize;
+                if total_chars <= window_chars {
+                    if t.created_at.elapsed().as_secs() >= 5 {
+                        toast_expired = true;
+                    }
+                } else {
+                    let max_offset = total_chars.saturating_sub(window_chars);
+                    if t.char_offset < max_offset {
+                        // Brief 1.1s pause at start so user reads the opening words, then scroll ~14 chars every 620ms
+                        let wait_ms = if t.char_offset == 0 { 1100 } else { 620 };
+                        if t.last_step.elapsed().as_millis() >= wait_ms {
+                            t.last_step = Instant::now();
+                            t.char_offset = (t.char_offset + 14).min(max_offset);
+                            if t.char_offset >= max_offset {
+                                t.finished_at = Some(Instant::now());
+                            }
+                            toast_needs_redraw = true;
+                        }
+                    } else if let Some(fin) = t.finished_at {
+                        if fin.elapsed().as_secs() >= 4 {
+                            toast_expired = true;
+                        }
+                    } else {
+                        t.finished_at = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        if toast_expired {
+            self.toast = None;
+            self.render(display, Waveform::Du);
+        } else if toast_needs_redraw {
+            let w = display.width();
+            let h = display.height();
+            self.paint_toast_box(&mut display.canvas, w, h);
+            display.flush(Self::toast_box_rect(w, h), Waveform::Du);
         }
 
         if let Some((res, job)) = finished {
@@ -3210,6 +3300,24 @@ impl App {
     }
 
     fn handle_tap(&mut self, x: i32, y: i32, display: &mut Display) {
+        // 320ms hardware tap debounce prevents accidental double-fires & duplicate sends!
+        if let Some(prev) = self.last_tap_at {
+            if prev.elapsed().as_millis() < 320 {
+                return;
+            }
+        }
+        self.last_tap_at = Some(Instant::now());
+
+        // Tapping directly on the black bottom toast box dismisses it immediately
+        if self.toast.is_some() && self.keyboard.is_none() && !self.host_dropdown_open {
+            let tr = Self::toast_box_rect(display.width(), display.height());
+            if tr.contains(x, y) {
+                self.toast = None;
+                self.render(display, Waveform::Du);
+                return;
+            }
+        }
+
         let hit = self.buttons.iter().find(|b| b.rect.contains(x, y)).map(|b| b.action.clone());
         let Some(action) = hit else { return };
 
@@ -4567,7 +4675,11 @@ impl App {
                         }
                     }
                 }
-                let summary: String = resp.reply.lines().next().unwrap_or("Edition updated.").chars().take(72).collect();
+                let summary = if resp.reply.trim().is_empty() {
+                    "Edition updated.".to_string()
+                } else {
+                    resp.reply.trim().to_string()
+                };
                 self.set_toast(summary);
                 self.render(display, Waveform::Gc16Full);
             }
@@ -4653,8 +4765,8 @@ impl App {
                 if let Some(wb) = resp.workbook {
                     self.workbook = Some(wb);
                 }
-                let summary: String = if !resp.reply.trim().is_empty() {
-                    resp.reply.lines().next().unwrap_or("Sheet updated.").chars().take(72).collect()
+                let summary = if !resp.reply.trim().is_empty() {
+                    resp.reply.trim().to_string()
                 } else {
                     format!("Applied {} spreadsheet edits.", resp.applied)
                 };
@@ -4774,21 +4886,21 @@ impl App {
                 // Stay right on the Builder canvas and live-update the rendered HTML!
                 if reply.page_changed {
                     self.sync_builder_render_and_source(display);
-                    let summary: String = reply.text.lines().next().unwrap_or("HTML page updated!").chars().take(68).collect();
-                    self.set_toast(if summary.trim().is_empty() {
+                    let summary = if reply.text.trim().is_empty() {
                         "HTML page updated!".to_string()
                     } else {
-                        summary
-                    });
+                        reply.text.trim().to_string()
+                    };
+                    self.set_toast(summary);
                     self.screen = Screen::Builder;
                     self.render(display, Waveform::Gc16Full);
                 } else {
-                    let summary: String = reply.text.chars().take(72).collect();
-                    self.set_toast(if summary.trim().is_empty() {
+                    let summary = if reply.text.trim().is_empty() {
                         "Hermes replied (HTML unchanged).".to_string()
                     } else {
-                        summary
-                    });
+                        reply.text.trim().to_string()
+                    };
+                    self.set_toast(summary);
                     self.screen = Screen::Builder;
                     self.render(display, Waveform::Gl16);
                 }
@@ -5094,7 +5206,7 @@ impl App {
                                 self.art_strokes.clear();
                                 self.store.save_strokes("art", &self.art_strokes);
                                 if !resp.text.is_empty() {
-                                    self.set_toast(resp.text.chars().take(72).collect::<String>());
+                                    self.set_toast(resp.text.clone());
                                 }
                                 self.render(display, Waveform::Gc16Full);
                                 return;
