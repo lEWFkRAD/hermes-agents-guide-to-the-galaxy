@@ -51,12 +51,63 @@ pub struct BrushSpec {
     pub color: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CanvasView {
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for CanvasView {
+    fn default() -> Self {
+        Self { zoom: 1.0, pan_x: 0.0, pan_y: 0.0 }
+    }
+}
+
+impl CanvasView {
+    pub fn reset(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+    }
+
+    pub fn screen_to_world(&self, crect: Rect, sx: i32, sy: i32) -> (i32, i32) {
+        let wx = (self.pan_x + (sx - crect.x) as f32 / self.zoom).round() as i32;
+        let wy = (self.pan_y + (sy - crect.y) as f32 / self.zoom).round() as i32;
+        (wx, wy)
+    }
+
+    pub fn world_to_screen(&self, crect: Rect, wx: i32, wy: i32) -> (i32, i32) {
+        let sx = crect.x + ((wx as f32 - self.pan_x) * self.zoom).round() as i32;
+        let sy = crect.y + ((wy as f32 - self.pan_y) * self.zoom).round() as i32;
+        (sx, sy)
+    }
+
+    pub fn zoom_by(&mut self, crect: Rect, factor: f32) {
+        let old_zoom = self.zoom;
+        let new_zoom = (old_zoom * factor).clamp(0.5, 3.0);
+        if (new_zoom - old_zoom).abs() < 0.01 {
+            return;
+        }
+        let cx_world = self.pan_x + (crect.w as f32 * 0.5) / old_zoom;
+        let cy_world = self.pan_y + (crect.h as f32 * 0.5) / old_zoom;
+        self.zoom = new_zoom;
+        self.pan_x = (cx_world - (crect.w as f32 * 0.5) / new_zoom).clamp(-1200.0, 3200.0);
+        self.pan_y = (cy_world - (crect.h as f32 * 0.5) / new_zoom).clamp(-600.0, 9000.0);
+    }
+
+    pub fn pan_by_screen(&mut self, dx: i32, dy: i32) {
+        self.pan_x = (self.pan_x - dx as f32 / self.zoom).clamp(-1200.0, 3200.0);
+        self.pan_y = (self.pan_y - dy as f32 / self.zoom).clamp(-600.0, 9000.0);
+    }
+}
+
 pub const ART_BRUSHES: [BrushSpec; 5] = [
-    BrushSpec { label: "Fine", base_size: 3, color: BLACK },
-    BrushSpec { label: "Med", base_size: 7, color: BLACK },
-    BrushSpec { label: "Bold", base_size: 15, color: BLACK },
-    BrushSpec { label: "Shade", base_size: 22, color: MID_GRAY },
-    BrushSpec { label: "White", base_size: 14, color: WHITE },
+    BrushSpec { label: "Fine", base_size: 5, color: BLACK },
+    BrushSpec { label: "Med", base_size: 10, color: BLACK },
+    BrushSpec { label: "Bold", base_size: 18, color: BLACK },
+    BrushSpec { label: "Shade", base_size: 26, color: MID_GRAY },
+    BrushSpec { label: "White", base_size: 18, color: WHITE },
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +185,10 @@ enum BtnAction {
     OpenOutbox,
     SyncOutbox,
     DeleteOutbox(String),
+    // Canvas Viewport Zoom & Pan
+    ViewZoomOut,
+    ViewZoomReset,
+    ViewZoomIn,
     // Settings & Hardware
     ToggleHost,
     ToggleAirGap,
@@ -176,8 +231,10 @@ pub struct App {
     pub paper_strokes: Vec<Stroke>,
     pub paper_sent_count: usize,
     pub paper_reply: Option<PaperReply>,
+    pub paper_view: CanvasView,
     active_paper_stroke: Option<Stroke>,
     pending_pen_dirty: Option<Rect>,
+    drafts_dirty_at: Option<Instant>,
 
     // Dedicated HTML Builder state (separate from Paper!)
     pub live_title: String,
@@ -185,6 +242,7 @@ pub struct App {
     pub live_image: Option<Canvas>,
     pub live_html_source: String,
     pub builder_strokes: Vec<Stroke>,
+    pub builder_view: CanvasView,
     active_builder_stroke: Option<Stroke>,
     pub builder_pages: Vec<BuilderPageSummary>,
     pub builder_active_page_id: Option<String>,
@@ -250,13 +308,16 @@ impl App {
             paper_sent_count: if paper_reply.is_some() { paper_strokes.len() } else { 0 },
             paper_strokes,
             paper_reply,
+            paper_view: CanvasView::default(),
             active_paper_stroke: None,
             pending_pen_dirty: None,
+            drafts_dirty_at: None,
             live_title,
             live_revision,
             live_image,
             live_html_source,
             builder_strokes,
+            builder_view: CanvasView::default(),
             active_builder_stroke: None,
             builder_pages: Vec::new(),
             builder_active_page_id: None,
@@ -324,6 +385,7 @@ impl App {
     }
 
     pub fn enter_sleep(&mut self, display: &mut Display) {
+        self.flush_all_drafts();
         self.saved_frontlight = read_frontlight();
         write_frontlight(0, 0);
         self.sleeping = true;
@@ -727,17 +789,38 @@ impl App {
 
         let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
         self.canvas_rect = crect;
-        self.paint_paper_canvas(canvas, crect);
+        let view = self.paper_view;
+        self.paint_paper_canvas(canvas, crect, view);
         self.draw_paper_inline_reply(canvas, crect);
+        self.draw_zoom_pill(canvas, crect, view);
     }
 
-    fn paint_paper_canvas(&self, canvas: &mut Canvas, crect: Rect) {
+    fn draw_zoom_pill(&mut self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
+        let py = crect.y + crect.h - 92;
+        let out_r = Rect::new(28, py, 82, 68);
+        let pct_r = Rect::new(118, py, 136, 68);
+        let in_r = Rect::new(262, py, 82, 68);
+        let pct_lbl = format!("{}%", (view.zoom * 100.0).round() as i32);
+        let moved = (view.zoom - 1.0).abs() > 0.02 || view.pan_x.abs() > 8.0 || view.pan_y.abs() > 8.0;
+        self.draw_button(canvas, out_r, "-", false, BtnAction::ViewZoomOut);
+        self.draw_button(canvas, pct_r, &pct_lbl, moved, BtnAction::ViewZoomReset);
+        self.draw_button(canvas, in_r, "+", false, BtnAction::ViewZoomIn);
+    }
+
+    fn paint_paper_canvas(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
         canvas.fill_rect(crect, WHITE);
         if self.cfg.ruled_paper {
-            let mut y = crect.y + 110;
-            while y < crect.y + crect.h - 40 {
-                canvas.fill_rect(Rect::new(56, y, crect.w - 112, 2), RULE_GRAY);
-                y += 84;
+            // Endless ruled lines in world coordinates (supports infinite vertical pan & smooth zoom!)
+            let world_top = view.pan_y;
+            let world_bot = view.pan_y + crect.h as f32 / view.zoom;
+            let k_start = ((world_top - 110.0) / 84.0).floor() as i32;
+            let k_end = ((world_bot - 110.0) / 84.0).ceil() as i32;
+            for k in k_start.max(0)..=k_end {
+                let wy = 110 + k * 84;
+                let (_, sy) = view.world_to_screen(crect, 0, wy);
+                if sy >= crect.y + 4 && sy < crect.y + crect.h - 4 {
+                    canvas.fill_rect(Rect::new(48, sy, crect.w - 96, 2), RULE_GRAY);
+                }
             }
         }
         if self.paper_strokes.is_empty() && self.active_paper_stroke.is_none() && self.paper_reply.is_none() {
@@ -745,23 +828,23 @@ impl App {
                 canvas,
                 crect.x + crect.w / 2,
                 crect.y + 58,
-                "Write anywhere on the paper, then tap Send.",
-                28.0,
+                "Write anywhere, drag with finger to pan, or tap +/- to zoom.",
+                27.0,
                 false,
                 MID_GRAY,
                 Some(crect.w - 120),
             );
         }
         for s in &self.paper_strokes {
-            draw_stroke_on(canvas, crect, s, None);
+            draw_stroke_view(canvas, crect, s, view, None);
         }
         if let Some(ref s) = self.active_paper_stroke {
-            draw_stroke_on(canvas, crect, s, None);
+            draw_stroke_view(canvas, crect, s, view, None);
         }
     }
 
     /// Renders Hermes's reply right onto the ruled paper in cursive fountain-pen handwriting,
-    /// positioned cleanly at the bottom below your strokes so it never covers your notes.
+    /// positioned cleanly in world coordinates below your strokes so it pans & zooms with the page.
     fn draw_paper_inline_reply(&mut self, canvas: &mut Canvas, crect: Rect) {
         let Some(ref reply) = self.paper_reply.clone() else {
             return;
@@ -769,74 +852,60 @@ impl App {
         if reply.text.trim().is_empty() {
             return;
         }
+        let view = self.paper_view;
         let line_step = 84;
-        let first_rule_y = crect.y + 110;
-        let max_lines_bottom = crect.y + crect.h - 118;
+        let first_rule_wy = 110;
+        let desired_wy = reply.start_y.max(first_rule_wy);
+        let offset_rules = ((desired_wy - first_rule_wy).max(0) + line_step - 1) / line_step;
+        let mut rule_wy = first_rule_wy + offset_rules * line_step;
 
-        // Place reply starting at saved `start_y`, snapped cleanly to a ruled line baseline,
-        // and guarantee at least 5 visible lines at the bottom of the page.
-        let min_top = crect.y + 110;
-        let max_top = (crect.y + crect.h - line_step * 6 - 110).max(min_top);
-        let desired = (crect.y + reply.start_y).clamp(min_top, max_top);
-        let offset_rules = ((desired - first_rule_y).max(0) + line_step - 1) / line_step;
-        let mut rule_y = first_rule_y + offset_rules * line_step;
+        let font_sz = (48.0 * view.zoom).clamp(24.0, 96.0);
+        let sig_sz = (38.0 * view.zoom).clamp(20.0, 76.0);
+        let text_w_world = crect.w - 152;
+        let wrapped = self.fonts.wrap_script_lines(&reply.text, 48.0, text_w_world);
 
-        // If user's strokes extended down into the bottom reply area, give Hermes a crisp
-        // ruled translucent-feel card at the bottom so text stays 100% legible without colliding.
-        let strokes_overlap_reply = self
-            .paper_strokes
-            .iter()
-            .flat_map(|s| s.points.iter())
-            .any(|&(_, py, _)| crect.y + py > rule_y - 44);
-        if strokes_overlap_reply {
-            let panel = Rect::new(40, rule_y - 68, crect.w - 80, (crect.y + crect.h - 24) - (rule_y - 68));
-            canvas.fill_rounded_rect(panel, 16, WHITE, Some((2, RULE_GRAY)));
-            if self.cfg.ruled_paper {
-                let mut ry = rule_y;
-                while ry < crect.y + crect.h - 40 {
-                    canvas.fill_rect(Rect::new(56, ry, crect.w - 112, 2), RULE_GRAY);
-                    ry += line_step;
-                }
-            }
-        }
-
-        // Subtle handwritten header signature on the first line ("— Hermes")
-        let sig_label = format!("— Hermes ({})", self.cfg.active_host_label());
-        self.fonts.draw_script_text(
-            canvas,
-            72,
-            rule_y - 54,
-            &sig_label,
-            38.0,
-            DARK_GRAY,
-            Some(crect.w - 160),
-        );
-        rule_y += line_step;
-
-        let text_w = crect.w - 152;
-        let wrapped = self.fonts.wrap_script_lines(&reply.text, 48.0, text_w);
-        let avail_lines = ((max_lines_bottom - rule_y) / line_step + 1).max(1) as usize;
-        let scroll = reply.scroll.min(wrapped.len().saturating_sub(avail_lines));
-        let ink_color: u8 = 0x26; // rich fountain-pen graphite distinct from pure black user pen
-
-        for (i, line) in wrapped.iter().skip(scroll).take(avail_lines).enumerate() {
-            let baseline_y = rule_y + i as i32 * line_step;
+        // Subtle handwritten signature on the first line ("— Hermes")
+        let (sig_sx, sig_sy) = view.world_to_screen(crect, 72, rule_wy - 54);
+        if sig_sy >= crect.y - 10 && sig_sy < crect.y + crect.h - 40 {
+            let sig_label = format!("— Hermes ({})", self.cfg.active_host_label());
             self.fonts.draw_script_text(
                 canvas,
-                76,
-                baseline_y - 58,
+                sig_sx,
+                sig_sy,
+                &sig_label,
+                sig_sz,
+                DARK_GRAY,
+                Some((crect.w - sig_sx - 32).max(120)),
+            );
+        }
+        rule_wy += line_step;
+
+        let ink_color: u8 = 0x26;
+        let scroll = reply.scroll.min(wrapped.len().saturating_sub(1));
+        for (i, line) in wrapped.iter().skip(scroll).enumerate() {
+            let wy = rule_wy + i as i32 * line_step;
+            let (sx, sy) = view.world_to_screen(crect, 76, wy - 58);
+            if sy < crect.y - 16 {
+                continue;
+            }
+            if sy > crect.y + crect.h - 108 {
+                break;
+            }
+            self.fonts.draw_script_text(
+                canvas,
+                sx,
+                sy,
                 line,
-                48.0,
+                font_sz,
                 ink_color,
-                Some(text_w),
+                Some((crect.w - sx - 32).max(120)),
             );
         }
 
-        // Subtle bottom-right controls only when needed ("More v" if overflow, "Full" to expand)
+        // Subtle bottom-right controls ("More v" if long, "Full" to expand)
         let btn_y = crect.y + crect.h - 92;
-        let has_more = scroll + avail_lines < wrapped.len() || scroll > 0;
-        if has_more {
-            let more_lbl = if scroll + avail_lines < wrapped.len() { "More v" } else { "Top ^" };
+        if wrapped.len() > 6 {
+            let more_lbl = if scroll + 4 < wrapped.len() { "More v" } else { "Top ^" };
             let mr = Rect::new(crect.w - 392, btn_y, 168, 68);
             self.draw_button(canvas, mr, more_lbl, false, BtnAction::PaperReplyMore);
         }
@@ -902,26 +971,38 @@ impl App {
 
         let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
         self.canvas_rect = crect;
-        self.paint_builder_canvas(canvas, crect);
+        let view = self.builder_view;
+        self.paint_builder_canvas(canvas, crect, view);
+        self.draw_zoom_pill(canvas, crect, view);
     }
 
-    fn paint_builder_canvas(&self, canvas: &mut Canvas, crect: Rect) {
+    fn paint_builder_canvas(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
         if let Some(ref img) = self.live_image {
-            canvas.blit_fit_gray(img, crect, false);
+            canvas.blit_viewport_gray(img, crect, view.zoom, view.pan_x, view.pan_y);
         } else {
-            // Distinct blueprint dot-grid wireframe canvas (completely different from Paper's ruled lines)
+            // Distinct blueprint dot-grid wireframe canvas (supports zoom & pan!)
             canvas.fill_rect(crect, WHITE);
-            let frame = Rect::new(crect.x + 36, crect.y + 32, crect.w - 72, crect.h - 64);
-            canvas.fill_rounded_rect(frame, 16, WHITE, Some((2, RULE_GRAY)));
             let step = 64;
-            let mut y = frame.y + 48;
-            while y < frame.y + frame.h - 24 {
-                let mut x = frame.x + 48;
-                while x < frame.x + frame.w - 24 {
-                    canvas.fill_rect(Rect::new(x, y, 4, 4), MID_GRAY);
-                    x += step;
+            let world_left = view.pan_x;
+            let world_right = view.pan_x + crect.w as f32 / view.zoom;
+            let world_top = view.pan_y;
+            let world_bot = view.pan_y + crect.h as f32 / view.zoom;
+            let gx0 = (world_left / step as f32).floor() as i32;
+            let gx1 = (world_right / step as f32).ceil() as i32;
+            let gy0 = (world_top / step as f32).floor() as i32;
+            let gy1 = (world_bot / step as f32).ceil() as i32;
+            let dot_sz = (4.0 * view.zoom).round().clamp(2.0, 8.0) as i32;
+            for gy in gy0..=gy1 {
+                let (_, sy) = view.world_to_screen(crect, 0, gy * step);
+                if sy < crect.y + 8 || sy >= crect.y + crect.h - 8 {
+                    continue;
                 }
-                y += step;
+                for gx in gx0..=gx1 {
+                    let (sx, _) = view.world_to_screen(crect, gx * step, 0);
+                    if sx >= crect.x + 8 && sx < crect.x + crect.w - 8 {
+                        canvas.fill_rect(Rect::new(sx, sy, dot_sz, dot_sz), MID_GRAY);
+                    }
+                }
             }
             if self.builder_strokes.is_empty() && self.active_builder_stroke.is_none() {
                 let box_r = Rect::new(crect.x + crect.w / 2 - 520, crect.y + 56, 1040, 86);
@@ -930,7 +1011,7 @@ impl App {
                     canvas,
                     box_r.x + box_r.w / 2,
                     box_r.y + box_r.h / 2,
-                    "Sketch an HTML wireframe or tap Prompt, then tap Build.",
+                    "Sketch a wireframe, drag to pan, or tap Prompt -> Build.",
                     27.0,
                     false,
                     DARK_GRAY,
@@ -939,10 +1020,10 @@ impl App {
             }
         }
         for s in &self.builder_strokes {
-            draw_stroke_on(canvas, crect, s, None);
+            draw_stroke_view(canvas, crect, s, view, None);
         }
         if let Some(ref s) = self.active_builder_stroke {
-            draw_stroke_on(canvas, crect, s, None);
+            draw_stroke_view(canvas, crect, s, view, None);
         }
     }
 
@@ -1535,28 +1616,43 @@ impl App {
             InputEvent::FingerTap { x, y } => {
                 self.handle_tap(x, y, display);
             }
-            InputEvent::FingerSwipe { dy } => {
-                if matches!(self.screen, Screen::Reply | Screen::ChatView) {
-                    if dy < -60 {
-                        self.viewer_scroll += 10;
-                        self.render(display, Waveform::Gl16);
-                    } else if dy > 60 {
-                        self.viewer_scroll = self.viewer_scroll.saturating_sub(10);
-                        self.render(display, Waveform::Gl16);
+            InputEvent::FingerSwipe { dx, dy } => {
+                match self.screen {
+                    Screen::Paper => {
+                        self.paper_view.pan_by_screen(dx, dy);
+                        self.render(display, Waveform::Du);
                     }
-                } else if matches!(self.screen, Screen::BuilderCode) {
-                    if dy < -60 {
-                        self.code_scroll += 16;
-                        self.render(display, Waveform::Gl16);
-                    } else if dy > 60 {
-                        self.code_scroll = self.code_scroll.saturating_sub(16);
-                        self.render(display, Waveform::Gl16);
+                    Screen::Builder => {
+                        self.builder_view.pan_by_screen(dx, dy);
+                        let wf = if self.live_image.is_some() { Waveform::Gl16 } else { Waveform::Du };
+                        self.render(display, wf);
                     }
+                    Screen::Reply | Screen::ChatView => {
+                        if dy < -60 {
+                            self.viewer_scroll += 10;
+                            self.render(display, Waveform::Gl16);
+                        } else if dy > 60 {
+                            self.viewer_scroll = self.viewer_scroll.saturating_sub(10);
+                            self.render(display, Waveform::Gl16);
+                        }
+                    }
+                    Screen::BuilderCode => {
+                        if dy < -60 {
+                            self.code_scroll += 16;
+                            self.render(display, Waveform::Gl16);
+                        } else if dy > 60 {
+                            self.code_scroll = self.code_scroll.saturating_sub(16);
+                            self.render(display, Waveform::Gl16);
+                        }
+                    }
+                    _ => {}
                 }
             }
             InputEvent::PenDown { x, y, pressure, tool } => {
-                // Allow stylus to tap buttons on non-canvas screens OR above the canvas bar!
-                if !matches!(self.screen, Screen::Paper | Screen::Builder | Screen::Art)
+                // Allow stylus to tap ANY UI button (including floating zoom / Full pills!)
+                let on_button = self.buttons.iter().any(|b| b.rect.contains(x, y));
+                if on_button
+                    || !matches!(self.screen, Screen::Paper | Screen::Builder | Screen::Art)
                     || !self.canvas_rect.contains(x, y)
                 {
                     self.handle_tap(x, y, display);
@@ -1580,31 +1676,41 @@ impl App {
         }
     }
 
+    fn active_canvas_view(&self) -> CanvasView {
+        match self.screen {
+            Screen::Paper => self.paper_view,
+            Screen::Builder => self.builder_view,
+            _ => CanvasView::default(),
+        }
+    }
+
     fn on_pen_down(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
         let crect = self.canvas_rect;
-        let cx = sx - crect.x;
-        let cy = sy - crect.y;
+        let view = self.active_canvas_view();
+        let (cx, cy) = view.screen_to_world(crect, sx, sy);
 
         if matches!(tool, PenTool::Eraser) {
             self.erase_at(cx, cy, display);
             return;
         }
 
-        let (thickness, color) = match self.screen {
+        // Richer, slightly thicker rollerball ink (5..12px at 1.0x on 300 PPI Scribe)
+        let (world_thickness, screen_thickness, color) = match self.screen {
             Screen::Art => {
                 let b = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
-                let t = ((b.base_size as f32) * (0.7 + 0.6 * pressure)).round() as i32;
-                (t.max(2), b.color)
+                let t = ((b.base_size as f32) * (0.7 + 0.65 * pressure)).round() as i32;
+                (t.max(3), t.max(3), b.color)
             }
             _ => {
-                let t = (2.5 + 4.5 * pressure).round() as i32;
-                (t.max(3), BLACK)
+                let st = (5.0 + 6.5 * pressure).round() as i32;
+                let wt = ((st as f32) / view.zoom).round() as i32;
+                (wt.max(4), st.max(4), BLACK)
             }
         };
 
-        let stroke = Stroke { points: vec![(cx, cy, thickness)], color };
+        let stroke = Stroke { points: vec![(cx, cy, world_thickness)], color };
         let was_empty = match self.screen {
-            Screen::Paper => self.paper_strokes.is_empty(),
+            Screen::Paper => self.paper_strokes.is_empty() && self.paper_reply.is_none(),
             Screen::Builder => self.builder_strokes.is_empty() && self.live_image.is_none(),
             Screen::Art => self.art_strokes.is_empty() && self.art_image.is_none(),
             _ => false,
@@ -1618,19 +1724,30 @@ impl App {
         }
 
         if was_empty {
-            // Clear the quiet hint line on first pen touch
-            self.render(display, Waveform::Du);
+            // Clear only the quiet hint banner strip on first pen touch (faster than full-screen render!)
+            let hint_strip = Rect::new(crect.x + 120, crect.y + 20, crect.w - 240, 128);
+            display.canvas.fill_rect(hint_strip, WHITE);
+            if matches!(self.screen, Screen::Paper) && self.cfg.ruled_paper {
+                let (_, ry) = view.world_to_screen(crect, 0, 110);
+                if ry >= crect.y + 4 && ry < crect.y + crect.h - 4 {
+                    display.canvas.fill_rect(Rect::new(48, ry, crect.w - 96, 2), RULE_GRAY);
+                }
+            }
+            display.canvas.fill_circle(sx, sy, (screen_thickness / 2).max(2), color);
+            display.flush(hint_strip, Waveform::Du);
+            let pad = screen_thickness + 6;
+            display.flush(Rect::new(sx - pad, sy - pad, pad * 2, pad * 2), Waveform::A2);
         } else {
-            display.canvas.fill_circle(sx, sy, (thickness / 2).max(1), color);
-            let pad = thickness + 6;
+            display.canvas.fill_circle(sx, sy, (screen_thickness / 2).max(2), color);
+            let pad = screen_thickness + 6;
             display.flush(Rect::new(sx - pad, sy - pad, pad * 2, pad * 2), Waveform::A2);
         }
     }
 
     fn on_pen_move(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
         let crect = self.canvas_rect;
-        let cx = sx - crect.x;
-        let cy = sy - crect.y;
+        let view = self.active_canvas_view();
+        let (cx, cy) = view.screen_to_world(crect, sx, sy);
 
         if matches!(tool, PenTool::Eraser) {
             self.erase_at(cx, cy, display);
@@ -1645,25 +1762,28 @@ impl App {
         };
         let Some(stroke) = active else { return };
         let Some(&(lx, ly, _)) = stroke.points.last() else { return };
-        if (cx - lx).abs() < 2 && (cy - ly).abs() < 2 {
+        let (x0, y0) = view.world_to_screen(crect, lx, ly);
+        if (sx - x0).abs() < 2 && (sy - y0).abs() < 2 {
             return;
         }
 
-        let thickness = match self.screen {
+        let (world_thickness, screen_thickness) = match self.screen {
             Screen::Art => {
                 let b = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
-                ((b.base_size as f32) * (0.7 + 0.6 * pressure)).round() as i32
+                let t = ((b.base_size as f32) * (0.7 + 0.65 * pressure)).round() as i32;
+                (t.max(3), t.max(3))
             }
-            _ => (2.5 + 4.5 * pressure).round() as i32,
-        }
-        .max(2);
+            _ => {
+                let st = (5.0 + 6.5 * pressure).round() as i32;
+                let wt = ((st as f32) / view.zoom).round() as i32;
+                (wt.max(4), st.max(4))
+            }
+        };
 
-        stroke.points.push((cx, cy, thickness));
-        let x0 = crect.x + lx;
-        let y0 = crect.y + ly;
-        display.canvas.draw_thick_line(x0, y0, sx, sy, thickness, stroke.color);
+        stroke.points.push((cx, cy, world_thickness));
+        display.canvas.draw_thick_line(x0, y0, sx, sy, screen_thickness, stroke.color);
 
-        let pad = thickness + 6;
+        let pad = screen_thickness + 6;
         let rx = x0.min(sx) - pad;
         let ry = y0.min(sy) - pad;
         let rw = (x0.max(sx) - x0.min(sx)) + pad * 2;
@@ -1688,25 +1808,40 @@ impl App {
         }
     }
 
+    /// Persist dirty stroke drafts only after 1.2s of pen idle (zero flash I/O stutter while writing!).
+    pub fn flush_idle_drafts(&mut self) {
+        if let Some(ts) = self.drafts_dirty_at {
+            if ts.elapsed().as_millis() >= 1200 {
+                self.flush_all_drafts();
+            }
+        }
+    }
+
+    pub fn flush_all_drafts(&mut self) {
+        if self.drafts_dirty_at.take().is_some() {
+            self.store.save_strokes("paper", &self.paper_strokes);
+            self.store.save_strokes("builder", &self.builder_strokes);
+            self.store.save_strokes("art", &self.art_strokes);
+        }
+    }
+
     fn on_pen_up(&mut self, display: &mut Display) {
         self.flush_pending_pen(display);
         let committed = match self.screen {
             Screen::Paper => self.active_paper_stroke.take().map(|s| {
                 self.paper_strokes.push(s);
-                self.store.save_strokes("paper", &self.paper_strokes);
             }),
             Screen::Builder => self.active_builder_stroke.take().map(|s| {
                 self.builder_strokes.push(s);
-                self.store.save_strokes("builder", &self.builder_strokes);
             }),
             Screen::Art => self.active_art_stroke.take().map(|s| {
                 self.art_strokes.push(s);
-                self.store.save_strokes("art", &self.art_strokes);
             }),
             _ => None,
         };
         if committed.is_some() {
-            // Update ONLY the header title/subtitle region so writing fast never stutters or flashes the canvas
+            // Defer flash write so fast handwriting never blocks on FAT32 FUSE I/O
+            self.drafts_dirty_at = Some(Instant::now());
             self.refresh_canvas_header_only(display);
         }
     }
@@ -2129,6 +2264,51 @@ impl App {
                 }
                 self.render(display, Waveform::Gl16);
             }
+            // Canvas Viewport Zoom & Pan
+            BtnAction::ViewZoomOut => {
+                let crect = self.canvas_rect;
+                match self.screen {
+                    Screen::Paper => {
+                        self.paper_view.zoom_by(crect, 0.8);
+                        self.render(display, Waveform::Du);
+                    }
+                    Screen::Builder => {
+                        self.builder_view.zoom_by(crect, 0.8);
+                        let wf = if self.live_image.is_some() { Waveform::Gl16 } else { Waveform::Du };
+                        self.render(display, wf);
+                    }
+                    _ => {}
+                }
+            }
+            BtnAction::ViewZoomReset => {
+                match self.screen {
+                    Screen::Paper => {
+                        self.paper_view.reset();
+                        self.render(display, Waveform::Du);
+                    }
+                    Screen::Builder => {
+                        self.builder_view.reset();
+                        let wf = if self.live_image.is_some() { Waveform::Gl16 } else { Waveform::Du };
+                        self.render(display, wf);
+                    }
+                    _ => {}
+                }
+            }
+            BtnAction::ViewZoomIn => {
+                let crect = self.canvas_rect;
+                match self.screen {
+                    Screen::Paper => {
+                        self.paper_view.zoom_by(crect, 1.25);
+                        self.render(display, Waveform::Du);
+                    }
+                    Screen::Builder => {
+                        self.builder_view.zoom_by(crect, 1.25);
+                        let wf = if self.live_image.is_some() { Waveform::Gl16 } else { Waveform::Du };
+                        self.render(display, wf);
+                    }
+                    _ => {}
+                }
+            }
             // Settings & Hardware
             BtnAction::ToggleHost => {
                 self.cfg.active_host = if self.cfg.is_onyx() {
@@ -2326,6 +2506,8 @@ impl App {
         self.paper_strokes.clear();
         self.paper_sent_count = 0;
         self.paper_reply = None;
+        self.paper_view.reset();
+        self.drafts_dirty_at = None;
         self.store.save_strokes("paper", &self.paper_strokes);
         self.store.save_paper_reply(None);
         self.screen = Screen::Paper;
@@ -2494,14 +2676,10 @@ impl App {
         let local = Rect::new(0, 0, crect.w, crect.h);
         let png_bytes = if self.live_image.is_some() {
             let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
-            self.paint_builder_canvas(&mut composite, local);
+            self.paint_builder_canvas(&mut composite, local, CanvasView::default());
             composite.encode_png()
         } else {
-            let mut clean = Canvas::new(crect.w as usize, crect.h as usize);
-            for s in &self.builder_strokes {
-                draw_stroke_on(&mut clean, local, s, Some(BLACK));
-            }
-            clean.encode_png()
+            export_cropped_strokes_png(&self.builder_strokes)
         };
         match png_bytes {
             Ok(bytes) => self.submit_builder_request(None, Some(&bytes), true, display),
@@ -2518,15 +2696,13 @@ impl App {
         let png_bytes = if has_ink {
             let crect = self.canvas_rect;
             let local = Rect::new(0, 0, crect.w, crect.h);
-            let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
             if self.live_image.is_some() {
-                self.paint_builder_canvas(&mut composite, local);
+                let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
+                self.paint_builder_canvas(&mut composite, local, CanvasView::default());
+                composite.encode_png().ok()
             } else {
-                for s in &self.builder_strokes {
-                    draw_stroke_on(&mut composite, local, s, Some(BLACK));
-                }
+                export_cropped_strokes_png(&self.builder_strokes).ok()
             }
-            composite.encode_png().ok()
         } else {
             None
         };
@@ -2698,6 +2874,8 @@ impl App {
         self.live_image = None;
         self.live_html_source.clear();
         self.builder_strokes.clear();
+        self.builder_view.reset();
+        self.drafts_dirty_at = None;
         self.store.save_cached_live("", &self.live_revision, None);
         self.store.save_cached_html("");
         self.store.save_strokes("builder", &self.builder_strokes);
@@ -3102,6 +3280,41 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
         }
     }
     clean.encode_png()
+}
+
+fn draw_stroke_view(
+    canvas: &mut Canvas,
+    crect: Rect,
+    stroke: &Stroke,
+    view: CanvasView,
+    override_color: Option<u8>,
+) {
+    let color = override_color.unwrap_or(stroke.color);
+    if stroke.points.is_empty() {
+        return;
+    }
+    let min_y = crect.y;
+    let max_y = crect.y + crect.h;
+    if stroke.points.len() == 1 {
+        let (wx, wy, t) = stroke.points[0];
+        let (sx, sy) = view.world_to_screen(crect, wx, wy);
+        if sy >= min_y && sy < max_y {
+            let st = ((t as f32) * view.zoom).round().max(2.0) as i32;
+            canvas.fill_circle(sx, sy, (st / 2).max(1), color);
+        }
+        return;
+    }
+    for pair in stroke.points.windows(2) {
+        let (wx0, wy0, _) = pair[0];
+        let (wx1, wy1, t1) = pair[1];
+        let (sx0, sy0) = view.world_to_screen(crect, wx0, wy0);
+        let (sx1, sy1) = view.world_to_screen(crect, wx1, wy1);
+        if (sy0 < min_y && sy1 < min_y) || (sy0 >= max_y && sy1 >= max_y) {
+            continue;
+        }
+        let st = ((t1 as f32) * view.zoom).round().max(2.0) as i32;
+        canvas.draw_thick_line(sx0, sy0.max(min_y), sx1, sy1.max(min_y), st, color);
+    }
 }
 
 fn draw_stroke_on(canvas: &mut Canvas, crect: Rect, stroke: &Stroke, override_color: Option<u8>) {

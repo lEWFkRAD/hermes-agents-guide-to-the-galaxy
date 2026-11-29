@@ -205,17 +205,22 @@ fn main() {
     app.render(&mut display, Waveform::Du);
     sync_remote_snapshot(&app, &display, &remote_shared);
 
+    let mut last_snap = std::time::Instant::now();
     loop {
-        let events = input.poll_events(20);
+        let events = input.poll_events(12);
         let mut needs_snapshot = false;
+        let mut saw_pen_only = false;
         for ev in events {
             let is_move = matches!(ev, InputEvent::PenMove { .. });
+            let is_pen = matches!(ev, InputEvent::PenDown { .. } | InputEvent::PenMove { .. } | InputEvent::PenUp);
             app.handle_event(ev, &mut display);
             if !is_move {
                 needs_snapshot = true;
+                saw_pen_only = is_pen;
             }
         }
         app.flush_pending_pen(&mut display);
+        app.flush_idle_drafts();
 
         // Drain remote control commands (Tailscale debug/QA)
         let remote_cmds: Vec<RemoteCmd> = remote_shared
@@ -227,28 +232,35 @@ fn main() {
                 RemoteCmd::Tap(x, y) => {
                     app.handle_event(InputEvent::FingerTap { x, y }, &mut display);
                     needs_snapshot = true;
+                    saw_pen_only = false;
                 }
                 RemoteCmd::Refresh => {
                     app.render(&mut display, Waveform::Gc16Full);
                     needs_snapshot = true;
+                    saw_pen_only = false;
                 }
             }
         }
 
-        if needs_snapshot {
+        // Throttle raw pixel snapshot copies during rapid handwriting so pen lifts stay instant!
+        if needs_snapshot && (!saw_pen_only || last_snap.elapsed().as_millis() >= 400) {
             sync_remote_snapshot(&app, &display, &remote_shared);
+            last_snap = std::time::Instant::now();
         }
 
         match app.exit_action {
             ExitAction::None => {}
             ExitAction::LaunchKoreader => {
+                app.flush_all_drafts();
                 // Exit with code 42 so HermesOS.sh launches KOReader and returns here afterward
                 std::process::exit(42);
             }
             ExitAction::ExitToKindle => {
+                app.flush_all_drafts();
                 std::process::exit(0);
             }
             ExitAction::Reboot => {
+                app.flush_all_drafts();
                 let _ = Command::new("lipc-set-prop")
                     .args(["com.lab126.powerd", "powerOff", "1"])
                     .status();
@@ -263,6 +275,22 @@ mod tests {
     use super::*;
     use crate::bridge::BridgeClient;
     use crate::storage::{LocalStore, OutboxKind};
+
+    #[test]
+    fn canvas_view_zoom_and_pan_roundtrip() {
+        let crect = fb::Rect::new(0, 240, 1860, 2240);
+        let mut view = app::CanvasView::default();
+        view.zoom_by(crect, 1.5);
+        assert!((view.zoom - 1.5).abs() < 0.01);
+        view.pan_by_screen(-150, -300);
+        let (wx, wy) = view.screen_to_world(crect, 600, 900);
+        let (sx, sy) = view.world_to_screen(crect, wx, wy);
+        assert!((sx - 600).abs() <= 2 && (sy - 900).abs() <= 2);
+        view.reset();
+        assert_eq!(view.zoom, 1.0);
+        assert_eq!(view.pan_x, 0.0);
+        assert_eq!(view.pan_y, 0.0);
+    }
 
     #[test]
     fn air_gap_blocks_bridge_network_calls() {

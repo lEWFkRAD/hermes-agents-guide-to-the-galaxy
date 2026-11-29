@@ -132,10 +132,35 @@ impl Canvas {
         }
         let bw = border.map(|(t, _)| t).unwrap_or(0);
         let bc = border.map(|(_, c)| c).unwrap_or(fill);
+        let r2 = r * r;
+        let inner_r = (r - bw).max(0);
+        let inner_r2 = inner_r * inner_r;
+
         for py in r_clamp.y..(r_clamp.y + r_clamp.h) {
+            let ly = py - rect.y;
+            let row_off = py as usize * self.width;
+            // Fast path for the flat middle band (no corner math, uses memcpy/memset slice fill!)
+            if ly >= r && ly < rect.h - r {
+                let x_start = r_clamp.x as usize;
+                let x_end = (r_clamp.x + r_clamp.w) as usize;
+                self.pixels[row_off + x_start..row_off + x_end].fill(fill);
+                if bw > 0 {
+                    let lb_end = (rect.x + bw).clamp(r_clamp.x, r_clamp.x + r_clamp.w) as usize;
+                    if lb_end > x_start {
+                        self.pixels[row_off + x_start..row_off + lb_end].fill(bc);
+                    }
+                    let rb_start = (rect.x + rect.w - bw).clamp(r_clamp.x, r_clamp.x + r_clamp.w) as usize;
+                    if x_end > rb_start {
+                        self.pixels[row_off + rb_start..row_off + x_end].fill(bc);
+                    }
+                }
+                continue;
+            }
+
+            let dy = if ly < r { r - ly } else { ly - (rect.h - r - 1) };
+            let dy2 = dy * dy;
             for px in r_clamp.x..(r_clamp.x + r_clamp.w) {
                 let lx = px - rect.x;
-                let ly = py - rect.y;
                 let dx = if lx < r {
                     r - lx
                 } else if lx >= rect.w - r {
@@ -143,28 +168,20 @@ impl Canvas {
                 } else {
                     0
                 };
-                let dy = if ly < r {
-                    r - ly
-                } else if ly >= rect.h - r {
-                    ly - (rect.h - r - 1)
-                } else {
-                    0
-                };
-                let dist2 = dx * dx + dy * dy;
-                if r > 0 && dist2 > r * r {
+                let dist2 = dx * dx + dy2;
+                if r > 0 && dist2 > r2 {
                     continue;
                 }
                 let is_border = if bw > 0 {
                     if dx > 0 || dy > 0 {
-                        let inner_r = (r - bw).max(0);
-                        dist2 > inner_r * inner_r
+                        dist2 > inner_r2
                     } else {
                         lx < bw || lx >= rect.w - bw || ly < bw || ly >= rect.h - bw
                     }
                 } else {
                     false
                 };
-                self.set_pixel(px, py, if is_border { bc } else { fill });
+                self.pixels[row_off + px as usize] = if is_border { bc } else { fill };
             }
         }
     }
@@ -172,15 +189,18 @@ impl Canvas {
     pub fn fill_circle(&mut self, cx: i32, cy: i32, radius: i32, color: u8) {
         let r = radius.max(1);
         let r2 = r * r;
-        for dy in -r..=r {
-            let y = cy + dy;
-            if y < 0 || y >= self.height as i32 {
-                continue;
-            }
-            for dx in -r..=r {
-                if dx * dx + dy * dy <= r2 {
-                    self.set_pixel(cx + dx, y, color);
-                }
+        let max_w = self.width as i32;
+        let max_h = self.height as i32;
+        let y0 = (cy - r).max(0);
+        let y1 = (cy + r).min(max_h - 1);
+        for y in y0..=y1 {
+            let dy = y - cy;
+            let hw = ((r2 - dy * dy) as f32).sqrt() as i32;
+            let x0 = (cx - hw).max(0) as usize;
+            let x1 = (cx + hw + 1).min(max_w) as usize;
+            if x1 > x0 {
+                let row = y as usize * self.width;
+                self.pixels[row + x0..row + x1].fill(color);
             }
         }
     }
@@ -189,15 +209,54 @@ impl Canvas {
         let rad = (thickness / 2).max(1);
         let dx = (x1 - x0).abs();
         let dy = (y1 - y0).abs();
-        let steps = dx.max(dy).max(1);
+        let dist = dx.max(dy);
+        if dist == 0 {
+            self.fill_circle(x0, y0, rad, color);
+            return;
+        }
+        let step_px = (rad / 2).max(1);
+        let steps = (dist + step_px - 1) / step_px;
+        let fdx = (x1 - x0) as f32 / steps as f32;
+        let fdy = (y1 - y0) as f32 / steps as f32;
         for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let px = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
-            let py = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
-            if thickness <= 2 {
-                self.fill_rect(Rect::new(px - 1, py - 1, thickness.max(1), thickness.max(1)), color);
-            } else {
-                self.fill_circle(px, py, rad, color);
+            let px = (x0 as f32 + fdx * i as f32).round() as i32;
+            let py = (y0 as f32 + fdy * i as f32).round() as i32;
+            self.fill_circle(px, py, rad, color);
+        }
+    }
+
+    /// Blits a grayscale image into `dest` using a zoom/pan viewport in world coordinates
+    /// (where 1.0x zoom fits the image cleanly inside `dest`).
+    pub fn blit_viewport_gray(&mut self, src: &Canvas, dest: Rect, zoom: f32, pan_x: f32, pan_y: f32) {
+        self.fill_rect(dest, WHITE);
+        if src.width == 0 || src.height == 0 || dest.w <= 0 || dest.h <= 0 {
+            return;
+        }
+        let fit_scale = (dest.w as f32 / src.width as f32).min(dest.h as f32 / src.height as f32);
+        let base_w = src.width as f32 * fit_scale;
+        let base_h = src.height as f32 * fit_scale;
+        let base_ox = (dest.w as f32 - base_w) * 0.5;
+        let base_oy = (dest.h as f32 - base_h) * 0.5;
+        let inv_zoom = 1.0 / zoom.max(0.25);
+        let inv_fit = 1.0 / fit_scale;
+        let sw = src.width as i32;
+        let sh = src.height as i32;
+        let r = dest.clamp(self.width as i32, self.height as i32);
+
+        for py in r.y..(r.y + r.h) {
+            let wy = pan_y + (py - dest.y) as f32 * inv_zoom;
+            let sy = ((wy - base_oy) * inv_fit).floor() as i32;
+            if sy < 0 || sy >= sh {
+                continue;
+            }
+            let srow = sy as usize * src.width;
+            let drow = py as usize * self.width;
+            for px in r.x..(r.x + r.w) {
+                let wx = pan_x + (px - dest.x) as f32 * inv_zoom;
+                let sx = ((wx - base_ox) * inv_fit).floor() as i32;
+                if sx >= 0 && sx < sw {
+                    self.pixels[drow + px as usize] = src.pixels[srow + sx as usize];
+                }
             }
         }
     }
