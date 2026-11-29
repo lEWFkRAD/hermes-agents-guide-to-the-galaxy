@@ -34,7 +34,7 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("01_home.png"))?;
 
-    // 2. Paper screen with two stacked handwritten exchanges (old reply stays intact!)
+    // 2. Paper screen with Rich Text Format reply + live light-gray terminal status ticker at bottom
     app.screen = Screen::Paper;
     app.paper_strokes.push(Stroke {
         color: BLACK,
@@ -44,23 +44,17 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
         ],
     });
     app.paper_replies.push(storage::PaperReply {
-        text: "Hi Jeff — I'm right here on the page with you. Onyx Linux tools are enabled too.".to_string(),
-        start_y: 360,
-        host: "Shatner".to_string(),
+        text: "# Q4 Client Readiness\n## Key Findings\n- **Onyx Linux Tools:** Enabled & verified via live command execution.\n- **Tax Filings:** 3 extensions ready for partner review.\n> Note: Previous replies remain intact as you write down the sheet.\n`status: onyx-linux online · load 0.42`\nWrite a follow-up anywhere below and tap Send.".to_string(),
+        start_y: 350,
+        host: "Onyx Linux".to_string(),
     });
-    app.paper_strokes.push(Stroke {
-        color: BLACK,
-        points: vec![
-            (220, 700, 7), (310, 665, 8), (410, 705, 7), (520, 675, 8), (640, 695, 7),
-        ],
-    });
-    app.paper_replies.push(storage::PaperReply {
-        text: "Got it — previous replies stay right above as we keep writing down the sheet!".to_string(),
-        start_y: 790,
-        host: "Shatner".to_string(),
-    });
+    app.status_log = vec![
+        "> Sending handwritten note (5.8 KB) to Onyx Linux…".to_string(),
+        "> [ ○ ● ○ ]  Onyx Linux running tools & drafting rich reply…  (2.4s)".to_string(),
+    ];
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("02_paper.png"))?;
+    app.status_log.clear();
 
     // 3. Paper screen with On-Screen Keyboard open via actual tap on the "Type" button (5th of 7 buttons)
     let type_x = 18 + 4 * ((DEFAULT_WIDTH as i32 - 36 - 84) / 7 + 14) + 60;
@@ -318,6 +312,7 @@ fn main() {
         }
         app.flush_pending_pen(&mut display);
         app.flush_idle_drafts();
+        app.tick_async(&mut display);
 
         // Drain remote control commands (Tailscale debug/QA)
         let remote_cmds: Vec<RemoteCmd> = remote_shared

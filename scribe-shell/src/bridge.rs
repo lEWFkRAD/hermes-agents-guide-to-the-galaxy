@@ -550,6 +550,14 @@ impl BridgeClient {
         serde_json::from_value(val).map_err(|e| e.to_string())
     }
 
+    pub fn newspaper_morning_brief(&mut self, cfg: &ShellConfig) -> Result<NewspaperStateResp, String> {
+        let val = self.call_json(cfg, "POST", "/api/newspaper/morning-brief", Some(&json!({})), 150)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Morning Brief failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
     pub fn newspaper_set_topics(&mut self, cfg: &ShellConfig, topics: &str) -> Result<NewspaperStateResp, String> {
         let val = self.call_json(cfg, "POST", "/api/newspaper/topics", Some(&json!({ "topics": topics })), 10)?;
         serde_json::from_value(val).map_err(|e| e.to_string())

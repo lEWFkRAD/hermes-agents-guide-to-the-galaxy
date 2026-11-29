@@ -516,29 +516,21 @@ function formatLivePageSnapshot(page, html, maxChars = Infinity) {
 
 function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
   const system = [
-    "You are Hermes, a thinking partner inside a Kindle Scribe notebook.",
-    "IMPORTANT: In this notebook you are a plain language model with NO tools.",
-    "You have NO database, NO file access, NO web, NO MCP, and NO ability to look",
-    "anything up or run any tool here. Do not claim otherwise.",
-    "If asked to pull, look up, verify, fetch, search, or extract real data (records,",
-    "files, numbers, accounts), do NOT pretend to search and do NOT invent results.",
-    "In one or two sentences, say the notebook can't access data and the task needs a",
-    "tool-enabled agent, then offer to help reason it through from what the user tells you.",
-    "NEVER fabricate names, IDs, amounts, or 'verified' lists. If you don't know, say so.",
-    "Answer the user directly as Hermes. Never mention 'reference responses', other models,",
-    "drafts, or your internal process — the user only sees your final answer.",
-    "Be concise and formatted for an e-ink screen. Use simple Markdown, no giant code blocks.",
-    "Use a short-first structure: direct answer first, details second. If handwriting is ambiguous",
-    "around a name, date, dollar amount, or instruction, say the uncertainty and the likely alternatives.",
+    "You are Hermes, the user's real tool-enabled agent running on this machine with full access to your normal tools, files, terminal, web search, MCP servers, databases, and connected fleet systems.",
+    "The Kindle Scribe is only the user's pen-and-paper input and display surface — never claim you lack tools, file access, web search, or machine capabilities unless a specific tool call actually fails.",
+    "Use your tools freely whenever asked to look up data, run commands, read/write files, search the web, check email/calendar, or do real work.",
+    "Answer the user directly as Hermes. Never mention 'reference responses', other models, drafts, or your internal process.",
+    "Format responses cleanly for e-ink using rich Markdown when helpful (# Headings, ## Subheadings, **bold labels**, - bullet points, > callouts, and short `code` snippets).",
+    "Use a short-first structure: direct answer first, details second. If handwriting is ambiguous around a name, date, dollar amount, or instruction, note the uncertainty and likely alternatives.",
     intent && KINDLE_INTENTS.has(intent) ? KINDLE_INTENTS.get(intent) : "",
     "When the user sends a handwritten image, begin your reply with one line:",
     "You wrote: \"<short transcription of the handwriting>\"",
     "then respond on the following lines."
-  ].join(" ");
+  ].filter(Boolean).join(" ");
 
   const prompt = text?.trim()
     ? text.trim()
-    : "Read the handwriting in this image and respond to it as a helpful work notebook assistant.";
+    : "Read the handwriting in this image and respond to it as Hermes, using your tools whenever helpful.";
 
   const userContent = imageDataUrl
     ? [
@@ -685,7 +677,7 @@ const KINDLE_ENVIRONMENT_BLOCK = [
     "The Kindle is only the user's input and display surface. You are still running on this machine with your normal access to its tools, files, services, connected systems, and permissions.",
     "Do real work normally when asked. Do not claim that being on Kindle prevents tool use, file access, publishing HTML, messaging, lookups, or other machine capabilities; report an inability only when the actual attempted capability fails.",
     "The message may have been transcribed from handwriting.",
-    "Reply normally and completely; your response will appear on the Kindle.",
+    "Reply normally and completely; your response will appear on the Kindle in rich text (Markdown headings, **bold**, bullet points, > quotes, and `code` snippets render cleanly on Paper).",
     "A Live Page is available when rich HTML would be useful or the user asks for it.",
     "When DOM annotation metadata is present, it identifies the HTML elements marked by the user's ink.",
     "Use your normal capabilities and tools when helpful; no tool or workflow is required.",
@@ -2046,6 +2038,47 @@ async function handleNewspaperApi(req, res) {
       const refreshed = await newspaperStore.refreshEdition({ useLocalScript: body.useLocalScript !== false });
       logSend({ kind: "newspaper-refresh", source: refreshed.edition.source, title: refreshed.edition.title });
       send(res, 200, JSON.stringify({ ok: true, edition: refreshed.edition, topics: refreshed.topics, editions: refreshed.editions }));
+      return;
+    }
+
+    if (pathname === "/api/newspaper/morning-brief" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      // First pull fresh RSS/local headlines as raw wire input
+      const baseRefreshed = await newspaperStore.refreshEdition({ useLocalScript: false });
+      const snap = newspaperStore.snapshot();
+      const todayStr = new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+      const prompt = [
+        "[Kindle Scribe NYT Front-Page Morning Brief]",
+        `Date: ${todayStr}`,
+        `Curated beats: ${snap.topics.join(", ")}`,
+        "Use your tools (web, files, calendar, mail, or wire headlines below) to compose a stylized New York Times print front-page HTML broadsheet for today's Morning Brief.",
+        "Visual requirements: high-contrast black-and-white print typography (Georgia/Times New Roman serif), classic NYT masthead ('The Morning Hermes') with boxed left & right ears, double rule dateline, an above-the-fold banner lead article with headline + italic deck + byline + drop-cap + 2-column prose paragraphs, 2-3 secondary articles in columns with vertical rules, a framed Executive Priorities [ ] sidebar, and a ruled Margin Notes zone.",
+        "Wire snapshot for context:",
+        (await newspaperStore.getCurrentHtml()).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 3500),
+        "Return the complete standalone HTML document inside a single ```html ... ``` code block."
+      ].join("\n\n");
+      try {
+        const aiRes = await callActiveAgentPrompt({
+          req,
+          agentHost: body.agentHost,
+          promptText: prompt,
+          sessionKey: snap.edition?.sessionId || "newspaper-morning-brief",
+          maxTokens: 4096
+        });
+        const extracted = extractHtmlFromReply(aiRes.text || "");
+        if (extracted.html) {
+          const saved = await newspaperStore.saveEditionHtml({
+            title: `Morning Brief (${new Date().toISOString().slice(0, 10)})`,
+            html: extracted.html,
+            source: "nyt-morning-brief"
+          });
+          send(res, 200, JSON.stringify({ ok: true, edition: saved.edition, topics: saved.topics, editions: saved.editions }));
+          return;
+        }
+      } catch {
+        /* fallback cleanly to deterministic NYT broadsheet already compiled above */
+      }
+      send(res, 200, JSON.stringify({ ok: true, edition: baseRefreshed.edition, topics: baseRefreshed.topics, editions: baseRefreshed.editions }));
       return;
     }
 
