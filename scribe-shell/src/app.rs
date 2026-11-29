@@ -1620,12 +1620,11 @@ impl App {
                 match self.screen {
                     Screen::Paper => {
                         self.paper_view.pan_by_screen(dx, dy);
-                        self.render(display, Waveform::Du);
+                        self.render(display, Waveform::Gl16);
                     }
                     Screen::Builder => {
                         self.builder_view.pan_by_screen(dx, dy);
-                        let wf = if self.live_image.is_some() { Waveform::Gl16 } else { Waveform::Du };
-                        self.render(display, wf);
+                        self.render(display, Waveform::Gl16);
                     }
                     Screen::Reply | Screen::ChatView => {
                         if dy < -60 {
@@ -2270,12 +2269,11 @@ impl App {
                 match self.screen {
                     Screen::Paper => {
                         self.paper_view.zoom_by(crect, 0.8);
-                        self.render(display, Waveform::Du);
+                        self.render(display, Waveform::Gl16);
                     }
                     Screen::Builder => {
                         self.builder_view.zoom_by(crect, 0.8);
-                        let wf = if self.live_image.is_some() { Waveform::Gl16 } else { Waveform::Du };
-                        self.render(display, wf);
+                        self.render(display, Waveform::Gl16);
                     }
                     _ => {}
                 }
@@ -2284,12 +2282,11 @@ impl App {
                 match self.screen {
                     Screen::Paper => {
                         self.paper_view.reset();
-                        self.render(display, Waveform::Du);
+                        self.render(display, Waveform::Gl16);
                     }
                     Screen::Builder => {
                         self.builder_view.reset();
-                        let wf = if self.live_image.is_some() { Waveform::Gl16 } else { Waveform::Du };
-                        self.render(display, wf);
+                        self.render(display, Waveform::Gl16);
                     }
                     _ => {}
                 }
@@ -2299,12 +2296,11 @@ impl App {
                 match self.screen {
                     Screen::Paper => {
                         self.paper_view.zoom_by(crect, 1.25);
-                        self.render(display, Waveform::Du);
+                        self.render(display, Waveform::Gl16);
                     }
                     Screen::Builder => {
                         self.builder_view.zoom_by(crect, 1.25);
-                        let wf = if self.live_image.is_some() { Waveform::Gl16 } else { Waveform::Du };
-                        self.render(display, wf);
+                        self.render(display, Waveform::Gl16);
                     }
                     _ => {}
                 }
@@ -3293,15 +3289,11 @@ fn draw_stroke_view(
     if stroke.points.is_empty() {
         return;
     }
-    let min_y = crect.y;
-    let max_y = crect.y + crect.h;
     if stroke.points.len() == 1 {
         let (wx, wy, t) = stroke.points[0];
         let (sx, sy) = view.world_to_screen(crect, wx, wy);
-        if sy >= min_y && sy < max_y {
-            let st = ((t as f32) * view.zoom).round().max(2.0) as i32;
-            canvas.fill_circle(sx, sy, (st / 2).max(1), color);
-        }
+        let st = ((t as f32) * view.zoom).round().max(2.0) as i32;
+        canvas.fill_circle_clipped(sx, sy, (st / 2).max(1), color, crect);
         return;
     }
     for pair in stroke.points.windows(2) {
@@ -3309,11 +3301,8 @@ fn draw_stroke_view(
         let (wx1, wy1, t1) = pair[1];
         let (sx0, sy0) = view.world_to_screen(crect, wx0, wy0);
         let (sx1, sy1) = view.world_to_screen(crect, wx1, wy1);
-        if (sy0 < min_y && sy1 < min_y) || (sy0 >= max_y && sy1 >= max_y) {
-            continue;
-        }
         let st = ((t1 as f32) * view.zoom).round().max(2.0) as i32;
-        canvas.draw_thick_line(sx0, sy0.max(min_y), sx1, sy1.max(min_y), st, color);
+        canvas.draw_thick_line_clipped(sx0, sy0, sx1, sy1, st, color, crect);
     }
 }
 

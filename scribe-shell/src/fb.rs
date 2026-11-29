@@ -187,17 +187,31 @@ impl Canvas {
     }
 
     pub fn fill_circle(&mut self, cx: i32, cy: i32, radius: i32, color: u8) {
+        let clip = Rect::new(0, 0, self.width as i32, self.height as i32);
+        self.fill_circle_clipped(cx, cy, radius, color, clip);
+    }
+
+    pub fn fill_circle_clipped(&mut self, cx: i32, cy: i32, radius: i32, color: u8, clip: Rect) {
         let r = radius.max(1);
+        let c = clip.clamp(self.width as i32, self.height as i32);
+        if c.w <= 0 || c.h <= 0 {
+            return;
+        }
+        let min_x = c.x;
+        let max_x = c.x + c.w;
+        let min_y = c.y;
+        let max_y = c.y + c.h;
+        if cx + r < min_x || cx - r >= max_x || cy + r < min_y || cy - r >= max_y {
+            return;
+        }
         let r2 = r * r;
-        let max_w = self.width as i32;
-        let max_h = self.height as i32;
-        let y0 = (cy - r).max(0);
-        let y1 = (cy + r).min(max_h - 1);
+        let y0 = (cy - r).max(min_y);
+        let y1 = (cy + r).min(max_y - 1);
         for y in y0..=y1 {
             let dy = y - cy;
             let hw = ((r2 - dy * dy) as f32).sqrt() as i32;
-            let x0 = (cx - hw).max(0) as usize;
-            let x1 = (cx + hw + 1).min(max_w) as usize;
+            let x0 = (cx - hw).clamp(min_x, max_x) as usize;
+            let x1 = (cx + hw + 1).clamp(min_x, max_x) as usize;
             if x1 > x0 {
                 let row = y as usize * self.width;
                 self.pixels[row + x0..row + x1].fill(color);
@@ -206,12 +220,37 @@ impl Canvas {
     }
 
     pub fn draw_thick_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, color: u8) {
+        let clip = Rect::new(0, 0, self.width as i32, self.height as i32);
+        self.draw_thick_line_clipped(x0, y0, x1, y1, thickness, color, clip);
+    }
+
+    pub fn draw_thick_line_clipped(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: i32,
+        color: u8,
+        clip: Rect,
+    ) {
         let rad = (thickness / 2).max(1);
+        let min_x = clip.x - rad;
+        let max_x = clip.x + clip.w + rad;
+        let min_y = clip.y - rad;
+        let max_y = clip.y + clip.h + rad;
+        if (x0 < min_x && x1 < min_x)
+            || (x0 > max_x && x1 > max_x)
+            || (y0 < min_y && y1 < min_y)
+            || (y0 > max_y && y1 > max_y)
+        {
+            return;
+        }
         let dx = (x1 - x0).abs();
         let dy = (y1 - y0).abs();
         let dist = dx.max(dy);
         if dist == 0 {
-            self.fill_circle(x0, y0, rad, color);
+            self.fill_circle_clipped(x0, y0, rad, color, clip);
             return;
         }
         let step_px = (rad / 2).max(1);
@@ -221,7 +260,7 @@ impl Canvas {
         for i in 0..=steps {
             let px = (x0 as f32 + fdx * i as f32).round() as i32;
             let py = (y0 as f32 + fdy * i as f32).round() as i32;
-            self.fill_circle(px, py, rad, color);
+            self.fill_circle_clipped(px, py, rad, color, clip);
         }
     }
 

@@ -277,6 +277,18 @@ mod tests {
     use crate::storage::{LocalStore, OutboxKind};
 
     #[test]
+    fn offscreen_circles_and_lines_clip_safely_without_panic() {
+        let mut c = fb::Canvas::new(400, 400);
+        let clip = fb::Rect::new(20, 40, 360, 340);
+        c.fill_circle_clipped(-100, 100, 12, BLACK, clip);
+        c.fill_circle_clipped(10, 100, 18, BLACK, clip);
+        c.fill_circle_clipped(500, 100, 12, BLACK, clip);
+        c.fill_circle_clipped(100, -50, 12, BLACK, clip);
+        c.fill_circle_clipped(100, 500, 12, BLACK, clip);
+        c.draw_thick_line_clipped(-200, -200, 600, 600, 10, BLACK, clip);
+    }
+
+    #[test]
     fn canvas_view_zoom_and_pan_roundtrip() {
         let crect = fb::Rect::new(0, 240, 1860, 2240);
         let mut view = app::CanvasView::default();
