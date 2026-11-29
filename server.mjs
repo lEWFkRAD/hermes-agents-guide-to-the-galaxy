@@ -1316,7 +1316,14 @@ async function handleSend(req, res) {
           : "Read the user's handwriting in this image and reply naturally and concisely as Hermes.")
         : "");
       if (isBuilderReq) {
-        promptText = `[Kindle Scribe HTML Builder]\n${promptText}\nReturn the complete standalone e-ink-friendly HTML document inside a single \`\`\`html ... \`\`\` code block (or publish it to the Live Page).`;
+        const curSnap = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+        const hasExistingHtml = curSnap?.page?.title
+          && !curSnap.page.title.toLowerCase().includes("blank page")
+          && String(curSnap.html || "").trim().length > 80;
+        const existingBlock = hasExistingHtml
+          ? `\n\n[Current Builder HTML (${curSnap.page.title})]\n${String(curSnap.html).slice(0, 6500)}\n[/Current Builder HTML]`
+          : "";
+        promptText = `[Kindle Scribe HTML Builder]\n${promptText}${existingBlock}\nUse your real tools (web search, terminal, files, etc.) to look up any requested live data (weather, stocks, news, schedules, etc.) BEFORE building the HTML — never leave placeholders when you can fetch real data. Return the complete standalone e-ink-friendly HTML document inside a single \`\`\`html ... \`\`\` code block.`;
       } else if (isMeetingReq) {
         promptText = `[Kindle Scribe Meeting Mode]\n${promptText}\nTurn these handwritten meeting notes into: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a concise Ready-to-Send Follow-Up Email Draft.`;
       }
