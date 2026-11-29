@@ -7,6 +7,7 @@ import { LivePageStore, createLivePageTemplate, renderLivingDocument } from "./l
 import { LiveInkStore } from "./lib/live-page-ink.mjs";
 import { LivePageJourneyStore } from "./lib/live-page-journey.mjs";
 import { createArtStudioStore, extractMediaPaths } from "./lib/art-studio.mjs";
+import { createBuilderPagesStore } from "./lib/builder-pages.mjs";
 import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
 import { fetchWithTimeout, OUTBOUND_TIMEOUTS } from "./lib/outbound.mjs";
@@ -60,6 +61,7 @@ const livePageStore = new LivePageStore(dataDir);
 const liveInkStore = new LiveInkStore(dataDir);
 const liveJourneyStore = new LivePageJourneyStore(dataDir);
 const artStudioStore = createArtStudioStore({ dataDir });
+const builderPagesStore = createBuilderPagesStore(dataDir);
 const livePagePngRenderer = createLivePagePngRenderer({ dataDir });
 const liveWriteTokenFile = path.join(dataDir, "live-page-write.token");
 const liveSourceFile = path.join(dataDir, "live-page-source.html");
@@ -1072,6 +1074,25 @@ async function handleLivePageApi(req, res) {
     return;
   }
 
+  if (url.pathname === "/api/live-page/source") {
+    if (req.method !== "GET") {
+      send(res, 405, JSON.stringify({ ok: false, error: "Method not allowed" }), "application/json; charset=utf-8", { allow: "GET" });
+      return;
+    }
+    try {
+      const snapshot = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      send(res, 200, JSON.stringify({
+        ok: true,
+        title: snapshot.page.title,
+        revision: snapshot.page.revision,
+        html: snapshot.html
+      }), "application/json; charset=utf-8");
+    } catch (error) {
+      send(res, Number(error.status) || 503, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
   if (url.pathname === "/api/live-page/render.png") {
     if (req.method !== "GET") {
       send(res, 405, "Method not allowed", "text/plain; charset=utf-8", { allow: "GET" });
@@ -1535,6 +1556,77 @@ async function handleSend(req, res) {
   }
 }
 
+async function handleBuilderPagesApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  const pathname = url.pathname;
+
+  try {
+    if (pathname === "/api/builder/pages" && req.method === "GET") {
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      const snap = await builderPagesStore.syncFromLivePage({ title: live.page.title, html: live.html });
+      send(res, 200, JSON.stringify({ ok: true, ...snap }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/save" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      const saved = await builderPagesStore.savePage({
+        id: typeof body.id === "string" ? body.id : (builderPagesStore.snapshot().activeId || ""),
+        title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : live.page.title,
+        html: live.html
+      });
+      logSend({ kind: "builder-page-save", id: saved.entry.id, title: saved.entry.title });
+      send(res, 200, JSON.stringify({ ok: true, page: saved.entry, activeId: saved.activeId, pages: saved.pages }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/new" && req.method === "POST") {
+      // Auto-save current non-blank page first so switching to a fresh canvas never loses work.
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      await builderPagesStore.syncFromLivePage({ title: live.page.title, html: live.html });
+      const snap = await builderPagesStore.clearActive();
+      const input = createLivePageTemplate("blank");
+      const page = await publishLivePage(input, { sourceHtml: input.html });
+      logSend({ kind: "builder-page-new", revision: page.revision });
+      send(res, 200, JSON.stringify({ ok: true, livePage: page, ...snap }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/open" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      await builderPagesStore.syncFromLivePage({ title: live.page.title, html: live.html });
+      const loaded = await builderPagesStore.readPage(body.id);
+      const published = await publishLivePage(
+        { title: loaded.entry.title, html: loaded.html },
+        { sourceHtml: loaded.html }
+      );
+      logSend({ kind: "builder-page-open", id: loaded.entry.id, title: loaded.entry.title });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        page: loaded.entry,
+        livePage: published,
+        activeId: loaded.activeId,
+        pages: loaded.pages
+      }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/delete" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const snap = await builderPagesStore.deletePage(body.id);
+      logSend({ kind: "builder-page-delete", id: body.id });
+      send(res, 200, JSON.stringify({ ok: true, ...snap }));
+      return;
+    }
+
+    send(res, 404, JSON.stringify({ ok: false, error: "Unknown Builder Pages route" }));
+  } catch (error) {
+    send(res, Number(error.status) || 400, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
 async function handleArtStudioApi(req, res) {
   const url = new URL(req.url, "http://diary.local");
   const pathname = url.pathname;
@@ -1849,6 +1941,10 @@ async function handleHttpRequest(req, res) {
     await handleArtStudioApi(req, res);
     return;
   }
+  if (requestPath.startsWith("/api/builder/")) {
+    await handleBuilderPagesApi(req, res);
+    return;
+  }
   if (requestPath === "/api/config") {
     send(res, 200, JSON.stringify({
       defaultTextEndpoint,
@@ -1873,7 +1969,7 @@ async function handleHttpRequest(req, res) {
     await handleLivePageJourneyApi(req, res);
     return;
   }
-  if (requestPath === "/api/live-page" || requestPath === "/api/live-page/content" || requestPath === "/api/live-page/template" || requestPath === "/api/live-page/render.png") {
+  if (requestPath === "/api/live-page" || requestPath === "/api/live-page/content" || requestPath === "/api/live-page/source" || requestPath === "/api/live-page/template" || requestPath === "/api/live-page/render.png") {
     await handleLivePageApi(req, res);
     return;
   }
@@ -1987,6 +2083,8 @@ await liveJourneyStore.recordStrokes(liveInkStore.snapshot().strokes, livePageSt
 }
 await liveJourneyStore.verifyContents();
 await artStudioStore.init();
+await builderPagesStore.init();
+await builderPagesStore.syncFromLivePage({ title: livePageStore.metadata().title, html: livePageStore.document() });
 liveWriteToken = await loadLiveWriteToken();
 
 server.listen(port, host, () => {

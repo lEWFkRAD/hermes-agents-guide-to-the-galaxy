@@ -1,4 +1,4 @@
-use crate::bridge::{ArtworkMeta, BridgeClient, SessionSummary};
+use crate::bridge::{ArtworkMeta, BridgeClient, BuilderPageSummary, SessionSummary};
 use crate::config::{
     adjust_frontlight, frontlight_percent, read_battery_percent, read_clock_hhmm, read_frontlight,
     read_wifi_radio, set_wifi_radio, write_frontlight, ShellConfig,
@@ -18,6 +18,9 @@ use std::time::Instant;
 pub enum Screen {
     Home,
     Paper,
+    Builder,
+    BuilderPages,
+    BuilderCode,
     Art,
     ChatList,
     ChatView,
@@ -59,6 +62,8 @@ pub const ART_BRUSHES: [BrushSpec; 5] = [
 #[derive(Debug, Clone, Copy)]
 pub enum KeyboardTarget {
     PaperType,
+    BuilderPrompt,
+    BuilderSaveName,
     ArtPrompt,
     SettingBridgeUrl,
     SettingLanUrl,
@@ -86,9 +91,22 @@ enum BtnAction {
     PaperClear,
     PaperChat,
     PaperType,
-    PaperEditPage,
     PaperSend,
-    PaperRefresh,
+    // Builder (dedicated HTML studio)
+    BuilderNewPage,
+    BuilderUndo,
+    BuilderClear,
+    BuilderOpenCode,
+    BuilderRefresh,
+    BuilderPrompt,
+    BuilderApply,
+    BuilderOpenPages,
+    BuilderSaveCurrent,
+    BuilderSelectPage(String),
+    BuilderDeletePage(String),
+    BuilderBackToCanvas,
+    CodeScrollUp,
+    CodeScrollDown,
     // Art
     ArtNew,
     ArtCycleBrush,
@@ -149,13 +167,20 @@ pub struct App {
     // Offline outbox
     pub outbox_items: Vec<OutboxItem>,
 
-    // Paper / Live HTML Builder state
-    pub builder_mode: bool,
+    // Paper (pure writing & chat)
+    pub paper_strokes: Vec<Stroke>,
+    active_paper_stroke: Option<Stroke>,
+
+    // Dedicated HTML Builder state (separate from Paper!)
     pub live_title: String,
     pub live_revision: String,
     pub live_image: Option<Canvas>,
-    pub paper_strokes: Vec<Stroke>,
-    active_paper_stroke: Option<Stroke>,
+    pub live_html_source: String,
+    pub builder_strokes: Vec<Stroke>,
+    active_builder_stroke: Option<Stroke>,
+    pub builder_pages: Vec<BuilderPageSummary>,
+    pub builder_active_page_id: Option<String>,
+    pub code_scroll: usize,
 
     // Art Studio state
     pub art_meta: Option<ArtworkMeta>,
@@ -188,8 +213,10 @@ impl App {
             .to_path_buf();
         let store = LocalStore::new(store_root);
         let paper_strokes = store.load_strokes("paper");
+        let builder_strokes = store.load_strokes("builder");
         let art_strokes = store.load_strokes("art");
         let (live_title, live_revision, live_image) = store.load_cached_live();
+        let live_html_source = store.load_cached_html();
         let (art_meta, art_image) = store.load_cached_art();
         let outbox_items = store.list_outbox();
         let bridge_status = if cfg.air_gap {
@@ -211,12 +238,17 @@ impl App {
             sleeping: false,
             saved_frontlight: (0, 0),
             outbox_items,
-            builder_mode: false,
+            paper_strokes,
+            active_paper_stroke: None,
             live_title,
             live_revision,
             live_image,
-            paper_strokes,
-            active_paper_stroke: None,
+            live_html_source,
+            builder_strokes,
+            active_builder_stroke: None,
+            builder_pages: Vec::new(),
+            builder_active_page_id: None,
+            code_scroll: 0,
             art_meta,
             art_image,
             art_history: Vec::new(),
@@ -252,6 +284,8 @@ impl App {
             "outbox_count": self.outbox_items.len(),
             "frontlight_pct": frontlight_percent(),
             "paper_strokes": self.paper_strokes.len(),
+            "builder_strokes": self.builder_strokes.len(),
+            "builder_pages": self.builder_pages.len(),
             "art_strokes": self.art_strokes.len(),
             "has_html_page": self.live_image.is_some(),
             "has_artwork": self.art_image.is_some(),
@@ -400,6 +434,9 @@ impl App {
         match self.screen {
             Screen::Home => self.draw_home(&mut display.canvas, w, h),
             Screen::Paper => self.draw_paper(&mut display.canvas, w, h),
+            Screen::Builder => self.draw_builder(&mut display.canvas, w, h),
+            Screen::BuilderPages => self.draw_builder_pages(&mut display.canvas, w, h),
+            Screen::BuilderCode => self.draw_builder_code(&mut display.canvas, w, h),
             Screen::Art => self.draw_art(&mut display.canvas, w, h),
             Screen::ChatList => self.draw_chat_list(&mut display.canvas, w, h),
             Screen::ChatView => self.draw_text_viewer(&mut display.canvas, w, h, false),
@@ -630,22 +667,7 @@ impl App {
     }
 
     fn draw_paper(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
-        let title = if self.live_image.is_some() && !self.live_title.is_empty() {
-            self.live_title.clone()
-        } else if self.builder_mode {
-            "Builder".to_string()
-        } else {
-            "Hermes Paper".to_string()
-        };
-        let mode_str = if self.live_image.is_some() {
-            "Builder · HTML"
-        } else if self.builder_mode {
-            "HTML Builder"
-        } else if self.cfg.ruled_paper {
-            "Ruled paper"
-        } else {
-            "Blank paper"
-        };
+        let mode_str = if self.cfg.ruled_paper { "Ruled paper" } else { "Blank paper" };
         let strokes_str = if self.paper_strokes.is_empty() {
             "Ready".to_string()
         } else if self.paper_strokes.len() == 1 {
@@ -658,26 +680,24 @@ impl App {
             canvas,
             w,
             Some(("< Home", BtnAction::GoHome)),
-            &title,
+            "Hermes Paper",
             &sub,
-            Some(("Refresh", BtnAction::PaperRefresh)),
+            Some(("Chat", BtnAction::PaperChat)),
         );
 
         let bar_h = 112;
         let bar_y = top + 8;
-        let html_btn_lbl = if self.live_image.is_some() { "Edit HTML" } else { "Build HTML" };
-        let specs: [(&str, bool, BtnAction); 7] = [
+        let specs: [(&str, bool, BtnAction); 6] = [
             ("New Paper", false, BtnAction::PaperNew),
             ("Undo", false, BtnAction::PaperUndo),
             ("Clear", false, BtnAction::PaperClear),
             ("Chat", false, BtnAction::PaperChat),
             ("Type", false, BtnAction::PaperType),
-            (html_btn_lbl, false, BtnAction::PaperEditPage),
             ("Send", true, BtnAction::PaperSend),
         ];
         let pad_x = 18;
-        let gap = 12;
-        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
+        let gap = 14;
+        let btn_w = (w - pad_x * 2 - gap * 5) / 6;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
             let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
             self.draw_button(canvas, r, lbl, prim, act);
@@ -692,40 +712,293 @@ impl App {
     }
 
     fn paint_paper_canvas(&self, canvas: &mut Canvas, crect: Rect) {
-        if let Some(ref img) = self.live_image {
-            canvas.blit_fit_gray(img, crect, false);
-        } else {
-            canvas.fill_rect(crect, WHITE);
-            if self.cfg.ruled_paper && !self.builder_mode {
-                let mut y = crect.y + 110;
-                while y < crect.y + crect.h - 40 {
-                    canvas.fill_rect(Rect::new(56, y, crect.w - 112, 2), RULE_GRAY);
-                    y += 84;
-                }
+        canvas.fill_rect(crect, WHITE);
+        if self.cfg.ruled_paper {
+            let mut y = crect.y + 110;
+            while y < crect.y + crect.h - 40 {
+                canvas.fill_rect(Rect::new(56, y, crect.w - 112, 2), RULE_GRAY);
+                y += 84;
             }
-            if self.paper_strokes.is_empty() && self.active_paper_stroke.is_none() {
-                let hint = if self.builder_mode {
-                    "Sketch an HTML layout or tap Type to build a live page with Hermes."
-                } else {
-                    "Write anywhere on the paper, then tap Send."
-                };
-                self.fonts.draw_centered(
-                    canvas,
-                    crect.x + crect.w / 2,
-                    crect.y + 58,
-                    hint,
-                    28.0,
-                    false,
-                    MID_GRAY,
-                    Some(crect.w - 120),
-                );
-            }
+        }
+        if self.paper_strokes.is_empty() && self.active_paper_stroke.is_none() {
+            self.fonts.draw_centered(
+                canvas,
+                crect.x + crect.w / 2,
+                crect.y + 58,
+                "Write anywhere on the paper, then tap Send.",
+                28.0,
+                false,
+                MID_GRAY,
+                Some(crect.w - 120),
+            );
         }
         for s in &self.paper_strokes {
             draw_stroke_on(canvas, crect, s, None);
         }
         if let Some(ref s) = self.active_paper_stroke {
             draw_stroke_on(canvas, crect, s, None);
+        }
+    }
+
+    fn draw_builder(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let title = if self.live_image.is_some() && !self.live_title.is_empty() {
+            self.live_title.clone()
+        } else {
+            "HTML Builder".to_string()
+        };
+        let state_str = if self.live_image.is_some() {
+            "Live HTML"
+        } else {
+            "Blueprint Grid"
+        };
+        let markup_str = if self.builder_strokes.is_empty() {
+            "No markups".to_string()
+        } else if self.builder_strokes.len() == 1 {
+            "1 markup".to_string()
+        } else {
+            format!("{} markups", self.builder_strokes.len())
+        };
+        let sub = format!("{state_str}  ·  {markup_str}  ·  {}", self.bridge_status);
+        let pages_lbl = if self.builder_pages.is_empty() {
+            "Pages".to_string()
+        } else {
+            format!("Pages ({})", self.builder_pages.len())
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            &title,
+            &sub,
+            Some((pages_lbl.as_str(), BtnAction::BuilderOpenPages)),
+        );
+
+        let bar_h = 112;
+        let bar_y = top + 8;
+        let action_lbl = if self.live_image.is_some() { "Apply" } else { "Build" };
+        let specs: [(&str, bool, BtnAction); 7] = [
+            ("New Page", false, BtnAction::BuilderNewPage),
+            ("Undo", false, BtnAction::BuilderUndo),
+            ("Clear", false, BtnAction::BuilderClear),
+            ("Code", false, BtnAction::BuilderOpenCode),
+            ("Refresh", false, BtnAction::BuilderRefresh),
+            ("Prompt", false, BtnAction::BuilderPrompt),
+            (action_lbl, true, BtnAction::BuilderApply),
+        ];
+        let pad_x = 18;
+        let gap = 12;
+        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
+        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
+            self.draw_button(canvas, r, lbl, prim, act);
+        }
+
+        let div_y = bar_y + bar_h - 4;
+        canvas.fill_rect(Rect::new(0, div_y, w, 4), BLACK);
+
+        let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
+        self.canvas_rect = crect;
+        self.paint_builder_canvas(canvas, crect);
+    }
+
+    fn paint_builder_canvas(&self, canvas: &mut Canvas, crect: Rect) {
+        if let Some(ref img) = self.live_image {
+            canvas.blit_fit_gray(img, crect, false);
+        } else {
+            // Distinct blueprint dot-grid wireframe canvas (completely different from Paper's ruled lines)
+            canvas.fill_rect(crect, WHITE);
+            let frame = Rect::new(crect.x + 36, crect.y + 32, crect.w - 72, crect.h - 64);
+            canvas.fill_rounded_rect(frame, 16, WHITE, Some((2, RULE_GRAY)));
+            let step = 64;
+            let mut y = frame.y + 48;
+            while y < frame.y + frame.h - 24 {
+                let mut x = frame.x + 48;
+                while x < frame.x + frame.w - 24 {
+                    canvas.fill_rect(Rect::new(x, y, 4, 4), MID_GRAY);
+                    x += step;
+                }
+                y += step;
+            }
+            if self.builder_strokes.is_empty() && self.active_builder_stroke.is_none() {
+                let box_r = Rect::new(crect.x + crect.w / 2 - 520, crect.y + 56, 1040, 86);
+                canvas.fill_rounded_rect(box_r, 14, WHITE, Some((2, RULE_GRAY)));
+                self.fonts.draw_centered(
+                    canvas,
+                    box_r.x + box_r.w / 2,
+                    box_r.y + box_r.h / 2,
+                    "Sketch an HTML wireframe or tap Prompt, then tap Build.",
+                    27.0,
+                    false,
+                    DARK_GRAY,
+                    Some(box_r.w - 40),
+                );
+            }
+        }
+        for s in &self.builder_strokes {
+            draw_stroke_on(canvas, crect, s, None);
+        }
+        if let Some(ref s) = self.active_builder_stroke {
+            draw_stroke_on(canvas, crect, s, None);
+        }
+    }
+
+    fn draw_builder_pages(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let count = self.builder_pages.len();
+        let sub = format!("{count} saved HTML page{}  ·  Tap any page to open", if count == 1 { "" } else { "s" });
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Builder", BtnAction::BuilderBackToCanvas)),
+            "Builder Pages",
+            &sub,
+            Some(("Save Page", BtnAction::BuilderSaveCurrent)),
+        );
+
+        let pad = 44;
+        let mut y = top + 30;
+
+        // Prominent "+ New Blank Page" action at top
+        let new_r = Rect::new(pad, y, w - pad * 2, 118);
+        self.draw_button(canvas, new_r, "+  New Blank HTML Page  (Auto-saves current)", true, BtnAction::BuilderNewPage);
+        y += 144;
+
+        if self.builder_pages.is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                h / 2,
+                "No saved pages yet. Build an HTML page and tap Save Current.",
+                33.0,
+                false,
+                DARK_GRAY,
+                Some(w - 120),
+            );
+            return;
+        }
+
+        let row_h = 142;
+        let max_rows = ((h - y - 40) / (row_h + 18)).max(1) as usize;
+        let items: Vec<BuilderPageSummary> = self.builder_pages.iter().take(max_rows).cloned().collect();
+        let active_id = self.builder_active_page_id.clone();
+
+        for pg in items {
+            let is_active = active_id.as_deref() == Some(pg.id.as_str());
+            let r = Rect::new(pad, y, w - pad * 2, row_h);
+            let fill = if is_active { LIGHT_BG } else { WHITE };
+            canvas.fill_rounded_rect(r, 16, fill, Some((if is_active { 5 } else { 3 }, BLACK)));
+
+            let title = if pg.title.is_empty() { "Untitled Page".to_string() } else { pg.title.clone() };
+            let badge = if is_active { "  [ACTIVE]" } else { "" };
+            self.fonts.draw_text(
+                canvas,
+                r.x + 32,
+                r.y + 28,
+                &format!("{title}{badge}"),
+                34.0,
+                true,
+                BLACK,
+                Some(r.w - 460),
+            );
+            let kb = (pg.bytes as f32 / 1024.0).max(0.1);
+            let date_part = pg.updated_at.get(..16).unwrap_or(&pg.updated_at).replace('T', " ");
+            let meta = format!("{kb:.1} KB  ·  {date_part}");
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 82, &meta, 24.0, false, DARK_GRAY, Some(r.w - 460));
+
+            let open_r = Rect::new(r.x + r.w - 412, r.y + 26, 186, 90);
+            let del_r = Rect::new(r.x + r.w - 208, r.y + 26, 182, 90);
+            self.draw_button(canvas, open_r, "Open", !is_active, BtnAction::BuilderSelectPage(pg.id.clone()));
+            self.draw_button(canvas, del_r, "Delete", false, BtnAction::BuilderDeletePage(pg.id));
+            y += row_h + 18;
+        }
+    }
+
+    fn draw_builder_code(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let title = if !self.live_title.is_empty() {
+            format!("HTML Source · {}", self.live_title)
+        } else {
+            "HTML Source".to_string()
+        };
+        let line_count = self.live_html_source.lines().count();
+        let sub = if self.live_html_source.trim().is_empty() {
+            "No HTML generated yet".to_string()
+        } else {
+            format!("{line_count} lines  ·  {} bytes  ·  Swipe or use Up/Down", self.live_html_source.len())
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Builder", BtnAction::BuilderBackToCanvas)),
+            &title,
+            &sub,
+            Some(("Prompt Edit", BtnAction::BuilderPrompt)),
+        );
+
+        let footer_h = 156;
+        let code_box = Rect::new(36, top + 20, w - 72, h - top - footer_h - 36);
+        canvas.fill_rounded_rect(code_box, 14, LIGHT_BG, Some((3, BLACK)));
+
+        if self.live_html_source.trim().is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                code_box.x + code_box.w / 2,
+                code_box.y + code_box.h / 2,
+                "Blank canvas — sketch or prompt Hermes to generate HTML source.",
+                32.0,
+                false,
+                DARK_GRAY,
+                Some(code_box.w - 80),
+            );
+        } else {
+            // Wrap long HTML lines while keeping explicit line numbers
+            let mut display_lines: Vec<String> = Vec::new();
+            let text_w = code_box.w - 64;
+            for (idx, line) in self.live_html_source.lines().enumerate() {
+                let expanded = line.replace('\t', "  ");
+                let wrapped = self.fonts.wrap_lines(&expanded, 25.0, false, text_w - 92);
+                if wrapped.is_empty() {
+                    display_lines.push(format!("{:03} |", idx + 1));
+                } else {
+                    for (sub_i, seg) in wrapped.into_iter().enumerate() {
+                        if sub_i == 0 {
+                            display_lines.push(format!("{:03} | {seg}", idx + 1));
+                        } else {
+                            display_lines.push(format!("    | {seg}"));
+                        }
+                    }
+                }
+            }
+            let line_h = 38;
+            let visible = ((code_box.h - 40) / line_h).max(1) as usize;
+            if self.code_scroll > display_lines.len().saturating_sub(visible) {
+                self.code_scroll = display_lines.len().saturating_sub(visible);
+            }
+            for (i, line) in display_lines.iter().skip(self.code_scroll).take(visible).enumerate() {
+                self.fonts.draw_text(
+                    canvas,
+                    code_box.x + 28,
+                    code_box.y + 20 + i as i32 * line_h,
+                    line,
+                    25.0,
+                    false,
+                    BLACK,
+                    Some(text_w),
+                );
+            }
+        }
+
+        let fy = h - footer_h + 16;
+        canvas.fill_rect(Rect::new(0, h - footer_h, w, 3), BLACK);
+        let pad = 28;
+        let gap = 16;
+        let specs: [(&str, bool, BtnAction); 4] = [
+            ("Back to Builder", true, BtnAction::BuilderBackToCanvas),
+            ("Prompt Edit", false, BtnAction::BuilderPrompt),
+            ("Up", false, BtnAction::CodeScrollUp),
+            ("Down", false, BtnAction::CodeScrollDown),
+        ];
+        let bw = (w - pad * 2 - gap * 3) / 4;
+        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+            self.draw_button(canvas, Rect::new(pad + i as i32 * (bw + gap), fy, bw, 112), lbl, prim, act);
         }
     }
 
@@ -1150,18 +1423,30 @@ impl App {
                         self.viewer_scroll = self.viewer_scroll.saturating_sub(10);
                         self.render(display, Waveform::Gl16);
                     }
+                } else if matches!(self.screen, Screen::BuilderCode) {
+                    if dy < -60 {
+                        self.code_scroll += 16;
+                        self.render(display, Waveform::Gl16);
+                    } else if dy > 60 {
+                        self.code_scroll = self.code_scroll.saturating_sub(16);
+                        self.render(display, Waveform::Gl16);
+                    }
                 }
             }
             InputEvent::PenDown { x, y, pressure, tool } => {
                 // Allow stylus to tap buttons on non-canvas screens OR above the canvas bar!
-                if !matches!(self.screen, Screen::Paper | Screen::Art) || !self.canvas_rect.contains(x, y) {
+                if !matches!(self.screen, Screen::Paper | Screen::Builder | Screen::Art)
+                    || !self.canvas_rect.contains(x, y)
+                {
                     self.handle_tap(x, y, display);
                     return;
                 }
                 self.on_pen_down(x, y, pressure, tool, display);
             }
             InputEvent::PenMove { x, y, pressure, tool } => {
-                if matches!(self.screen, Screen::Paper | Screen::Art) && self.canvas_rect.contains(x, y) {
+                if matches!(self.screen, Screen::Paper | Screen::Builder | Screen::Art)
+                    && self.canvas_rect.contains(x, y)
+                {
                     self.on_pen_move(x, y, pressure, tool, display);
                 }
             }
@@ -1198,13 +1483,15 @@ impl App {
 
         let stroke = Stroke { points: vec![(cx, cy, thickness)], color };
         let was_empty = match self.screen {
-            Screen::Paper => self.paper_strokes.is_empty() && self.live_image.is_none(),
+            Screen::Paper => self.paper_strokes.is_empty(),
+            Screen::Builder => self.builder_strokes.is_empty() && self.live_image.is_none(),
             Screen::Art => self.art_strokes.is_empty() && self.art_image.is_none(),
             _ => false,
         };
 
         match self.screen {
             Screen::Paper => self.active_paper_stroke = Some(stroke),
+            Screen::Builder => self.active_builder_stroke = Some(stroke),
             Screen::Art => self.active_art_stroke = Some(stroke),
             _ => return,
         }
@@ -1231,6 +1518,7 @@ impl App {
 
         let active = match self.screen {
             Screen::Paper => self.active_paper_stroke.as_mut(),
+            Screen::Builder => self.active_builder_stroke.as_mut(),
             Screen::Art => self.active_art_stroke.as_mut(),
             _ => None,
         };
@@ -1268,6 +1556,10 @@ impl App {
                 self.paper_strokes.push(s);
                 self.store.save_strokes("paper", &self.paper_strokes);
             }),
+            Screen::Builder => self.active_builder_stroke.take().map(|s| {
+                self.builder_strokes.push(s);
+                self.store.save_strokes("builder", &self.builder_strokes);
+            }),
             Screen::Art => self.active_art_stroke.take().map(|s| {
                 self.art_strokes.push(s);
                 self.store.save_strokes("art", &self.art_strokes);
@@ -1290,22 +1582,7 @@ impl App {
 
         let (title, sub) = match self.screen {
             Screen::Paper => {
-                let title = if self.live_image.is_some() && !self.live_title.is_empty() {
-                    self.live_title.clone()
-                } else if self.builder_mode {
-                    "Builder".to_string()
-                } else {
-                    "Hermes Paper".to_string()
-                };
-                let mode_str = if self.live_image.is_some() {
-                    "Builder · HTML"
-                } else if self.builder_mode {
-                    "HTML Builder"
-                } else if self.cfg.ruled_paper {
-                    "Ruled paper"
-                } else {
-                    "Blank paper"
-                };
+                let mode_str = if self.cfg.ruled_paper { "Ruled paper" } else { "Blank paper" };
                 let strokes_str = if self.paper_strokes.is_empty() {
                     "Ready".to_string()
                 } else if self.paper_strokes.len() == 1 {
@@ -1313,7 +1590,30 @@ impl App {
                 } else {
                     format!("{} strokes", self.paper_strokes.len())
                 };
-                (title, format!("{mode_str}  ·  {strokes_str}  ·  {}", self.bridge_status))
+                (
+                    "Hermes Paper".to_string(),
+                    format!("{mode_str}  ·  {strokes_str}  ·  {}", self.bridge_status),
+                )
+            }
+            Screen::Builder => {
+                let title = if self.live_image.is_some() && !self.live_title.is_empty() {
+                    self.live_title.clone()
+                } else {
+                    "HTML Builder".to_string()
+                };
+                let state_str = if self.live_image.is_some() {
+                    "Live HTML"
+                } else {
+                    "Blueprint Grid"
+                };
+                let markup_str = if self.builder_strokes.is_empty() {
+                    "No markups".to_string()
+                } else if self.builder_strokes.len() == 1 {
+                    "1 markup".to_string()
+                } else {
+                    format!("{} markups", self.builder_strokes.len())
+                };
+                (title, format!("{state_str}  ·  {markup_str}  ·  {}", self.bridge_status))
             }
             Screen::Art => {
                 let title = self
@@ -1349,6 +1649,13 @@ impl App {
                 });
                 (self.paper_strokes.len() != before, "paper")
             }
+            Screen::Builder => {
+                let before = self.builder_strokes.len();
+                self.builder_strokes.retain(|s| {
+                    !s.points.iter().any(|&(px, py, _)| (px - cx).pow(2) + (py - cy).pow(2) <= r2)
+                });
+                (self.builder_strokes.len() != before, "builder")
+            }
             Screen::Art => {
                 let before = self.art_strokes.len();
                 self.art_strokes.retain(|s| {
@@ -1359,10 +1666,10 @@ impl App {
             _ => return,
         };
         if changed {
-            if kind == "paper" {
-                self.store.save_strokes("paper", &self.paper_strokes);
-            } else {
-                self.store.save_strokes("art", &self.art_strokes);
+            match kind {
+                "paper" => self.store.save_strokes("paper", &self.paper_strokes),
+                "builder" => self.store.save_strokes("builder", &self.builder_strokes),
+                _ => self.store.save_strokes("art", &self.art_strokes),
             }
             self.render(display, Waveform::Gl16);
         }
@@ -1378,15 +1685,14 @@ impl App {
                 self.render(display, Waveform::Gc16Full);
             }
             BtnAction::OpenNewPaper => {
-                self.builder_mode = false;
-                self.start_new_paper(display);
+                self.screen = Screen::Paper;
+                self.render(display, Waveform::Gc16Full);
             }
             BtnAction::OpenCurrentPage => {
-                self.builder_mode = true;
-                self.screen = Screen::Paper;
+                self.screen = Screen::Builder;
                 self.render(display, Waveform::Gl16);
                 if !self.cfg.air_gap {
-                    self.refresh_live_page(display);
+                    self.refresh_builder_page(display);
                 } else if self.live_image.is_some() {
                     self.set_toast("Air-Gapped · Showing cached Builder page");
                     self.render(display, Waveform::Du);
@@ -1423,7 +1729,7 @@ impl App {
             BtnAction::LaunchKoreader => {
                 self.exit_action = ExitAction::LaunchKoreader;
             }
-            // Paper actions
+            // Paper actions (pure writing & chat — never touches Builder HTML!)
             BtnAction::PaperNew => self.start_new_paper(display),
             BtnAction::PaperUndo => {
                 if self.paper_strokes.pop().is_some() {
@@ -1436,7 +1742,6 @@ impl App {
                 self.store.save_strokes("paper", &self.paper_strokes);
                 self.render(display, Waveform::Gl16);
             }
-            BtnAction::PaperRefresh => self.refresh_live_page(display),
             BtnAction::PaperChat => {
                 if self.cfg.notebook_session_id.is_empty() {
                     self.handle_action_open_chat_list(display);
@@ -1446,29 +1751,86 @@ impl App {
                 }
             }
             BtnAction::PaperType => {
-                let (title, placeholder, submit) = if self.builder_mode {
-                    (
-                        "HTML Builder",
-                        "Describe the HTML page or layout change you want Hermes to build…",
-                        "Build HTML",
-                    )
-                } else {
-                    (
-                        "Message Hermes",
-                        "Write a note, ask a question, or ask Hermes to build an HTML page…",
-                        "Send to Hermes",
-                    )
-                };
                 self.keyboard = Some((
-                    OnScreenKeyboard::new(title, placeholder, submit, ""),
+                    OnScreenKeyboard::new(
+                        "Message Hermes",
+                        "Write a note or ask Hermes a question…",
+                        "Send to Hermes",
+                        "",
+                    ),
                     KeyboardTarget::PaperType,
                 ));
                 self.render(display, Waveform::Du);
             }
-            BtnAction::PaperEditPage => self.send_paper_ink(Some("redline"), display),
-            BtnAction::PaperSend => {
-                let intent = if self.builder_mode { Some("redline") } else { None };
-                self.send_paper_ink(intent, display);
+            BtnAction::PaperSend => self.send_paper_ink(display),
+            // Dedicated HTML Builder actions
+            BtnAction::BuilderNewPage => self.new_builder_page(display),
+            BtnAction::BuilderUndo => {
+                if self.builder_strokes.pop().is_some() {
+                    self.store.save_strokes("builder", &self.builder_strokes);
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::BuilderClear => {
+                self.builder_strokes.clear();
+                self.store.save_strokes("builder", &self.builder_strokes);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::BuilderOpenCode => self.open_builder_code(display),
+            BtnAction::BuilderRefresh => self.refresh_builder_page(display),
+            BtnAction::BuilderPrompt => {
+                let (title, placeholder, submit) = if self.live_image.is_some() {
+                    (
+                        "Edit HTML Page",
+                        "Describe layout, style, or content changes for this HTML page…",
+                        "Apply Edits",
+                    )
+                } else {
+                    (
+                        "Build HTML Page",
+                        "Describe the HTML page or mini-app Hermes should build…",
+                        "Build HTML",
+                    )
+                };
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(title, placeholder, submit, ""),
+                    KeyboardTarget::BuilderPrompt,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::BuilderApply => self.send_builder_ink(display),
+            BtnAction::BuilderOpenPages => self.open_builder_pages(display),
+            BtnAction::BuilderSaveCurrent => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap Mode ON · Page is cached locally.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                let default_name = self.live_title.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Save HTML Page As",
+                        "Page name (e.g. Weekly Dashboard)…",
+                        "Save Page",
+                        &default_name,
+                    ),
+                    KeyboardTarget::BuilderSaveName,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::BuilderSelectPage(id) => self.select_builder_page(&id, display),
+            BtnAction::BuilderDeletePage(id) => self.delete_builder_page(&id, display),
+            BtnAction::BuilderBackToCanvas => {
+                self.screen = Screen::Builder;
+                self.render(display, Waveform::Gc16Full);
+            }
+            BtnAction::CodeScrollUp => {
+                self.code_scroll = self.code_scroll.saturating_sub(20);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::CodeScrollDown => {
+                self.code_scroll += 20;
+                self.render(display, Waveform::Gl16);
             }
             // Art actions
             BtnAction::ArtNew => {
@@ -1547,7 +1909,7 @@ impl App {
                 self.render(display, Waveform::Gc16Full);
             }
             BtnAction::ReplyBackToPage => {
-                self.screen = Screen::Paper;
+                self.screen = if self.reply_page_updated { Screen::Builder } else { Screen::Paper };
                 self.render(display, Waveform::Gc16Full);
             }
             BtnAction::ReplyTypeFollowup | BtnAction::ChatReplyType => {
@@ -1701,8 +2063,17 @@ impl App {
                     self.render(display, Waveform::Gl16);
                     return;
                 }
-                let intent = if self.builder_mode { Some("redline") } else { None };
-                self.send_paper_payload(Some(text.trim()), None, intent, false, display);
+                self.send_paper_payload(Some(text.trim()), None, false, display);
+            }
+            KeyboardTarget::BuilderPrompt => {
+                if text.trim().is_empty() {
+                    self.render(display, Waveform::Gl16);
+                    return;
+                }
+                self.send_builder_prompt(text.trim(), display);
+            }
+            KeyboardTarget::BuilderSaveName => {
+                self.save_builder_page(text.trim(), display);
             }
             KeyboardTarget::ArtPrompt => {
                 let mode = if self.art_image.is_some() { "edit" } else { "generate" };
@@ -1751,77 +2122,28 @@ impl App {
     fn start_new_paper(&mut self, display: &mut Display) {
         self.cfg.notebook_session_id.clear();
         self.save_cfg();
-        if !self.cfg.air_gap {
-            let prev_rev = self.live_revision.clone();
-            if let Ok(meta) = self.bridge.create_blank_paper(&self.cfg, &prev_rev) {
-                self.live_revision = meta.revision;
-            }
-        }
-        self.live_title.clear();
-        self.live_image = None;
         self.paper_strokes.clear();
-        self.store.save_cached_live("", &self.live_revision, None);
         self.store.save_strokes("paper", &self.paper_strokes);
         self.screen = Screen::Paper;
         self.render(display, Waveform::Gc16Full);
     }
 
-    fn refresh_live_page(&mut self, display: &mut Display) {
-        if self.cfg.air_gap {
-            self.bridge_status = "Air-Gapped".to_string();
-            self.set_toast("Air-Gap Mode ON · Using cached page.");
-            self.render(display, Waveform::Du);
-            return;
-        }
-        let Ok(meta) = self.bridge.fetch_live_page_meta(&self.cfg) else {
-            self.bridge_status = "Offline".to_string();
-            self.render(display, Waveform::Gl16);
-            return;
-        };
-        self.bridge_status = "Online".to_string();
-        self.live_revision = meta.revision;
-        self.live_title = meta.title.clone();
-        if meta.title.eq_ignore_ascii_case("Blank page") || meta.title.is_empty() {
-            self.live_image = None;
-            self.store.save_cached_live(&self.live_title, &self.live_revision, None);
-        } else {
-            self.draw_busy_banner(display, "Rendering HTML page…");
-            let crect = self.canvas_rect;
-            if let Ok(png) = self.bridge.fetch_live_page_png(&self.cfg, crect.w, crect.h) {
-                if let Ok(img) = Canvas::decode_image(&png) {
-                    self.store.save_cached_live(&self.live_title, &self.live_revision, Some(&png));
-                    self.live_image = Some(img);
-                }
-            }
-        }
-        self.render(display, Waveform::Gc16Full);
-    }
-
-    fn send_paper_ink(&mut self, intent: Option<&str>, display: &mut Display) {
+    fn send_paper_ink(&mut self, display: &mut Display) {
         if self.paper_strokes.is_empty() {
             self.set_toast("Write on the paper first, then tap Send.");
             self.render(display, Waveform::Du);
             return;
         }
         let crect = self.canvas_rect;
-        let png_bytes = if self.live_image.is_some() {
-            // Capture rendered HTML + your ink annotations together
-            let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
-            let local = Rect::new(0, 0, crect.w, crect.h);
-            self.paint_paper_canvas(&mut composite, local);
-            composite.encode_png()
-        } else {
-            // Pure white background + pure black strokes (no faint ruled lines -> cleanest OCR!)
-            let mut clean = Canvas::new(crect.w as usize, crect.h as usize);
-            let local = Rect::new(0, 0, crect.w, crect.h);
-            for s in &self.paper_strokes {
-                draw_stroke_on(&mut clean, local, s, Some(BLACK));
-            }
-            clean.encode_png()
-        };
+        // Pure white background + pure black strokes (no faint ruled lines -> cleanest OCR!)
+        let mut clean = Canvas::new(crect.w as usize, crect.h as usize);
+        let local = Rect::new(0, 0, crect.w, crect.h);
+        for s in &self.paper_strokes {
+            draw_stroke_on(&mut clean, local, s, Some(BLACK));
+        }
 
-        match png_bytes {
-            Ok(bytes) => self.send_paper_payload(None, Some(&bytes), intent, true, display),
+        match clean.encode_png() {
+            Ok(bytes) => self.send_paper_payload(None, Some(&bytes), true, display),
             Err(e) => {
                 self.set_toast(format!("Ink export failed: {e}"));
                 self.render(display, Waveform::Du);
@@ -1833,13 +2155,11 @@ impl App {
         &mut self,
         text: Option<&str>,
         png: Option<&[u8]>,
-        intent: Option<&str>,
         consume_ink: bool,
         display: &mut Display,
     ) {
-        let rev = self.live_revision.clone();
         if self.cfg.air_gap {
-            match self.store.enqueue_paper(text, png, intent, &rev) {
+            match self.store.enqueue_paper(text, png, None, "") {
                 Ok(_) => {
                     if consume_ink {
                         self.paper_strokes.clear();
@@ -1857,8 +2177,9 @@ impl App {
             return;
         }
 
-        self.draw_busy_banner(display, "Sending to Hermes…");
-        match self.bridge.send_note(&self.cfg, text, png, intent, &rev) {
+        self.draw_busy_banner(display, "Sending note to Hermes…");
+        let sess_id = self.cfg.notebook_session_id.clone();
+        match self.bridge.send_note(&self.cfg, &sess_id, text, png, None, "") {
             Ok(reply) => {
                 self.bridge_status = "Online".to_string();
                 if !reply.session_id.is_empty() {
@@ -1870,28 +2191,7 @@ impl App {
                     self.store.save_strokes("paper", &self.paper_strokes);
                 }
                 self.reply_page_updated = reply.page_changed;
-                if reply.page_changed {
-                    if let Ok(meta) = self.bridge.fetch_live_page_meta(&self.cfg) {
-                        self.live_revision = meta.revision;
-                        self.live_title = meta.title;
-                        let crect = self.canvas_rect;
-                        if let Ok(png_bytes) = self.bridge.fetch_live_page_png(&self.cfg, crect.w, crect.h) {
-                            if let Ok(img) = Canvas::decode_image(&png_bytes) {
-                                self.store.save_cached_live(
-                                    &self.live_title,
-                                    &self.live_revision,
-                                    Some(&png_bytes),
-                                );
-                                self.live_image = Some(img);
-                            }
-                        }
-                    }
-                }
-                self.viewer_title = if reply.page_changed {
-                    "Hermes · Page Updated".to_string()
-                } else {
-                    "Hermes".to_string()
-                };
+                self.viewer_title = "Hermes".to_string();
                 self.viewer_text = reply.text;
                 self.viewer_scroll = 0;
                 self.viewer_session_id = self.cfg.notebook_session_id.clone();
@@ -1901,7 +2201,7 @@ impl App {
             Err(e) => {
                 if self.should_queue_offline(&e) {
                     self.bridge_status = "Offline".to_string();
-                    match self.store.enqueue_paper(text, png, intent, &rev) {
+                    match self.store.enqueue_paper(text, png, None, "") {
                         Ok(_) => {
                             if consume_ink {
                                 self.paper_strokes.clear();
@@ -1921,6 +2221,315 @@ impl App {
                 self.render(display, Waveform::Gl16);
             }
         }
+    }
+
+    // ---- Dedicated HTML Builder Flows (Multi-Page, Stay-On-Page, Code) ----
+
+    fn sync_builder_render_and_source(&mut self, display: &mut Display) {
+        let Ok(meta) = self.bridge.fetch_live_page_meta(&self.cfg) else {
+            return;
+        };
+        self.live_revision = meta.revision;
+        self.live_title = meta.title.clone();
+        if meta.title.eq_ignore_ascii_case("Blank page") || meta.title.is_empty() {
+            self.live_image = None;
+            self.live_html_source.clear();
+            self.store.save_cached_live(&self.live_title, &self.live_revision, None);
+            self.store.save_cached_html("");
+        } else {
+            self.draw_busy_banner(display, "Rendering HTML page…");
+            let crect = self.canvas_rect;
+            if let Ok(png) = self.bridge.fetch_live_page_png(&self.cfg, crect.w, crect.h) {
+                if let Ok(img) = Canvas::decode_image(&png) {
+                    self.store.save_cached_live(&self.live_title, &self.live_revision, Some(&png));
+                    self.live_image = Some(img);
+                }
+            }
+            if let Ok(src) = self.bridge.fetch_live_page_source(&self.cfg) {
+                self.live_html_source = src.html;
+                self.store.save_cached_html(&self.live_html_source);
+            }
+        }
+        if let Ok(resp) = self.bridge.builder_list_pages(&self.cfg) {
+            self.builder_pages = resp.pages;
+            self.builder_active_page_id = resp.active_id;
+        }
+    }
+
+    fn refresh_builder_page(&mut self, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.bridge_status = "Air-Gapped".to_string();
+            self.set_toast("Air-Gap Mode ON · Using cached Builder page.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.bridge_status = "Online".to_string();
+        self.sync_builder_render_and_source(display);
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn send_builder_ink(&mut self, display: &mut Display) {
+        if self.builder_strokes.is_empty() {
+            self.set_toast("Sketch on the canvas or tap Prompt first.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let crect = self.canvas_rect;
+        let local = Rect::new(0, 0, crect.w, crect.h);
+        let png_bytes = if self.live_image.is_some() {
+            let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
+            self.paint_builder_canvas(&mut composite, local);
+            composite.encode_png()
+        } else {
+            let mut clean = Canvas::new(crect.w as usize, crect.h as usize);
+            for s in &self.builder_strokes {
+                draw_stroke_on(&mut clean, local, s, Some(BLACK));
+            }
+            clean.encode_png()
+        };
+        match png_bytes {
+            Ok(bytes) => self.submit_builder_request(None, Some(&bytes), true, display),
+            Err(e) => {
+                self.set_toast(format!("Markup export failed: {e}"));
+                self.render(display, Waveform::Du);
+            }
+        }
+    }
+
+    fn send_builder_prompt(&mut self, prompt: &str, display: &mut Display) {
+        // If user also sketched wireframes/markups on the canvas, include them along with the prompt!
+        let has_ink = !self.builder_strokes.is_empty();
+        let png_bytes = if has_ink {
+            let crect = self.canvas_rect;
+            let local = Rect::new(0, 0, crect.w, crect.h);
+            let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
+            if self.live_image.is_some() {
+                self.paint_builder_canvas(&mut composite, local);
+            } else {
+                for s in &self.builder_strokes {
+                    draw_stroke_on(&mut composite, local, s, Some(BLACK));
+                }
+            }
+            composite.encode_png().ok()
+        } else {
+            None
+        };
+        self.submit_builder_request(Some(prompt), png_bytes.as_deref(), has_ink, display);
+    }
+
+    fn submit_builder_request(
+        &mut self,
+        prompt: Option<&str>,
+        png: Option<&[u8]>,
+        consume_ink: bool,
+        display: &mut Display,
+    ) {
+        let rev = self.live_revision.clone();
+        if self.cfg.air_gap {
+            match self.store.enqueue_paper(prompt, png, Some("redline"), &rev) {
+                Ok(_) => {
+                    if consume_ink {
+                        self.builder_strokes.clear();
+                        self.store.save_strokes("builder", &self.builder_strokes);
+                    }
+                    self.outbox_items = self.store.list_outbox();
+                    self.set_toast(format!(
+                        "Air-Gapped · Builder edit queued ({} pending)",
+                        self.outbox_items.len()
+                    ));
+                }
+                Err(e) => self.set_toast(format!("Outbox save failed: {e}")),
+            }
+            self.screen = Screen::Builder;
+            self.render(display, Waveform::Gl16);
+            return;
+        }
+
+        self.draw_busy_banner(
+            display,
+            if self.live_image.is_some() {
+                "Hermes is updating your HTML page…"
+            } else {
+                "Hermes is building your HTML page…"
+            },
+        );
+        let sess_id = self.cfg.builder_session_id.clone();
+        match self.bridge.send_note(&self.cfg, &sess_id, prompt, png, Some("redline"), &rev) {
+            Ok(reply) => {
+                self.bridge_status = "Online".to_string();
+                if !reply.session_id.is_empty() {
+                    self.cfg.builder_session_id = reply.session_id.clone();
+                    self.save_cfg();
+                }
+                if consume_ink {
+                    self.builder_strokes.clear();
+                    self.store.save_strokes("builder", &self.builder_strokes);
+                }
+                // Stay right on the Builder canvas and live-update the rendered HTML!
+                if reply.page_changed {
+                    self.sync_builder_render_and_source(display);
+                    let summary: String = reply.text.lines().next().unwrap_or("HTML page updated!").chars().take(68).collect();
+                    self.set_toast(if summary.trim().is_empty() {
+                        "HTML page updated!".to_string()
+                    } else {
+                        summary
+                    });
+                    self.screen = Screen::Builder;
+                    self.render(display, Waveform::Gc16Full);
+                } else {
+                    let summary: String = reply.text.chars().take(72).collect();
+                    self.set_toast(if summary.trim().is_empty() {
+                        "Hermes replied (HTML unchanged).".to_string()
+                    } else {
+                        summary
+                    });
+                    self.screen = Screen::Builder;
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            Err(e) => {
+                if self.should_queue_offline(&e) {
+                    self.bridge_status = "Offline".to_string();
+                    match self.store.enqueue_paper(prompt, png, Some("redline"), &rev) {
+                        Ok(_) => {
+                            if consume_ink {
+                                self.builder_strokes.clear();
+                                self.store.save_strokes("builder", &self.builder_strokes);
+                            }
+                            self.outbox_items = self.store.list_outbox();
+                            self.set_toast(format!(
+                                "Offline · Builder edit queued ({} pending)",
+                                self.outbox_items.len()
+                            ));
+                        }
+                        Err(oe) => self.set_toast(format!("Offline & outbox error: {oe}")),
+                    }
+                } else {
+                    self.set_toast(format!("Builder failed: {e}"));
+                }
+                self.screen = Screen::Builder;
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    fn open_builder_pages(&mut self, display: &mut Display) {
+        if !self.cfg.air_gap {
+            self.draw_busy_banner(display, "Loading saved HTML pages…");
+            match self.bridge.builder_list_pages(&self.cfg) {
+                Ok(resp) => {
+                    self.builder_pages = resp.pages;
+                    self.builder_active_page_id = resp.active_id;
+                }
+                Err(e) => self.set_toast(e),
+            }
+        }
+        self.screen = Screen::BuilderPages;
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn open_builder_code(&mut self, display: &mut Display) {
+        if !self.cfg.air_gap {
+            self.draw_busy_banner(display, "Loading HTML source…");
+            match self.bridge.fetch_live_page_source(&self.cfg) {
+                Ok(src) => {
+                    self.live_html_source = src.html;
+                    if !src.title.is_empty() {
+                        self.live_title = src.title;
+                    }
+                    if !src.revision.is_empty() {
+                        self.live_revision = src.revision;
+                    }
+                    self.store.save_cached_html(&self.live_html_source);
+                }
+                Err(e) => self.set_toast(e),
+            }
+        }
+        self.code_scroll = 0;
+        self.screen = Screen::BuilderCode;
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn save_builder_page(&mut self, title: &str, display: &mut Display) {
+        self.draw_busy_banner(display, "Saving HTML page…");
+        match self.bridge.builder_save_page(&self.cfg, if title.is_empty() { None } else { Some(title) }) {
+            Ok(resp) => {
+                self.builder_pages = resp.pages;
+                self.builder_active_page_id = resp.active_id;
+                self.set_toast("Saved page to Builder library.");
+            }
+            Err(e) => self.set_toast(format!("Save failed: {e}")),
+        }
+        self.screen = Screen::BuilderPages;
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn new_builder_page(&mut self, display: &mut Display) {
+        if !self.cfg.air_gap {
+            self.draw_busy_banner(display, "Starting new blank HTML page…");
+            match self.bridge.builder_new_page(&self.cfg) {
+                Ok((meta, resp)) => {
+                    self.live_revision = meta.revision;
+                    self.builder_pages = resp.pages;
+                    self.builder_active_page_id = resp.active_id;
+                }
+                Err(e) => self.set_toast(e),
+            }
+        }
+        self.cfg.builder_session_id.clear();
+        self.save_cfg();
+        self.live_title.clear();
+        self.live_image = None;
+        self.live_html_source.clear();
+        self.builder_strokes.clear();
+        self.store.save_cached_live("", &self.live_revision, None);
+        self.store.save_cached_html("");
+        self.store.save_strokes("builder", &self.builder_strokes);
+        self.screen = Screen::Builder;
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn select_builder_page(&mut self, id: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap Mode is active.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Opening saved HTML page…");
+        match self.bridge.builder_open_page(&self.cfg, id) {
+            Ok((meta, resp)) => {
+                self.live_revision = meta.revision;
+                self.live_title = meta.title;
+                self.builder_pages = resp.pages;
+                self.builder_active_page_id = resp.active_id;
+                self.builder_strokes.clear();
+                self.store.save_strokes("builder", &self.builder_strokes);
+                self.sync_builder_render_and_source(display);
+                self.screen = Screen::Builder;
+                self.render(display, Waveform::Gc16Full);
+            }
+            Err(e) => {
+                self.set_toast(format!("Open failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    fn delete_builder_page(&mut self, id: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap Mode is active.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        match self.bridge.builder_delete_page(&self.cfg, id) {
+            Ok(resp) => {
+                self.builder_pages = resp.pages;
+                self.builder_active_page_id = resp.active_id;
+                self.set_toast("Deleted saved page.");
+            }
+            Err(e) => self.set_toast(format!("Delete failed: {e}")),
+        }
+        self.render(display, Waveform::Gl16);
     }
 
     fn open_session(&mut self, id: &str, display: &mut Display) {
@@ -2126,9 +2735,16 @@ impl App {
                     png_file,
                 } => {
                     let png = png_file.as_deref().and_then(|f| self.store.read_outbox_blob(f));
+                    let is_builder = intent.as_deref() == Some("redline");
+                    let sess_id = if is_builder {
+                        self.cfg.builder_session_id.clone()
+                    } else {
+                        self.cfg.notebook_session_id.clone()
+                    };
                     self.bridge
                         .send_note(
                             &self.cfg,
+                            &sess_id,
                             text.as_deref(),
                             png.as_deref(),
                             intent.as_deref(),
@@ -2136,7 +2752,11 @@ impl App {
                         )
                         .map(|reply| {
                             if !reply.session_id.is_empty() {
-                                self.cfg.notebook_session_id = reply.session_id;
+                                if is_builder {
+                                    self.cfg.builder_session_id = reply.session_id;
+                                } else {
+                                    self.cfg.notebook_session_id = reply.session_id;
+                                }
                                 self.save_cfg();
                             }
                             if reply.page_changed {

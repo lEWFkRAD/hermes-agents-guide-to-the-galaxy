@@ -46,11 +46,11 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("02_paper.png"))?;
 
-    // 3. Paper screen with On-Screen Keyboard open via actual tap on the "Type" button
-    let type_x = 18 + 4 * ((DEFAULT_WIDTH as i32 - 36 - 72) / 7 + 12) + 80;
+    // 3. Paper screen with On-Screen Keyboard open via actual tap on the "Type" button (5th of 6 buttons)
+    let type_x = 18 + 4 * ((DEFAULT_WIDTH as i32 - 36 - 70) / 6 + 14) + 80;
     app.handle_event(InputEvent::FingerTap { x: type_x, y: 185 }, &mut display);
     if let Some((ref mut kb, _)) = app.keyboard {
-        kb.buffer = "Build a clean weekly meal plan HTML page".to_string();
+        kb.buffer = "Draft a calm morning note for Hermes".to_string();
     }
     app.render(&mut display, Waveform::Du);
     display.canvas.save_png(&dir.join("03_keyboard.png"))?;
@@ -88,8 +88,61 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     // 7. Power-button Sleep cover
     app.enter_sleep(&mut display);
     display.canvas.save_png(&dir.join("07_sleep.png"))?;
+    app.sleeping = false;
+    app.cfg.air_gap = false;
+    app.bridge_status = "Online".to_string();
 
-    println!("Rendered 7 simulator screenshots into {}", dir.display());
+    // 8. Dedicated HTML Builder screen (dot-grid wireframe + Builder toolbar)
+    app.builder_pages = vec![
+        bridge::BuilderPageSummary {
+            id: "pg-demo-1".to_string(),
+            title: "Weekly Meal & Habit Dashboard".to_string(),
+            bytes: 4820,
+            updated_at: "2026-11-29T14:50:00Z".to_string(),
+        },
+        bridge::BuilderPageSummary {
+            id: "pg-demo-2".to_string(),
+            title: "Anatidae, No. 1".to_string(),
+            bytes: 6140,
+            updated_at: "2026-11-29T13:20:00Z".to_string(),
+        },
+    ];
+    app.builder_active_page_id = Some("pg-demo-1".to_string());
+    app.builder_strokes.push(Stroke {
+        color: BLACK,
+        points: vec![
+            (180, 260, 5), (1680, 260, 5), (1680, 440, 5), (180, 440, 5), (180, 260, 5),
+        ],
+    });
+    app.builder_strokes.push(Stroke {
+        color: BLACK,
+        points: vec![
+            (180, 520, 5), (900, 520, 5), (900, 1180, 5), (180, 1180, 5), (180, 520, 5),
+        ],
+    });
+    app.builder_strokes.push(Stroke {
+        color: BLACK,
+        points: vec![
+            (960, 520, 5), (1680, 520, 5), (1680, 1180, 5), (960, 1180, 5), (960, 520, 5),
+        ],
+    });
+    app.screen = Screen::Builder;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("08_builder_blank.png"))?;
+
+    // 9. Builder Pages drawer
+    app.screen = Screen::BuilderPages;
+    app.render(&mut display, Waveform::Gl16);
+    display.canvas.save_png(&dir.join("09_builder_pages.png"))?;
+
+    // 10. Builder HTML Source inspector
+    app.live_title = "Weekly Meal & Habit Dashboard".to_string();
+    app.live_html_source = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Weekly Meal & Habit Dashboard</title>\n  <style>\n    body { font-family: Georgia, serif; margin: 2rem; color: #111; }\n    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }\n    .card { border: 2px solid #111; padding: 1rem; }\n  </style>\n</head>\n<body>\n  <h1>Weekly Plan</h1>\n  <div class=\"grid\">\n    <section class=\"card\"><h2>Meals</h2></section>\n    <section class=\"card\"><h2>Habits</h2></section>\n  </div>\n</body>\n</html>".to_string();
+    app.screen = Screen::BuilderCode;
+    app.render(&mut display, Waveform::Gl16);
+    display.canvas.save_png(&dir.join("10_builder_code.png"))?;
+
+    println!("Rendered 10 simulator screenshots into {}", dir.display());
     Ok(())
 }
 

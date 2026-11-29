@@ -13,6 +13,35 @@ pub struct LivePageMeta {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct LivePageSource {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub html: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuilderPageSummary {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub bytes: usize,
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BuilderPagesResp {
+    #[serde(default, rename = "activeId")]
+    pub active_id: Option<String>,
+    #[serde(default)]
+    pub pages: Vec<BuilderPageSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct SendReply {
     #[serde(default)]
     pub ok: bool,
@@ -180,6 +209,7 @@ impl BridgeClient {
         Ok(resp.body)
     }
 
+    #[allow(dead_code)]
     pub fn create_blank_paper(&mut self, cfg: &ShellConfig, base_rev: &str) -> Result<LivePageMeta, String> {
         let mut body = json!({ "confirm": "replace", "template": "blank" });
         if !base_rev.is_empty() {
@@ -192,17 +222,75 @@ impl BridgeClient {
         serde_json::from_value(val.get("page").cloned().unwrap_or_default()).map_err(|e| e.to_string())
     }
 
+    pub fn fetch_live_page_source(&mut self, cfg: &ShellConfig) -> Result<LivePageSource, String> {
+        let val = self.call_json(cfg, "GET", "/api/live-page/source", None, 10)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("HTML source unavailable".to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn builder_list_pages(&mut self, cfg: &ShellConfig) -> Result<BuilderPagesResp, String> {
+        let val = self.call_json(cfg, "GET", "/api/builder/pages", None, 10)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn builder_save_page(&mut self, cfg: &ShellConfig, title: Option<&str>) -> Result<BuilderPagesResp, String> {
+        let mut body = json!({});
+        if let Some(t) = title {
+            if !t.trim().is_empty() {
+                body["title"] = json!(t.trim());
+            }
+        }
+        let val = self.call_json(cfg, "POST", "/api/builder/pages/save", Some(&body), 12)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Save failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn builder_new_page(&mut self, cfg: &ShellConfig) -> Result<(LivePageMeta, BuilderPagesResp), String> {
+        let val = self.call_json(cfg, "POST", "/api/builder/pages/new", Some(&json!({})), 15)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("New page failed").to_string());
+        }
+        let meta: LivePageMeta = serde_json::from_value(val.get("livePage").cloned().unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let pages: BuilderPagesResp = serde_json::from_value(val).map_err(|e| e.to_string())?;
+        Ok((meta, pages))
+    }
+
+    pub fn builder_open_page(&mut self, cfg: &ShellConfig, id: &str) -> Result<(LivePageMeta, BuilderPagesResp), String> {
+        let val = self.call_json(cfg, "POST", "/api/builder/pages/open", Some(&json!({ "id": id })), 15)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Open page failed").to_string());
+        }
+        let meta: LivePageMeta = serde_json::from_value(val.get("livePage").cloned().unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let pages: BuilderPagesResp = serde_json::from_value(val).map_err(|e| e.to_string())?;
+        Ok((meta, pages))
+    }
+
+    pub fn builder_delete_page(&mut self, cfg: &ShellConfig, id: &str) -> Result<BuilderPagesResp, String> {
+        let val = self.call_json(cfg, "POST", "/api/builder/pages/delete", Some(&json!({ "id": id })), 10)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Delete failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
     pub fn send_note(
         &mut self,
         cfg: &ShellConfig,
+        session_id: &str,
         text: Option<&str>,
         png_bytes: Option<&[u8]>,
         intent: Option<&str>,
         live_rev: &str,
     ) -> Result<SendReply, String> {
-        let mut body = json!({ "source": "live-page" });
-        if !cfg.notebook_session_id.is_empty() {
-            body["sessionId"] = json!(cfg.notebook_session_id);
+        let mut body = json!({ "source": if intent == Some("redline") { "live-page" } else { "paper" } });
+        if !session_id.is_empty() {
+            body["sessionId"] = json!(session_id);
         }
         if !live_rev.is_empty() {
             body["livePageRevision"] = json!(live_rev);

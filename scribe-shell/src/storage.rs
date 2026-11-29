@@ -109,6 +109,19 @@ impl LocalStore {
         }
     }
 
+    pub fn save_cached_html(&self, html: &str) {
+        let html_path = self.drafts_dir().join("cached_live.html");
+        if html.trim().is_empty() {
+            let _ = fs::remove_file(html_path);
+        } else {
+            let _ = fs::write(html_path, html);
+        }
+    }
+
+    pub fn load_cached_html(&self) -> String {
+        fs::read_to_string(self.drafts_dir().join("cached_live.html")).unwrap_or_default()
+    }
+
     pub fn save_cached_art(&self, meta: Option<&ArtworkMeta>, img_bytes: Option<&[u8]>) {
         let meta_path = self.drafts_dir().join("cached_art.json");
         let img_path = self.drafts_dir().join("cached_art.img");

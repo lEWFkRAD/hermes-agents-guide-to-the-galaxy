@@ -14,6 +14,8 @@ pub struct ShellConfig {
     #[serde(default)]
     pub notebook_session_id: String,
     #[serde(default)]
+    pub builder_session_id: String,
+    #[serde(default)]
     pub art_session_id: String,
     #[serde(default = "default_true")]
     pub ruled_paper: bool,
@@ -42,6 +44,7 @@ impl Default for ShellConfig {
             lan_url: String::new(),
             remote_key: String::new(),
             notebook_session_id: String::new(),
+            builder_session_id: String::new(),
             art_session_id: String::new(),
             ruled_paper: true,
             art_brush: 1,
