@@ -62,8 +62,8 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("02_paper.png"))?;
 
-    // 3. Paper screen with On-Screen Keyboard open via actual tap on the "Type" button (5th of 6 buttons)
-    let type_x = 18 + 4 * ((DEFAULT_WIDTH as i32 - 36 - 70) / 6 + 14) + 80;
+    // 3. Paper screen with On-Screen Keyboard open via actual tap on the "Type" button (5th of 7 buttons)
+    let type_x = 18 + 4 * ((DEFAULT_WIDTH as i32 - 36 - 84) / 7 + 14) + 60;
     app.handle_event(InputEvent::FingerTap { x: type_x, y: 185 }, &mut display);
     if let Some((ref mut kb, _)) = app.keyboard {
         kb.buffer = "Draft a calm morning note for Hermes".to_string();
@@ -108,19 +108,48 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     app.cfg.air_gap = false;
     app.bridge_status = "Online".to_string();
 
-    // 8. Dedicated HTML Builder screen (dot-grid wireframe + Builder toolbar)
+    // 8. Dedicated Multi-Format Builder screen (dot-grid wireframe + Builder toolbar w/ Deploy)
     app.builder_pages = vec![
         bridge::BuilderPageSummary {
             id: "pg-demo-1".to_string(),
-            title: "Weekly Meal & Habit Dashboard".to_string(),
+            title: "Executive Daily Brief".to_string(),
+            format: "html".to_string(),
+            page_count: 1,
+            session_id: "sess-brief-1".to_string(),
+            deploy_slug: "executive-daily-brief".to_string(),
             bytes: 4820,
             updated_at: "2026-11-29T14:50:00Z".to_string(),
         },
         bridge::BuilderPageSummary {
             id: "pg-demo-2".to_string(),
-            title: "Anatidae, No. 1".to_string(),
-            bytes: 6140,
+            title: "Q4 Client Engagement Letter".to_string(),
+            format: "pdf".to_string(),
+            page_count: 4,
+            session_id: "sess-pdf-2".to_string(),
+            deploy_slug: String::new(),
+            bytes: 184200,
             updated_at: "2026-11-29T13:20:00Z".to_string(),
+        },
+        bridge::BuilderPageSummary {
+            id: "pg-demo-3".to_string(),
+            title: "Partner Memo Draft".to_string(),
+            format: "docx".to_string(),
+            page_count: 2,
+            session_id: "sess-doc-3".to_string(),
+            deploy_slug: String::new(),
+            bytes: 42100,
+            updated_at: "2026-11-29T12:15:00Z".to_string(),
+        },
+    ];
+    app.builder_deployed = vec![
+        bridge::DeployedArtifact {
+            slug: "executive-daily-brief".to_string(),
+            title: "Executive Daily Brief".to_string(),
+            source_id: "pg-demo-1".to_string(),
+            session_id: "sess-brief-1".to_string(),
+            deploy_path: "/deployed/executive-daily-brief".to_string(),
+            deployed_at: "2026-11-29T15:10:00Z".to_string(),
+            bytes: 4820,
         },
     ];
     app.builder_active_page_id = Some("pg-demo-1".to_string());
@@ -158,7 +187,64 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     app.render(&mut display, Waveform::Gl16);
     display.canvas.save_png(&dir.join("10_builder_code.png"))?;
 
-    println!("Rendered 10 simulator screenshots into {}", dir.display());
+    // 11. Executive Wake PIN Lock screen
+    app.cfg.pin_code = "1234".to_string();
+    app.screen = Screen::PinLock;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("11_pin_lock.png"))?;
+
+    // 12. Fleet Host Selector Dropdown overlay on Home
+    app.screen = Screen::Home;
+    app.host_dropdown_open = true;
+    app.render(&mut display, Waveform::Gl16);
+    display.canvas.save_png(&dir.join("12_host_dropdown.png"))?;
+    app.host_dropdown_open = false;
+
+    // 13. Curated Newspaper screen
+    app.screen = Screen::Newspaper;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("13_newspaper.png"))?;
+
+    // 14. Dedicated Excel / Sheets screen with formulas & citations
+    let mut cells = std::collections::HashMap::new();
+    cells.insert("A1".into(), bridge::SheetCell { raw: "Line Item".into(), value: "Line Item".into(), citation: None });
+    cells.insert("B1".into(), bridge::SheetCell { raw: "Q3 Actual".into(), value: "Q3 Actual".into(), citation: None });
+    cells.insert("C1".into(), bridge::SheetCell { raw: "Q4 Forecast".into(), value: "Q4 Forecast".into(), citation: None });
+    cells.insert("D1".into(), bridge::SheetCell { raw: "Variance".into(), value: "Variance".into(), citation: None });
+    cells.insert("A2".into(), bridge::SheetCell { raw: "Advisory".into(), value: "Advisory".into(), citation: None });
+    cells.insert("B2".into(), bridge::SheetCell {
+        raw: "84000".into(),
+        value: "84000".into(),
+        citation: Some(bridge::CellCitation {
+            source: "Q3 Firm Trial Balance p.4".into(),
+            url: String::new(),
+            note: "Verified recurring retainers".into(),
+            verified_by: "Hermes".into(),
+        }),
+    });
+    cells.insert("C2".into(), bridge::SheetCell { raw: "92000".into(), value: "92000".into(), citation: None });
+    cells.insert("D2".into(), bridge::SheetCell { raw: "=C2-B2".into(), value: "8000".into(), citation: None });
+    cells.insert("A3".into(), bridge::SheetCell { raw: "Tax & CPA".into(), value: "Tax & CPA".into(), citation: None });
+    cells.insert("B3".into(), bridge::SheetCell { raw: "61500".into(), value: "61500".into(), citation: None });
+    cells.insert("C3".into(), bridge::SheetCell { raw: "68000".into(), value: "68000".into(), citation: None });
+    cells.insert("D3".into(), bridge::SheetCell { raw: "=C3-B3".into(), value: "6500".into(), citation: None });
+    cells.insert("A4".into(), bridge::SheetCell { raw: "Net Total".into(), value: "Net Total".into(), citation: None });
+    cells.insert("B4".into(), bridge::SheetCell { raw: "=SUM(B2:B3)".into(), value: "145500".into(), citation: None });
+    cells.insert("C4".into(), bridge::SheetCell { raw: "=SUM(C2:C3)".into(), value: "160000".into(), citation: None });
+    cells.insert("D4".into(), bridge::SheetCell { raw: "=C4-B4".into(), value: "14500".into(), citation: None });
+    app.workbook = Some(bridge::Workbook {
+        id: "wb-demo".into(),
+        title: "Executive Firm Forecast".into(),
+        session_id: "sheet-demo".into(),
+        active_sheet: 0,
+        sheets: vec![bridge::SheetTab { name: "Forecast".into(), cols: 5, rows: 16, cells }],
+    });
+    app.sheet_selected_cell = "B2".into();
+    app.screen = Screen::Sheets;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("14_sheets.png"))?;
+
+    println!("Rendered 14 simulator screenshots into {}", dir.display());
     Ok(())
 }
 

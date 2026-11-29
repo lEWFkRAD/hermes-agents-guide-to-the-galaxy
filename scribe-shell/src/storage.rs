@@ -20,6 +20,21 @@ pub struct PaperReply {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperPage {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub strokes: Vec<Stroke>,
+    #[serde(default)]
+    pub replies: Vec<PaperReply>,
+    #[serde(default)]
+    pub sent_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum OutboxKind {
     Paper {
@@ -109,6 +124,56 @@ impl LocalStore {
             }
         }
         Vec::new()
+    }
+
+    pub fn save_paper_pages(&self, pages: &[PaperPage]) {
+        let path = self.drafts_dir().join("paper_pages.json");
+        let tmp = self.drafts_dir().join("paper_pages.json.tmp");
+        if let Ok(raw) = serde_json::to_string(pages) {
+            if fs::write(&tmp, raw).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn load_paper_pages(&self) -> Vec<PaperPage> {
+        let path = self.drafts_dir().join("paper_pages.json");
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<PaperPage>>(&raw) {
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+        }
+        // Migrate legacy single paper strokes + replies into Page 1
+        let strokes = self.load_strokes("paper");
+        let replies = self.load_paper_replies();
+        let sent_count = if replies.is_empty() { 0 } else { strokes.len() };
+        vec![PaperPage {
+            id: "page-1".to_string(),
+            title: "Page 1".to_string(),
+            session_id: String::new(),
+            strokes,
+            replies,
+            sent_count,
+        }]
+    }
+
+    pub fn save_cached_newspaper(&self, title: &str, png_bytes: Option<&[u8]>) {
+        let _ = fs::write(self.drafts_dir().join("cached_news_title.txt"), title);
+        let img_path = self.drafts_dir().join("cached_news.png");
+        if let Some(bytes) = png_bytes {
+            let _ = fs::write(&img_path, bytes);
+        }
+    }
+
+    pub fn load_cached_newspaper(&self) -> (String, Option<Canvas>) {
+        let title = fs::read_to_string(self.drafts_dir().join("cached_news_title.txt"))
+            .unwrap_or_else(|_| "The Morning Hermes".to_string());
+        let img = fs::read(self.drafts_dir().join("cached_news.png"))
+            .ok()
+            .and_then(|b| Canvas::decode_image(&b).ok());
+        (title, img)
     }
 
     // ---- Cached Live HTML Page & Art Studio image -------------------------
@@ -213,7 +278,8 @@ impl LocalStore {
         };
         let label = match (text, intent) {
             (Some(t), _) if !t.trim().is_empty() => format!("Note: {}", t.trim().chars().take(42).collect::<String>()),
-            (_, Some("redline")) => "HTML Page Edit (ink)".to_string(),
+            (_, Some("build") | Some("redline")) => "HTML Builder Edit (ink)".to_string(),
+            (_, Some("meeting-actions")) => "Meeting Actions (ink)".to_string(),
             _ => "Handwritten Paper Note".to_string(),
         };
         let item = OutboxItem {

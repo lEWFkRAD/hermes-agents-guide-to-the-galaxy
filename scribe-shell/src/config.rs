@@ -37,6 +37,10 @@ pub struct ShellConfig {
     pub remote_port: u16,
     #[serde(default)]
     pub air_gap: bool,
+    #[serde(default)]
+    pub pin_code: String,
+    #[serde(default)]
+    pub active_host_label: String,
 }
 
 fn default_host() -> String {
@@ -71,6 +75,8 @@ impl Default for ShellConfig {
             art_brush: 1,
             remote_port: 8799,
             air_gap: false,
+            pin_code: String::new(),
+            active_host_label: String::new(),
         }
     }
 }
@@ -80,15 +86,49 @@ impl ShellConfig {
         self.active_host.eq_ignore_ascii_case("onyx")
     }
 
-    pub fn active_host_label(&self) -> &'static str {
-        if self.is_onyx() { "Onyx" } else { "Shatner" }
+    pub fn active_host_label(&self) -> String {
+        if !self.active_host_label.trim().is_empty() {
+            return self.active_host_label.trim().to_string();
+        }
+        match self.active_host.to_ascii_lowercase().as_str() {
+            "shatner" | "" => "Shatner".to_string(),
+            "onyx" => "Onyx Linux".to_string(),
+            "onyx-coding" => "Onyx Coding".to_string(),
+            "jude" => "Jude".to_string(),
+            "mini" | "mac-mini" => "Mac Mini".to_string(),
+            "jeff" | "jeffb" => "Jeff Desktop".to_string(),
+            "omarchy" => "Omarchy".to_string(),
+            "charles" | "leonard" => "Charles / Leonard".to_string(),
+            "chris" => "Chris PC".to_string(),
+            "susan" => "Susan Work".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => "Shatner".to_string(),
+                }
+            }
+        }
+    }
+
+    pub fn active_agent_header(&self) -> Option<&str> {
+        let h = self.active_host.trim();
+        if h.is_empty() || h.eq_ignore_ascii_case("shatner") {
+            return None;
+        }
+        if h.eq_ignore_ascii_case("onyx") && !self.onyx_bridge_url.trim().is_empty() {
+            return None;
+        }
+        Some(h)
     }
 
     pub fn effective_primary_url(&self) -> &str {
-        if self.is_onyx() {
+        if self.is_onyx() && !self.onyx_bridge_url.trim().is_empty() {
             &self.onyx_bridge_url
-        } else {
+        } else if !self.bridge_url.trim().is_empty() {
             &self.bridge_url
+        } else {
+            &self.onyx_bridge_url
         }
     }
 

@@ -1,4 +1,7 @@
-use crate::bridge::{ArtworkMeta, BridgeClient, BuilderPageSummary, SessionSummary};
+use crate::bridge::{
+    ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, FleetHostMeta,
+    NewspaperEdition, SessionSummary, Workbook, WorkbookSummary,
+};
 use crate::config::{
     adjust_frontlight, frontlight_percent, read_battery_percent, read_clock_hhmm, read_frontlight,
     read_wifi_radio, set_wifi_radio, write_frontlight, ShellConfig,
@@ -9,7 +12,7 @@ use crate::fb::{
 use crate::font::Fonts;
 use crate::input::{InputEvent, PenTool};
 use crate::keyboard::{KeyboardAction, OnScreenKeyboard};
-use crate::storage::{LocalStore, OutboxItem, OutboxKind, PaperReply};
+use crate::storage::{LocalStore, OutboxItem, OutboxKind, PaperPage, PaperReply};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -18,9 +21,11 @@ use std::time::Instant;
 pub enum Screen {
     Home,
     Paper,
+    Newspaper,
     Builder,
     BuilderPages,
     BuilderCode,
+    Sheets,
     Art,
     ChatList,
     ChatView,
@@ -28,11 +33,13 @@ pub enum Screen {
     Gallery,
     Outbox,
     Settings,
+    PinLock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitAction {
     None,
+    #[allow(dead_code)]
     LaunchKoreader,
     ExitToKindle,
     Reboot,
@@ -115,11 +122,18 @@ pub enum KeyboardTarget {
     PaperType,
     BuilderPrompt,
     BuilderSaveName,
+    NewspaperTopics,
+    NewspaperPrompt,
+    SheetEditCell,
+    SheetEditCitation,
+    SheetPrompt,
+    SheetNewTitle,
     ArtPrompt,
     SettingBridgeUrl,
     SettingOnyxUrl,
     SettingLanUrl,
     SettingRemoteKey,
+    SettingPinCode,
 }
 
 #[derive(Debug, Clone)]
@@ -132,34 +146,66 @@ struct HitButton {
 enum BtnAction {
     GoHome,
     OpenNewPaper,
+    OpenNewspaper,
     OpenCurrentPage,
+    OpenSheets,
     OpenArtStudio,
     OpenChatHistory,
     OpenSettings,
-    LaunchKoreader,
-    // Paper
+    OpenMorningBrief,
+    OpenMeetingPad,
+    // Fleet Host Dropdown
+    OpenHostDropdown,
+    CloseHostDropdown,
+    SelectHost(String, String),
+    // Paper (multi-page, each page = its own conversation session)
     PaperNew,
+    PaperPrevPage,
+    PaperNextPage,
     PaperUndo,
     PaperClear,
     PaperChat,
     PaperType,
+    PaperActions,
     PaperSend,
     PaperReplyExpand,
-    // Builder (dedicated HTML studio)
+    // Curated Newspaper
+    NewsRefresh,
+    NewsTopics,
+    NewsUndo,
+    NewsClear,
+    NewsPrompt,
+    NewsApply,
+    // Builder (Multi-Format Build & Deployed Artifacts)
     BuilderNewPage,
     BuilderUndo,
     BuilderClear,
     BuilderOpenCode,
-    BuilderRefresh,
+    BuilderDeployCurrent,
     BuilderPrompt,
     BuilderApply,
     BuilderOpenPages,
     BuilderSaveCurrent,
+    BuilderTabBuild,
+    BuilderTabDeployed,
     BuilderSelectPage(String),
     BuilderDeletePage(String),
+    BuilderForkDeployed(String),
+    BuilderUnpublishDeployed(String),
     BuilderBackToCanvas,
     CodeScrollUp,
     CodeScrollDown,
+    // Excel / Sheets App (Interactive Grid + Formulas + Citations + AI)
+    SheetNew,
+    SheetSelectCell(String),
+    SheetEditCell,
+    SheetEditCitation,
+    SheetExportXlsx,
+    SheetPrompt,
+    SheetSendInk,
+    SheetClearInk,
+    SheetScrollUp,
+    SheetScrollDown,
     // Art
     ArtNew,
     ArtCycleBrush,
@@ -188,8 +234,13 @@ enum BtnAction {
     ViewZoomOut,
     ViewZoomReset,
     ViewZoomIn,
+    // PIN Lock
+    PinDigit(char),
+    PinBackspace,
+    PinClear,
+    EditPinCode,
+    ClearPinCode,
     // Settings & Hardware
-    ToggleHost,
     ToggleAirGap,
     WifiOn,
     WifiOff,
@@ -219,14 +270,22 @@ pub struct App {
     pub bridge_status: String,
     pub toast: Option<(String, Instant)>,
 
-    // Hardware sleep state
+    // Hardware sleep & executive PIN lock state
     pub sleeping: bool,
     saved_frontlight: (i32, i32),
+    pin_entry: String,
+    pin_return_screen: Screen,
+
+    // Fleet host selector dropdown (all Hermes agents across all machines)
+    pub fleet_hosts: Vec<FleetHostMeta>,
+    pub host_dropdown_open: bool,
 
     // Offline outbox
     pub outbox_items: Vec<OutboxItem>,
 
-    // Paper (pure writing & persistent stacked cursive Hermes replies)
+    // Multi-Page Paper (each page owns its own Hermes conversation session!)
+    pub paper_pages: Vec<PaperPage>,
+    pub paper_page_idx: usize,
     pub paper_strokes: Vec<Stroke>,
     pub paper_sent_count: usize,
     pub paper_replies: Vec<PaperReply>,
@@ -235,7 +294,15 @@ pub struct App {
     pending_pen_dirty: Option<Rect>,
     drafts_dirty_at: Option<Instant>,
 
-    // Dedicated HTML Builder state (separate from Paper!)
+    // Curated Newspaper state (AI-editable broadsheet)
+    pub news_edition: Option<NewspaperEdition>,
+    pub news_topics: Vec<String>,
+    pub news_image: Option<Canvas>,
+    pub news_strokes: Vec<Stroke>,
+    pub news_view: CanvasView,
+    active_news_stroke: Option<Stroke>,
+
+    // Dedicated Multi-Format Builder (Build Artifacts vs Deployed Artifacts)
     pub live_title: String,
     pub live_revision: String,
     pub live_image: Option<Canvas>,
@@ -244,8 +311,18 @@ pub struct App {
     pub builder_view: CanvasView,
     active_builder_stroke: Option<Stroke>,
     pub builder_pages: Vec<BuilderPageSummary>,
+    pub builder_deployed: Vec<DeployedArtifact>,
+    pub builder_show_deployed: bool,
     pub builder_active_page_id: Option<String>,
     pub code_scroll: usize,
+
+    // Dedicated Excel / Sheets App (Interactive Grid + Formulas + Citations + AI)
+    pub sheets_list: Vec<WorkbookSummary>,
+    pub workbook: Option<Workbook>,
+    pub sheet_selected_cell: String,
+    pub sheet_row_offset: usize,
+    pub sheet_strokes: Vec<Stroke>,
+    active_sheet_stroke: Option<Stroke>,
 
     // Art Studio state
     pub art_meta: Option<ArtworkMeta>,
@@ -277,12 +354,17 @@ impl App {
             .unwrap_or_else(|| Path::new("/mnt/us/hermes-shell"))
             .to_path_buf();
         let store = LocalStore::new(store_root);
-        let paper_strokes = store.load_strokes("paper");
-        let paper_replies = store.load_paper_replies();
+        let paper_pages = store.load_paper_pages();
+        let paper_page_idx = paper_pages.len().saturating_sub(1);
+        let first_page = paper_pages.get(paper_page_idx).cloned();
+        let paper_strokes = first_page.as_ref().map(|p| p.strokes.clone()).unwrap_or_default();
+        let paper_replies = first_page.as_ref().map(|p| p.replies.clone()).unwrap_or_default();
+        let paper_sent_count = first_page.as_ref().map(|p| p.sent_count).unwrap_or(0);
         let builder_strokes = store.load_strokes("builder");
         let art_strokes = store.load_strokes("art");
         let (live_title, live_revision, live_image) = store.load_cached_live();
         let live_html_source = store.load_cached_html();
+        let (news_title, news_image) = store.load_cached_newspaper();
         let (art_meta, art_image) = store.load_cached_art();
         let outbox_items = store.list_outbox();
         let bridge_status = if cfg.air_gap {
@@ -290,6 +372,17 @@ impl App {
         } else {
             "Checking…".to_string()
         };
+        let default_fleet = vec![
+            FleetHostMeta { id: "shatner".into(), label: "Shatner (Primary)".into(), machine: "shatner".into(), is_local: true, reachable: None },
+            FleetHostMeta { id: "onyx".into(), label: "Onyx Linux".into(), machine: "onyx-linux".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "onyx-coding".into(), label: "Onyx Coding".into(), machine: "onyx-linux".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "jude".into(), label: "Jude".into(), machine: "shatner".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "mini".into(), label: "Mac Mini".into(), machine: "mac-mini".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "omarchy".into(), label: "Omarchy".into(), machine: "omarchy".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "charles".into(), label: "Charles / Leonard".into(), machine: "leonard".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "chris".into(), label: "Chris PC".into(), machine: "chris-pc".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "susan".into(), label: "Susan Work".into(), machine: "susan-work".into(), is_local: false, reachable: None },
+        ];
 
         Self {
             cfg,
@@ -303,14 +396,30 @@ impl App {
             toast: None,
             sleeping: false,
             saved_frontlight: (0, 0),
+            pin_entry: String::new(),
+            pin_return_screen: Screen::Home,
+            fleet_hosts: default_fleet,
+            host_dropdown_open: false,
             outbox_items,
-            paper_sent_count: if !paper_replies.is_empty() { paper_strokes.len() } else { 0 },
+            paper_pages,
+            paper_page_idx,
+            paper_sent_count,
             paper_strokes,
             paper_replies,
             paper_view: CanvasView::default(),
             active_paper_stroke: None,
             pending_pen_dirty: None,
             drafts_dirty_at: None,
+            news_edition: Some(NewspaperEdition { title: news_title, ..Default::default() }),
+            news_topics: vec![
+                "Artificial Intelligence & Local LLMs".into(),
+                "Tax, Accounting & CPA Firm Operations".into(),
+                "Markets & Economy".into(),
+            ],
+            news_image,
+            news_strokes: Vec::new(),
+            news_view: CanvasView::default(),
+            active_news_stroke: None,
             live_title,
             live_revision,
             live_image,
@@ -319,8 +428,16 @@ impl App {
             builder_view: CanvasView::default(),
             active_builder_stroke: None,
             builder_pages: Vec::new(),
+            builder_deployed: Vec::new(),
+            builder_show_deployed: false,
             builder_active_page_id: None,
             code_scroll: 0,
+            sheets_list: Vec::new(),
+            workbook: None,
+            sheet_selected_cell: "A1".to_string(),
+            sheet_row_offset: 0,
+            sheet_strokes: Vec::new(),
+            active_sheet_stroke: None,
             art_meta,
             art_image,
             art_history: Vec::new(),
@@ -378,7 +495,14 @@ impl App {
             return;
         }
         match self.bridge.probe(&self.cfg) {
-            Ok(_) => self.bridge_status = "Online".to_string(),
+            Ok(_) => {
+                self.bridge_status = "Online".to_string();
+                if let Ok(hosts) = self.bridge.fetch_fleet_hosts(&self.cfg) {
+                    if !hosts.is_empty() {
+                        self.fleet_hosts = hosts;
+                    }
+                }
+            }
             Err(_) => self.bridge_status = "Offline".to_string(),
         }
     }
@@ -395,6 +519,11 @@ impl App {
     pub fn wake_from_sleep(&mut self, display: &mut Display) {
         self.sleeping = false;
         write_frontlight(self.saved_frontlight.0, self.saved_frontlight.1);
+        if !self.cfg.pin_code.trim().is_empty() && self.screen != Screen::PinLock {
+            self.pin_return_screen = self.screen;
+            self.pin_entry.clear();
+            self.screen = Screen::PinLock;
+        }
         self.render(display, Waveform::Gc16Full);
     }
 
@@ -509,9 +638,11 @@ impl App {
         match self.screen {
             Screen::Home => self.draw_home(&mut display.canvas, w, h),
             Screen::Paper => self.draw_paper(&mut display.canvas, w, h),
+            Screen::Newspaper => self.draw_newspaper(&mut display.canvas, w, h),
             Screen::Builder => self.draw_builder(&mut display.canvas, w, h),
             Screen::BuilderPages => self.draw_builder_pages(&mut display.canvas, w, h),
             Screen::BuilderCode => self.draw_builder_code(&mut display.canvas, w, h),
+            Screen::Sheets => self.draw_sheets(&mut display.canvas, w, h),
             Screen::Art => self.draw_art(&mut display.canvas, w, h),
             Screen::ChatList => self.draw_chat_list(&mut display.canvas, w, h),
             Screen::ChatView => self.draw_text_viewer(&mut display.canvas, w, h, false),
@@ -519,21 +650,24 @@ impl App {
             Screen::Gallery => self.draw_gallery(&mut display.canvas, w, h),
             Screen::Outbox => self.draw_outbox(&mut display.canvas, w, h),
             Screen::Settings => self.draw_settings(&mut display.canvas, w, h),
+            Screen::PinLock => self.draw_pin_lock(&mut display.canvas, w, h),
         }
 
-        if let Some((ref mut kb, _)) = self.keyboard {
+        if self.host_dropdown_open {
+            self.draw_host_dropdown(&mut display.canvas, w, h);
+        } else if let Some((ref mut kb, _)) = self.keyboard {
             kb.draw(&mut display.canvas, &self.fonts);
         } else if let Some((ref msg, ts)) = self.toast {
             if ts.elapsed().as_secs() < 5 {
                 let tw = (w - 160).min(1200);
-                let tr = Rect::new((w - tw) / 2, h - 168, tw, 96);
+                let tr = Rect::new((w - tw) / 2, h - 148, tw, 84);
                 display.canvas.fill_rounded_rect(tr, 16, BLACK, None);
                 self.fonts.draw_centered(
                     &mut display.canvas,
                     tr.x + tr.w / 2,
                     tr.y + tr.h / 2,
                     msg,
-                    30.0,
+                    28.0,
                     true,
                     WHITE,
                     Some(tr.w - 48),
@@ -546,24 +680,77 @@ impl App {
         display.flush_full(waveform);
     }
 
+    /// Sleek dynamic inline status strip inside the top header — replaces modal popups so your page stays visible!
     fn draw_busy_banner(&self, display: &mut Display, text: &str) {
         let w = display.width();
-        let h = display.height();
-        let bw = 1120;
-        let bh = 150;
-        let rect = Rect::new((w - bw) / 2, (h - bh) / 2, bw, bh);
-        display.canvas.fill_rounded_rect(rect, 18, WHITE, Some((5, BLACK)));
-        self.fonts.draw_centered(
+        let rect = Rect::new(0, 128, w, 56);
+        display.canvas.fill_rect(rect, BLACK);
+        let status_line = format!("●  {text}");
+        self.fonts.draw_text(
             &mut display.canvas,
-            rect.x + rect.w / 2,
-            rect.y + rect.h / 2,
-            text,
-            34.0,
+            40,
+            139,
+            &status_line,
+            28.0,
             true,
-            BLACK,
-            Some(rect.w - 60),
+            WHITE,
+            Some(w - 80),
         );
         display.flush(rect, Waveform::Du);
+    }
+
+    fn draw_host_dropdown(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        // Clear existing hitboxes so taps target the dropdown cleanly
+        self.buttons.clear();
+        let hosts = self.fleet_hosts.clone();
+        let row_h = 98;
+        let header_h = 96;
+        let max_rows = hosts.len().min(10);
+        let box_w = 880;
+        let box_h = header_h + max_rows as i32 * row_h + 36;
+        let bx = ((w - box_w) / 2).max(40);
+        let by = ((h - box_h) / 2).max(150);
+        let panel = Rect::new(bx, by, box_w, box_h);
+
+        canvas.fill_rounded_rect(panel, 20, WHITE, Some((5, BLACK)));
+        self.fonts.draw_text(canvas, bx + 36, by + 26, "Select Active Hermes Host", 36.0, true, BLACK, Some(box_w - 220));
+        let close_r = Rect::new(bx + box_w - 172, by + 16, 146, 66);
+        self.draw_button(canvas, close_r, "Close", false, BtnAction::CloseHostDropdown);
+        canvas.fill_rect(Rect::new(bx + 20, by + header_h - 4, box_w - 40, 3), BLACK);
+
+        let active_id = self.cfg.active_host.to_ascii_lowercase();
+        let mut ry = by + header_h + 12;
+        for host in hosts.into_iter().take(max_rows) {
+            let is_sel = active_id == host.id.to_ascii_lowercase()
+                || (active_id.is_empty() && host.id == "shatner");
+            let rr = Rect::new(bx + 24, ry, box_w - 48, row_h - 12);
+            let fill = if is_sel { LIGHT_BG } else { WHITE };
+            canvas.fill_rounded_rect(rr, 12, fill, Some((if is_sel { 4 } else { 2 }, BLACK)));
+            let bullet = if is_sel { "●" } else { "○" };
+            let title = format!("{bullet}  {}", host.label);
+            self.fonts.draw_text(canvas, rr.x + 26, rr.y + 16, &title, 31.0, is_sel, BLACK, Some(rr.w - 280));
+            let sub = if host.is_local {
+                format!("Direct bridge · {}", host.machine)
+            } else {
+                format!("Fleet host · {}", host.machine)
+            };
+            self.fonts.draw_text(canvas, rr.x + 62, rr.y + 52, &sub, 22.0, false, DARK_GRAY, Some(rr.w - 280));
+            let badge = if is_sel { "Active" } else { "Use" };
+            let br = Rect::new(rr.x + rr.w - 166, rr.y + 12, 146, 62);
+            self.draw_button(
+                canvas,
+                br,
+                badge,
+                is_sel,
+                BtnAction::SelectHost(host.id.clone(), host.label.clone()),
+            );
+            // Also make the full row clickable
+            self.buttons.push(HitButton {
+                rect: rr,
+                action: BtnAction::SelectHost(host.id, host.label),
+            });
+            ry += row_h;
+        }
     }
 
     fn draw_button(&mut self, canvas: &mut Canvas, rect: Rect, label: &str, primary: bool, action: BtnAction) {
@@ -627,47 +814,63 @@ impl App {
         };
         let sub = format!("{clock}  ·  {batt}  ·  {status_label}");
         let top = self.draw_header(canvas, w, None, "HERMES", &sub, Some(("Settings", BtnAction::OpenSettings)));
-        // 1-tap Shatner <-> Onyx Hermes host switcher pill right beside Settings
-        let host_pill = Rect::new(w - 576, 22, 300, 82);
-        let host_lbl = format!("Host: {host}");
-        self.draw_button(canvas, host_pill, &host_lbl, self.cfg.is_onyx(), BtnAction::ToggleHost);
+        // Host selector dropdown pill right beside Settings
+        let host_pill = Rect::new(w - 620, 22, 344, 82);
+        let host_lbl = format!("Host: {host} v");
+        self.draw_button(canvas, host_pill, &host_lbl, false, BtnAction::OpenHostDropdown);
 
-        let pad = 56;
-        let gap = 40;
+        let pad = 52;
+        let gap = 36;
         let card_w = (w - pad * 2 - gap) / 2;
-        let card_h = 540;
-        let start_y = top + 120;
+        let card_h = 468;
+        let start_y = top + 72;
 
-        let cards: [(Rect, &str, &str, &str, bool, BtnAction); 4] = [
+        let cards: [(Rect, &str, &str, &str, bool, BtnAction); 6] = [
             (
                 Rect::new(pad, start_y, card_w, card_h),
                 "01",
-                "New Paper",
-                "Fresh sheet of paper.\nPick up your pen, write notes, and talk with Hermes.",
+                "Paper",
+                "Handwritten sheets with Hermes.\nEach page is its own AI session.",
                 true,
                 BtnAction::OpenNewPaper,
             ),
             (
                 Rect::new(pad + card_w + gap, start_y, card_w, card_h),
                 "02",
-                "Builder",
-                "Build and edit live HTML pages with Hermes.\nSketch layouts or mark edits right on top.",
+                "Newspaper",
+                "Your curated daily broadsheet.\nMark up any story & edit with AI.",
                 false,
-                BtnAction::OpenCurrentPage,
+                BtnAction::OpenNewspaper,
             ),
             (
                 Rect::new(pad, start_y + card_h + gap, card_w, card_h),
                 "03",
-                "Art Studio",
-                "Draw sketches, generate AI art, and edit images with your pen.",
+                "Builder",
+                "HTML, PDF, Word, Excel & Images.\nBuild & Deploy live interactive apps.",
                 false,
-                BtnAction::OpenArtStudio,
+                BtnAction::OpenCurrentPage,
             ),
             (
                 Rect::new(pad + card_w + gap, start_y + card_h + gap, card_w, card_h),
                 "04",
+                "Sheets",
+                "Interactive Excel grid, formulas,\ncell citations & Hermes AI edits.",
+                false,
+                BtnAction::OpenSheets,
+            ),
+            (
+                Rect::new(pad, start_y + (card_h + gap) * 2, card_w, card_h),
+                "05",
+                "Art Studio",
+                "Draw sketches, generate AI art,\nand edit images with your pen.",
+                false,
+                BtnAction::OpenArtStudio,
+            ),
+            (
+                Rect::new(pad + card_w + gap, start_y + (card_h + gap) * 2, card_w, card_h),
+                "06",
                 "Chat History",
-                "Read past conversations with Hermes and pick up any thread.",
+                "Browse and resume any Hermes\nconversation across your fleet.",
                 false,
                 BtnAction::OpenChatHistory,
             ),
@@ -680,22 +883,52 @@ impl App {
                 (WHITE, 3, BLACK, DARK_GRAY)
             };
             canvas.fill_rounded_rect(rect, 22, fill, Some((border_w, BLACK)));
-            self.fonts.draw_text(canvas, rect.x + 42, rect.y + 42, badge, 30.0, true, DARK_GRAY, Some(120));
-            self.fonts.draw_text(canvas, rect.x + 42, rect.y + 116, title, 52.0, true, fg, Some(rect.w - 84));
-            canvas.fill_rect(Rect::new(rect.x + 42, rect.y + 196, 110, 4), BLACK);
-            let lines = self.fonts.wrap_lines(desc, 31.0, false, rect.w - 84);
-            for (i, line) in lines.iter().take(5).enumerate() {
-                self.fonts.draw_text(canvas, rect.x + 42, rect.y + 232 + i as i32 * 46, line, 31.0, false, sub_fg, Some(rect.w - 84));
+            self.fonts.draw_text(canvas, rect.x + 38, rect.y + 34, badge, 28.0, true, DARK_GRAY, Some(120));
+            self.fonts.draw_text(canvas, rect.x + 38, rect.y + 96, title, 48.0, true, fg, Some(rect.w - 76));
+            canvas.fill_rect(Rect::new(rect.x + 38, rect.y + 168, 100, 4), BLACK);
+            let lines = self.fonts.wrap_lines(desc, 29.0, false, rect.w - 76);
+            for (i, line) in lines.iter().take(4).enumerate() {
+                self.fonts.draw_text(canvas, rect.x + 38, rect.y + 202 + i as i32 * 44, line, 29.0, false, sub_fg, Some(rect.w - 76));
             }
             self.buttons.push(HitButton { rect, action });
         }
 
-        let footer_y = h - 220;
+        // Executive Firm Workstation quick-launch bar (Morning Brief + Meeting Pad)
+        let desk_y = start_y + (card_h + gap) * 3 + 12;
+        let brief_r = Rect::new(pad, desk_y, card_w, 128);
+        let meet_r = Rect::new(pad + card_w + gap, desk_y, card_w, 128);
+        canvas.fill_rounded_rect(brief_r, 18, WHITE, Some((3, BLACK)));
+        self.fonts.draw_text(canvas, brief_r.x + 34, brief_r.y + 24, "Morning Brief", 34.0, true, BLACK, Some(brief_r.w - 68));
+        self.fonts.draw_text(
+            canvas,
+            brief_r.x + 34,
+            brief_r.y + 72,
+            "Build today's executive firm front page",
+            24.0,
+            false,
+            DARK_GRAY,
+            Some(brief_r.w - 68),
+        );
+        self.buttons.push(HitButton { rect: brief_r, action: BtnAction::OpenMorningBrief });
 
-        // Contextual Air-Gap / Offline Outbox banner (only shown when relevant, keeping Home calm)
+        canvas.fill_rounded_rect(meet_r, 18, WHITE, Some((3, BLACK)));
+        self.fonts.draw_text(canvas, meet_r.x + 34, meet_r.y + 24, "Meeting Pad", 34.0, true, BLACK, Some(meet_r.w - 68));
+        self.fonts.draw_text(
+            canvas,
+            meet_r.x + 34,
+            meet_r.y + 72,
+            "Write notes -> 1-tap Actions & email draft",
+            24.0,
+            false,
+            DARK_GRAY,
+            Some(meet_r.w - 68),
+        );
+        self.buttons.push(HitButton { rect: meet_r, action: BtnAction::OpenMeetingPad });
+
+        // Contextual Air-Gap / Offline Outbox banner (no KOReader button — pure Hermes OS!)
         let queued = self.outbox_items.len();
         if self.cfg.air_gap || queued > 0 {
-            let bar_r = Rect::new(pad, footer_y - 210, w - pad * 2, 134);
+            let bar_r = Rect::new(pad, h - 188, w - pad * 2, 128);
             let fill = if self.cfg.air_gap { LIGHT_BG } else { WHITE };
             canvas.fill_rounded_rect(bar_r, 18, fill, Some((4, BLACK)));
             let headline = if self.cfg.air_gap && queued > 0 {
@@ -710,44 +943,28 @@ impl App {
             self.fonts.draw_text(
                 canvas,
                 bar_r.x + 36,
-                bar_r.y + 48,
+                bar_r.y + 44,
                 &headline,
-                31.0,
+                30.0,
                 true,
                 BLACK,
                 Some(bar_r.w - 520),
             );
             if queued > 0 {
-                let view_r = Rect::new(bar_r.x + bar_r.w - 468, bar_r.y + 22, 204, 90);
+                let view_r = Rect::new(bar_r.x + bar_r.w - 468, bar_r.y + 20, 204, 88);
                 self.draw_button(canvas, view_r, "Outbox", false, BtnAction::OpenOutbox);
             }
-            let right_r = Rect::new(bar_r.x + bar_r.w - 248, bar_r.y + 22, 224, 90);
+            let right_r = Rect::new(bar_r.x + bar_r.w - 248, bar_r.y + 20, 224, 88);
             if self.cfg.air_gap {
                 self.draw_button(canvas, right_r, "Go Online", true, BtnAction::ToggleAirGap);
             } else {
                 self.draw_button(canvas, right_r, "Sync Now", true, BtnAction::SyncOutbox);
             }
         }
-
-        // Clean bottom bar: 1-tap jump into KOReader for books
-        canvas.fill_rect(Rect::new(pad, footer_y - 38, w - pad * 2, 2), RULE_GRAY);
-        let books_rect = Rect::new(pad, footer_y, w - pad * 2, 134);
-        canvas.fill_rounded_rect(books_rect, 18, WHITE, Some((3, BLACK)));
-        self.fonts.draw_centered(
-            canvas,
-            books_rect.x + books_rect.w / 2,
-            books_rect.y + books_rect.h / 2,
-            "Read Books  (Open KOReader)",
-            36.0,
-            true,
-            BLACK,
-            Some(books_rect.w - 60),
-        );
-        self.buttons.push(HitButton { rect: books_rect, action: BtnAction::LaunchKoreader });
     }
 
     fn draw_paper(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
-        let mode_str = if self.cfg.ruled_paper { "Ruled paper" } else { "Blank paper" };
+        let mode_str = if self.cfg.ruled_paper { "Ruled" } else { "Blank" };
         let strokes_str = if self.paper_strokes.is_empty() {
             "Ready".to_string()
         } else if self.paper_strokes.len() == 1 {
@@ -755,29 +972,37 @@ impl App {
         } else {
             format!("{} strokes", self.paper_strokes.len())
         };
-        let sub = format!("{mode_str}  ·  {strokes_str}  ·  {}", self.bridge_status);
+        let page_num = self.paper_page_idx + 1;
+        let page_total = self.paper_pages.len().max(1);
+        let host = self.cfg.active_host_label();
+        let title = format!("Paper · Page {page_num}/{page_total}");
+        let sub = format!("{mode_str}  ·  {strokes_str}  ·  {host} {}", self.bridge_status);
         let top = self.draw_header(
             canvas,
             w,
             Some(("< Home", BtnAction::GoHome)),
-            "Hermes Paper",
+            &title,
             &sub,
-            Some(("Chat", BtnAction::PaperChat)),
+            Some(("Next >", BtnAction::PaperNextPage)),
         );
+        // "< Prev" page switcher pill right beside "Next >"
+        let prev_r = Rect::new(w - 498, 22, 224, 82);
+        self.draw_button(canvas, prev_r, "< Prev", false, BtnAction::PaperPrevPage);
 
         let bar_h = 112;
         let bar_y = top + 8;
-        let specs: [(&str, bool, BtnAction); 6] = [
-            ("New Paper", false, BtnAction::PaperNew),
+        let specs: [(&str, bool, BtnAction); 7] = [
+            ("New", false, BtnAction::PaperNew),
             ("Undo", false, BtnAction::PaperUndo),
             ("Clear", false, BtnAction::PaperClear),
             ("Chat", false, BtnAction::PaperChat),
             ("Type", false, BtnAction::PaperType),
+            ("Actions", false, BtnAction::PaperActions),
             ("Send", true, BtnAction::PaperSend),
         ];
         let pad_x = 18;
-        let gap = 14;
-        let btn_w = (w - pad_x * 2 - gap * 5) / 6;
+        let gap = 12;
+        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
             let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
             self.draw_button(canvas, r, lbl, prim, act);
@@ -885,7 +1110,7 @@ impl App {
                 let host = if reply.host.is_empty() {
                     self.cfg.active_host_label()
                 } else {
-                    reply.host.as_str()
+                    reply.host.clone()
                 };
                 let sig_label = format!("— Hermes ({host})");
                 self.fonts.draw_script_text(
@@ -945,11 +1170,13 @@ impl App {
         } else {
             format!("{} markups", self.builder_strokes.len())
         };
-        let sub = format!("{state_str}  ·  {markup_str}  ·  {}", self.bridge_status);
-        let pages_lbl = if self.builder_pages.is_empty() {
-            "Pages".to_string()
+        let host = self.cfg.active_host_label();
+        let sub = format!("{state_str}  ·  {markup_str}  ·  {host}");
+        let total_artifacts = self.builder_pages.len() + self.builder_deployed.len();
+        let pages_lbl = if total_artifacts == 0 {
+            "Artifacts".to_string()
         } else {
-            format!("Pages ({})", self.builder_pages.len())
+            format!("Artifacts ({total_artifacts})")
         };
         let top = self.draw_header(
             canvas,
@@ -964,11 +1191,11 @@ impl App {
         let bar_y = top + 8;
         let action_lbl = if self.live_image.is_some() { "Apply" } else { "Build" };
         let specs: [(&str, bool, BtnAction); 7] = [
-            ("New Page", false, BtnAction::BuilderNewPage),
+            ("New", false, BtnAction::BuilderNewPage),
             ("Undo", false, BtnAction::BuilderUndo),
             ("Clear", false, BtnAction::BuilderClear),
             ("Code", false, BtnAction::BuilderOpenCode),
-            ("Refresh", false, BtnAction::BuilderRefresh),
+            ("Deploy", false, BtnAction::BuilderDeployCurrent),
             ("Prompt", false, BtnAction::BuilderPrompt),
             (action_lbl, true, BtnAction::BuilderApply),
         ];
@@ -1042,73 +1269,386 @@ impl App {
     }
 
     fn draw_builder_pages(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
-        let count = self.builder_pages.len();
-        let sub = format!("{count} saved HTML page{}  ·  Tap any page to open", if count == 1 { "" } else { "s" });
+        let build_count = self.builder_pages.len();
+        let dep_count = self.builder_deployed.len();
+        let sub = format!(
+            "{build_count} Build  ·  {dep_count} Deployed  ·  HTML, PDF, Word, Excel & Images"
+        );
         let top = self.draw_header(
             canvas,
             w,
             Some(("< Builder", BtnAction::BuilderBackToCanvas)),
-            "Builder Pages",
+            "Builder Artifacts",
             &sub,
-            Some(("Save Page", BtnAction::BuilderSaveCurrent)),
+            Some(("Save", BtnAction::BuilderSaveCurrent)),
         );
 
         let pad = 44;
-        let mut y = top + 30;
+        let mut y = top + 24;
 
-        // Prominent "+ New Blank Page" action at top
-        let new_r = Rect::new(pad, y, w - pad * 2, 118);
-        self.draw_button(canvas, new_r, "+  New Blank HTML Page  (Auto-saves current)", true, BtnAction::BuilderNewPage);
-        y += 144;
+        // Distinct Build Artifacts vs Deployed Artifacts section tabs
+        let tab_gap = 20;
+        let tab_w = (w - pad * 2 - tab_gap) / 2;
+        let build_tab = Rect::new(pad, y, tab_w, 96);
+        let dep_tab = Rect::new(pad + tab_w + tab_gap, y, tab_w, 96);
+        let build_lbl = format!("Build Artifacts ({build_count})");
+        let dep_lbl = format!("Deployed Artifacts ({dep_count})");
+        self.draw_button(canvas, build_tab, &build_lbl, !self.builder_show_deployed, BtnAction::BuilderTabBuild);
+        self.draw_button(canvas, dep_tab, &dep_lbl, self.builder_show_deployed, BtnAction::BuilderTabDeployed);
+        y += 120;
 
-        if self.builder_pages.is_empty() {
+        if !self.builder_show_deployed {
+            let new_r = Rect::new(pad, y, w - pad * 2, 104);
+            self.draw_button(
+                canvas,
+                new_r,
+                "+  New Blank Build Artifact  (HTML / Multi-Format)",
+                false,
+                BtnAction::BuilderNewPage,
+            );
+            y += 126;
+
+            if self.builder_pages.is_empty() {
+                self.fonts.draw_centered(
+                    canvas,
+                    w / 2,
+                    h / 2 + 60,
+                    "No build artifacts yet. Build a page with Hermes or import PDF/DOCX/XLSX/Images.",
+                    31.0,
+                    false,
+                    DARK_GRAY,
+                    Some(w - 120),
+                );
+                return;
+            }
+
+            let row_h = 140;
+            let max_rows = ((h - y - 40) / (row_h + 18)).max(1) as usize;
+            let items: Vec<BuilderPageSummary> = self.builder_pages.iter().take(max_rows).cloned().collect();
+            let active_id = self.builder_active_page_id.clone();
+
+            for pg in items {
+                let is_active = active_id.as_deref() == Some(pg.id.as_str());
+                let r = Rect::new(pad, y, w - pad * 2, row_h);
+                let fill = if is_active { LIGHT_BG } else { WHITE };
+                canvas.fill_rounded_rect(r, 16, fill, Some((if is_active { 5 } else { 3 }, BLACK)));
+
+                let fmt_tag = pg.format.to_ascii_uppercase();
+                let title = if pg.title.is_empty() { "Untitled Artifact".to_string() } else { pg.title.clone() };
+                let deployed_tag = if !pg.deploy_slug.is_empty() { "  [LIVE]" } else { "" };
+                self.fonts.draw_text(
+                    canvas,
+                    r.x + 32,
+                    r.y + 26,
+                    &format!("[{fmt_tag}]  {title}{deployed_tag}"),
+                    32.0,
+                    true,
+                    BLACK,
+                    Some(r.w - 480),
+                );
+                let kb = (pg.bytes as f32 / 1024.0).max(0.1);
+                let date_part = pg.updated_at.get(..16).unwrap_or(&pg.updated_at).replace('T', " ");
+                let meta = format!("{kb:.1} KB  ·  {} pg  ·  {date_part}", pg.page_count.max(1));
+                self.fonts.draw_text(canvas, r.x + 32, r.y + 80, &meta, 24.0, false, DARK_GRAY, Some(r.w - 480));
+
+                let open_r = Rect::new(r.x + r.w - 412, r.y + 24, 186, 90);
+                let del_r = Rect::new(r.x + r.w - 208, r.y + 24, 182, 90);
+                self.draw_button(canvas, open_r, "Open", !is_active, BtnAction::BuilderSelectPage(pg.id.clone()));
+                self.draw_button(canvas, del_r, "Delete", false, BtnAction::BuilderDeletePage(pg.id));
+                y += row_h + 18;
+            }
+        } else {
+            if self.builder_deployed.is_empty() {
+                self.fonts.draw_centered(
+                    canvas,
+                    w / 2,
+                    h / 2 + 40,
+                    "No deployed artifacts yet. Open an HTML build and tap Deploy to publish an interactive live app.",
+                    31.0,
+                    false,
+                    DARK_GRAY,
+                    Some(w - 140),
+                );
+                return;
+            }
+            let row_h = 148;
+            let max_rows = ((h - y - 40) / (row_h + 18)).max(1) as usize;
+            let items: Vec<DeployedArtifact> = self.builder_deployed.iter().take(max_rows).cloned().collect();
+            for dep in items {
+                let r = Rect::new(pad, y, w - pad * 2, row_h);
+                canvas.fill_rounded_rect(r, 16, WHITE, Some((4, BLACK)));
+                self.fonts.draw_text(
+                    canvas,
+                    r.x + 32,
+                    r.y + 24,
+                    &format!("LIVE  ·  {}", dep.title),
+                    33.0,
+                    true,
+                    BLACK,
+                    Some(r.w - 480),
+                );
+                let url_line = format!("{}  ·  {}", dep.deploy_path, dep.deployed_at.get(..16).unwrap_or(&dep.deployed_at).replace('T', " "));
+                self.fonts.draw_text(canvas, r.x + 32, r.y + 82, &url_line, 24.0, false, DARK_GRAY, Some(r.w - 480));
+
+                let fork_r = Rect::new(r.x + r.w - 432, r.y + 28, 198, 90);
+                let unpub_r = Rect::new(r.x + r.w - 216, r.y + 28, 192, 90);
+                self.draw_button(canvas, fork_r, "Fork Edit", true, BtnAction::BuilderForkDeployed(dep.slug.clone()));
+                self.draw_button(canvas, unpub_r, "Unpub", false, BtnAction::BuilderUnpublishDeployed(dep.slug));
+                y += row_h + 18;
+            }
+        }
+    }
+
+    fn draw_newspaper(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let ed_title = self
+            .news_edition
+            .as_ref()
+            .filter(|e| !e.title.is_empty())
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| "The Morning Hermes".to_string());
+        let src_lbl = self
+            .news_edition
+            .as_ref()
+            .filter(|e| !e.source.is_empty())
+            .map(|e| e.source.clone())
+            .unwrap_or_else(|| "curated".to_string());
+        let host = self.cfg.active_host_label();
+        let sub = format!("Curated Broadsheet ({src_lbl})  ·  AI on page ({host})");
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            &ed_title,
+            &sub,
+            Some(("Topics", BtnAction::NewsTopics)),
+        );
+
+        let bar_h = 112;
+        let bar_y = top + 8;
+        let specs: [(&str, bool, BtnAction); 6] = [
+            ("Refresh", false, BtnAction::NewsRefresh),
+            ("Topics", false, BtnAction::NewsTopics),
+            ("Undo", false, BtnAction::NewsUndo),
+            ("Clear", false, BtnAction::NewsClear),
+            ("Ask AI", false, BtnAction::NewsPrompt),
+            ("Apply Ink", true, BtnAction::NewsApply),
+        ];
+        let pad_x = 18;
+        let gap = 14;
+        let btn_w = (w - pad_x * 2 - gap * 5) / 6;
+        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
+            self.draw_button(canvas, r, lbl, prim, act);
+        }
+
+        let div_y = bar_y + bar_h - 4;
+        canvas.fill_rect(Rect::new(0, div_y, w, 4), BLACK);
+        let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
+        self.canvas_rect = crect;
+        let view = self.news_view;
+
+        if let Some(ref img) = self.news_image {
+            canvas.blit_viewport_gray(img, crect, view.zoom, view.pan_x, view.pan_y);
+        } else {
+            canvas.fill_rect(crect, WHITE);
+            self.fonts.draw_centered(canvas, w / 2, crect.y + 180, "THE MORNING HERMES", 54.0, true, BLACK, Some(w - 140));
             self.fonts.draw_centered(
                 canvas,
                 w / 2,
-                h / 2,
-                "No saved pages yet. Build an HTML page and tap Save Current.",
-                33.0,
+                crect.y + 260,
+                "Tap Refresh to compile today's curated newspaper (uses morning_paper.py + RSS).",
+                30.0,
                 false,
                 DARK_GRAY,
-                Some(w - 120),
+                Some(w - 180),
             );
-            return;
+            let topics_str = format!("Active beats: {}", self.news_topics.join("  ·  "));
+            self.fonts.draw_centered(canvas, w / 2, crect.y + 340, &topics_str, 26.0, false, DARK_GRAY, Some(w - 180));
+        }
+        for s in &self.news_strokes {
+            draw_stroke_view(canvas, crect, s, view, None);
+        }
+        if let Some(ref s) = self.active_news_stroke {
+            draw_stroke_view(canvas, crect, s, view, None);
+        }
+        self.draw_zoom_pill(canvas, crect, view);
+    }
+
+    fn draw_sheets(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let wb_title = self
+            .workbook
+            .as_ref()
+            .filter(|wb| !wb.title.is_empty())
+            .map(|wb| wb.title.clone())
+            .unwrap_or_else(|| "Hermes Sheets".to_string());
+        let host = self.cfg.active_host_label();
+        let sub = format!("Interactive Excel · Formulas & Citations · {host}");
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            &wb_title,
+            &sub,
+            Some(("Export .xlsx", BtnAction::SheetExportXlsx)),
+        );
+
+        let bar_h = 112;
+        let bar_y = top + 8;
+        let specs: [(&str, bool, BtnAction); 6] = [
+            ("New Book", false, BtnAction::SheetNew),
+            ("Edit Cell", false, BtnAction::SheetEditCell),
+            ("Cite", false, BtnAction::SheetEditCitation),
+            ("Clear Ink", false, BtnAction::SheetClearInk),
+            ("Ask AI", false, BtnAction::SheetPrompt),
+            ("Send Ink", true, BtnAction::SheetSendInk),
+        ];
+        let pad_x = 18;
+        let gap = 14;
+        let btn_w = (w - pad_x * 2 - gap * 5) / 6;
+        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
+            self.draw_button(canvas, r, lbl, prim, act);
         }
 
-        let row_h = 142;
-        let max_rows = ((h - y - 40) / (row_h + 18)).max(1) as usize;
-        let items: Vec<BuilderPageSummary> = self.builder_pages.iter().take(max_rows).cloned().collect();
-        let active_id = self.builder_active_page_id.clone();
+        // Formula + Citation Inspector strip for selected cell
+        let insp_y = bar_y + bar_h;
+        let insp_h = 128;
+        canvas.fill_rect(Rect::new(0, insp_y, w, insp_h), LIGHT_BG);
+        canvas.fill_rect(Rect::new(0, insp_y, w, 3), BLACK);
+        canvas.fill_rect(Rect::new(0, insp_y + insp_h - 3, w, 3), BLACK);
 
-        for pg in items {
-            let is_active = active_id.as_deref() == Some(pg.id.as_str());
-            let r = Rect::new(pad, y, w - pad * 2, row_h);
-            let fill = if is_active { LIGHT_BG } else { WHITE };
-            canvas.fill_rounded_rect(r, 16, fill, Some((if is_active { 5 } else { 3 }, BLACK)));
+        let sel_ref = self.sheet_selected_cell.clone();
+        let (raw_txt, val_txt, cite_txt) = if let Some(ref wb) = self.workbook {
+            if let Some(sh) = wb.sheets.get(wb.active_sheet).or_else(|| wb.sheets.first()) {
+                if let Some(cell) = sh.cells.get(&sel_ref) {
+                    let cite = cell
+                        .citation
+                        .as_ref()
+                        .filter(|c| !c.source.is_empty())
+                        .map(|c| {
+                            if c.note.is_empty() {
+                                format!("Citation: {}", c.source)
+                            } else {
+                                format!("Citation: {} — {}", c.source, c.note)
+                            }
+                        })
+                        .unwrap_or_else(|| "Citation: none (tap Cite or Ask AI to attach source)".to_string());
+                    (cell.raw.clone(), cell.value.clone(), cite)
+                } else {
+                    (String::new(), String::new(), "Citation: none (tap Cite or Ask AI to attach source)".to_string())
+                }
+            } else {
+                (String::new(), String::new(), "No sheet loaded".to_string())
+            }
+        } else {
+            (String::new(), String::new(), "Connecting to Sheets store…".to_string())
+        };
 
-            let title = if pg.title.is_empty() { "Untitled Page".to_string() } else { pg.title.clone() };
-            let badge = if is_active { "  [ACTIVE]" } else { "" };
-            self.fonts.draw_text(
-                canvas,
-                r.x + 32,
-                r.y + 28,
-                &format!("{title}{badge}"),
-                34.0,
-                true,
-                BLACK,
-                Some(r.w - 460),
-            );
-            let kb = (pg.bytes as f32 / 1024.0).max(0.1);
-            let date_part = pg.updated_at.get(..16).unwrap_or(&pg.updated_at).replace('T', " ");
-            let meta = format!("{kb:.1} KB  ·  {date_part}");
-            self.fonts.draw_text(canvas, r.x + 32, r.y + 82, &meta, 24.0, false, DARK_GRAY, Some(r.w - 460));
+        let fx_line = if raw_txt.starts_with('=') {
+            format!("{sel_ref}   fx: {raw_txt}   →   {val_txt}")
+        } else if raw_txt.is_empty() {
+            format!("{sel_ref}   (empty — tap Edit Cell or write with pen)")
+        } else {
+            format!("{sel_ref}   value: {raw_txt}")
+        };
+        self.fonts.draw_text(canvas, 32, insp_y + 18, &fx_line, 30.0, true, BLACK, Some(w - 64));
+        self.fonts.draw_text(canvas, 32, insp_y + 72, &cite_txt, 25.0, false, DARK_GRAY, Some(w - 64));
 
-            let open_r = Rect::new(r.x + r.w - 412, r.y + 26, 186, 90);
-            let del_r = Rect::new(r.x + r.w - 208, r.y + 26, 182, 90);
-            self.draw_button(canvas, open_r, "Open", !is_active, BtnAction::BuilderSelectPage(pg.id.clone()));
-            self.draw_button(canvas, del_r, "Delete", false, BtnAction::BuilderDeletePage(pg.id));
-            y += row_h + 18;
+        // Interactive Spreadsheet Grid (Columns A..E, Rows 1..15 visible, scrollable)
+        let grid_y = insp_y + insp_h;
+        let footer_h = 104;
+        let grid_h = h - grid_y - footer_h;
+        let crect = Rect::new(0, grid_y, w, grid_h);
+        self.canvas_rect = crect;
+        canvas.fill_rect(crect, WHITE);
+
+        let cols = 5usize;
+        let row_num_w = 96;
+        let col_w = (w - row_num_w - 24) / cols as i32;
+        let hdr_h = 68;
+        let row_h = 108;
+        let visible_rows = ((grid_h - hdr_h) / row_h).max(1) as usize;
+
+        // Column headers (A..E)
+        canvas.fill_rect(Rect::new(0, grid_y, w, hdr_h), LIGHT_BG);
+        canvas.fill_rect(Rect::new(0, grid_y + hdr_h - 2, w, 2), BLACK);
+        for c in 0..cols {
+            let cx = row_num_w + c as i32 * col_w;
+            let col_lbl = char::from(b'A' + c as u8).to_string();
+            canvas.fill_rect(Rect::new(cx, grid_y, 2, grid_h), RULE_GRAY);
+            self.fonts.draw_centered(canvas, cx + col_w / 2, grid_y + hdr_h / 2, &col_lbl, 28.0, true, BLACK, Some(col_w - 12));
         }
+
+        let wb_clone = self.workbook.clone();
+        let row_start = self.sheet_row_offset + 1;
+        for vr in 0..visible_rows {
+            let r_num = row_start + vr;
+            let ry = grid_y + hdr_h + vr as i32 * row_h;
+            canvas.fill_rect(Rect::new(0, ry + row_h - 2, w, 2), RULE_GRAY);
+            self.fonts.draw_centered(canvas, row_num_w / 2, ry + row_h / 2, &r_num.to_string(), 25.0, true, DARK_GRAY, Some(row_num_w - 12));
+
+            for c in 0..cols {
+                let cx = row_num_w + c as i32 * col_w;
+                let cell_ref = format!("{}{}", char::from(b'A' + c as u8), r_num);
+                let cell_rect = Rect::new(cx + 2, ry + 2, col_w - 4, row_h - 4);
+                let is_sel = cell_ref == sel_ref;
+                if is_sel {
+                    canvas.fill_rounded_rect(cell_rect, 6, LIGHT_BG, Some((4, BLACK)));
+                }
+                if let Some(ref wb) = wb_clone {
+                    if let Some(sh) = wb.sheets.get(wb.active_sheet).or_else(|| wb.sheets.first()) {
+                        if let Some(cell) = sh.cells.get(&cell_ref) {
+                            let disp = if !cell.value.is_empty() { &cell.value } else { &cell.raw };
+                            let is_header = r_num == 1;
+                            self.fonts.draw_text(
+                                canvas,
+                                cx + 14,
+                                ry + 34,
+                                disp,
+                                if is_header { 27.0 } else { 26.0 },
+                                is_header,
+                                BLACK,
+                                Some(col_w - 34),
+                            );
+                            if cell.citation.as_ref().map(|ct| !ct.source.is_empty()).unwrap_or(false) {
+                                let badge = Rect::new(cx + col_w - 48, ry + 8, 38, 30);
+                                canvas.fill_rounded_rect(badge, 6, BLACK, None);
+                                self.fonts.draw_centered(canvas, badge.x + badge.w / 2, badge.y + badge.h / 2, "c", 20.0, true, WHITE, Some(30));
+                            }
+                        }
+                    }
+                }
+                self.buttons.push(HitButton {
+                    rect: cell_rect,
+                    action: BtnAction::SheetSelectCell(cell_ref),
+                });
+            }
+        }
+
+        // Render pen markups drawn directly over the spreadsheet
+        for s in &self.sheet_strokes {
+            draw_stroke_on(canvas, crect, s, None);
+        }
+        if let Some(ref s) = self.active_sheet_stroke {
+            draw_stroke_on(canvas, crect, s, None);
+        }
+
+        // Bottom row scroll & hint bar
+        let fy = h - footer_h;
+        canvas.fill_rect(Rect::new(0, fy, w, 3), BLACK);
+        canvas.fill_rect(Rect::new(0, fy + 3, w, footer_h - 3), WHITE);
+        self.fonts.draw_text(
+            canvas,
+            32,
+            fy + 34,
+            "Tap any cell to select · Write/circle cells with pen -> Send Ink · [c] = cited cell",
+            24.0,
+            false,
+            DARK_GRAY,
+            Some(w - 440),
+        );
+        self.draw_button(canvas, Rect::new(w - 392, fy + 18, 174, 68), "Rows Up", false, BtnAction::SheetScrollUp);
+        self.draw_button(canvas, Rect::new(w - 202, fy + 18, 174, 68), "Rows Dn", false, BtnAction::SheetScrollDown);
     }
 
     fn draw_builder_code(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
@@ -1456,9 +1996,9 @@ impl App {
         );
         let pad = 56;
         let row_w = w - pad * 2;
-        let row_h = 118;
-        let row_gap = 18;
-        let mut y = top + 28;
+        let row_h = 112;
+        let row_gap = 16;
+        let mut y = top + 24;
 
         // 0. Active Hermes Host (Shatner <-> Onyx-Hermes)
         {
@@ -1469,10 +2009,10 @@ impl App {
                 self.cfg.active_host_label(),
                 self.bridge_status
             );
-            self.fonts.draw_text(canvas, r.x + 32, r.y + 40, &label, 30.0, true, BLACK, Some(r.w - 320));
-            let br = Rect::new(r.x + r.w - 260, r.y + 16, 234, 86);
-            let next_lbl = if self.cfg.is_onyx() { "Use Shatner" } else { "Use Onyx" };
-            self.draw_button(canvas, br, next_lbl, true, BtnAction::ToggleHost);
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 40, &label, 30.0, true, BLACK, Some(r.w - 360));
+            let br = Rect::new(r.x + r.w - 310, r.y + 16, 284, 86);
+            let drop_lbl = format!("{} v", self.cfg.active_host_label());
+            self.draw_button(canvas, br, &drop_lbl, true, BtnAction::OpenHostDropdown);
             y += row_h + row_gap;
         }
 
@@ -1569,17 +2109,86 @@ impl App {
             y += row_h + row_gap;
         }
 
+        // Executive Wake PIN Lock
+        {
+            let r = Rect::new(pad, y, row_w, row_h);
+            let locked = !self.cfg.pin_code.trim().is_empty();
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let label = if locked {
+                format!("Wake PIN Lock:  ON  ({} digits)", self.cfg.pin_code.trim().len())
+            } else {
+                "Wake PIN Lock:  OFF  (no PIN on wake)".to_string()
+            };
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 38, &label, 29.0, false, BLACK, Some(r.w - 440));
+            if locked {
+                let clr_r = Rect::new(r.x + r.w - 416, r.y + 14, 184, 84);
+                self.draw_button(canvas, clr_r, "Clear PIN", false, BtnAction::ClearPinCode);
+            }
+            let set_r = Rect::new(r.x + r.w - 212, r.y + 14, 184, 84);
+            self.draw_button(canvas, set_r, "Set PIN", false, BtnAction::EditPinCode);
+            y += row_h + row_gap;
+        }
+
         // Device Power (Sleep / Exit to Kindle / Reboot)
         {
             let r = Rect::new(pad, y, row_w, row_h);
             canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
-            self.fonts.draw_text(canvas, r.x + 32, r.y + 40, "Device Power", 30.0, true, BLACK, Some(r.w - 760));
-            let slp_r = Rect::new(r.x + r.w - 716, r.y + 16, 196, 86);
-            let ext_r = Rect::new(r.x + r.w - 504, r.y + 16, 256, 86);
-            let rbt_r = Rect::new(r.x + r.w - 232, r.y + 16, 206, 86);
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 38, "Device Power", 30.0, true, BLACK, Some(r.w - 760));
+            let slp_r = Rect::new(r.x + r.w - 716, r.y + 14, 196, 84);
+            let ext_r = Rect::new(r.x + r.w - 504, r.y + 14, 256, 84);
+            let rbt_r = Rect::new(r.x + r.w - 232, r.y + 14, 206, 84);
             self.draw_button(canvas, slp_r, "Sleep", false, BtnAction::EnterSleep);
             self.draw_button(canvas, ext_r, "Kindle Home", false, BtnAction::ExitToKindle);
             self.draw_button(canvas, rbt_r, "Reboot", false, BtnAction::RebootKindle);
+        }
+    }
+
+    fn draw_pin_lock(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        canvas.fill_rounded_rect(Rect::new(64, 64, w - 128, h - 128), 24, WHITE, Some((4, BLACK)));
+        self.fonts.draw_centered(canvas, w / 2, 270, "HERMES", 78.0, true, BLACK, Some(w - 200));
+        self.fonts.draw_centered(
+            canvas,
+            w / 2,
+            356,
+            "Enter PIN to unlock your executive workspace",
+            30.0,
+            false,
+            DARK_GRAY,
+            Some(w - 200),
+        );
+
+        let expected_len = self.cfg.pin_code.trim().len().max(4);
+        let entered_len = self.pin_entry.len();
+        let dot_gap = 64;
+        let total_w = (expected_len as i32 - 1) * dot_gap;
+        let start_x = w / 2 - total_w / 2;
+        for i in 0..expected_len {
+            let cx = start_x + i as i32 * dot_gap;
+            if i < entered_len {
+                canvas.fill_circle(cx, 480, 18, BLACK);
+            } else {
+                canvas.fill_circle(cx, 480, 18, RULE_GRAY);
+                canvas.fill_circle(cx, 480, 13, WHITE);
+            }
+        }
+
+        let keys: [[(&str, BtnAction); 3]; 4] = [
+            [("1", BtnAction::PinDigit('1')), ("2", BtnAction::PinDigit('2')), ("3", BtnAction::PinDigit('3'))],
+            [("4", BtnAction::PinDigit('4')), ("5", BtnAction::PinDigit('5')), ("6", BtnAction::PinDigit('6'))],
+            [("7", BtnAction::PinDigit('7')), ("8", BtnAction::PinDigit('8')), ("9", BtnAction::PinDigit('9'))],
+            [("Clear", BtnAction::PinClear), ("0", BtnAction::PinDigit('0')), ("Del", BtnAction::PinBackspace)],
+        ];
+        let bw = 270;
+        let bh = 160;
+        let gap = 36;
+        let grid_w = bw * 3 + gap * 2;
+        let gx0 = (w - grid_w) / 2;
+        let gy0 = 620;
+        for (r, row) in keys.into_iter().enumerate() {
+            for (c, (lbl, act)) in row.into_iter().enumerate() {
+                let rect = Rect::new(gx0 + c as i32 * (bw + gap), gy0 + r as i32 * (bh + gap), bw, bh);
+                self.draw_button(canvas, rect, lbl, false, act);
+            }
         }
     }
 
@@ -1636,9 +2245,22 @@ impl App {
                         self.paper_view.pan_by_screen(dx, dy);
                         self.render(display, Waveform::Gl16);
                     }
+                    Screen::Newspaper => {
+                        self.news_view.pan_by_screen(dx, dy);
+                        self.render(display, Waveform::Gl16);
+                    }
                     Screen::Builder => {
                         self.builder_view.pan_by_screen(dx, dy);
                         self.render(display, Waveform::Gl16);
+                    }
+                    Screen::Sheets => {
+                        if dy < -60 {
+                            self.sheet_row_offset += 4;
+                            self.render(display, Waveform::Gl16);
+                        } else if dy > 60 {
+                            self.sheet_row_offset = self.sheet_row_offset.saturating_sub(4);
+                            self.render(display, Waveform::Gl16);
+                        }
                     }
                     Screen::Reply | Screen::ChatView => {
                         if dy < -60 {
@@ -1662,10 +2284,21 @@ impl App {
                 }
             }
             InputEvent::PenDown { x, y, pressure, tool } => {
-                // Allow stylus to tap ANY UI button (including floating zoom / Full pills!)
-                let on_button = self.buttons.iter().any(|b| b.rect.contains(x, y));
+                if self.host_dropdown_open {
+                    self.handle_tap(x, y, display);
+                    return;
+                }
+                // On Sheets, allow pen to draw markups directly on the grid (finger taps select cells!)
+                let on_button = if matches!(self.screen, Screen::Sheets) {
+                    !self.canvas_rect.contains(x, y)
+                } else {
+                    self.buttons.iter().any(|b| b.rect.contains(x, y))
+                };
                 if on_button
-                    || !matches!(self.screen, Screen::Paper | Screen::Builder | Screen::Art)
+                    || !matches!(
+                        self.screen,
+                        Screen::Paper | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art
+                    )
                     || !self.canvas_rect.contains(x, y)
                 {
                     self.handle_tap(x, y, display);
@@ -1674,7 +2307,11 @@ impl App {
                 self.on_pen_down(x, y, pressure, tool, display);
             }
             InputEvent::PenMove { x, y, pressure, tool } => {
-                if matches!(self.screen, Screen::Paper | Screen::Builder | Screen::Art)
+                if !self.host_dropdown_open
+                    && matches!(
+                        self.screen,
+                        Screen::Paper | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art
+                    )
                     && self.canvas_rect.contains(x, y)
                 {
                     self.on_pen_move(x, y, pressure, tool, display);
@@ -1692,6 +2329,7 @@ impl App {
     fn active_canvas_view(&self) -> CanvasView {
         match self.screen {
             Screen::Paper => self.paper_view,
+            Screen::Newspaper => self.news_view,
             Screen::Builder => self.builder_view,
             _ => CanvasView::default(),
         }
@@ -1731,7 +2369,9 @@ impl App {
 
         match self.screen {
             Screen::Paper => self.active_paper_stroke = Some(stroke),
+            Screen::Newspaper => self.active_news_stroke = Some(stroke),
             Screen::Builder => self.active_builder_stroke = Some(stroke),
+            Screen::Sheets => self.active_sheet_stroke = Some(stroke),
             Screen::Art => self.active_art_stroke = Some(stroke),
             _ => return,
         }
@@ -1769,7 +2409,9 @@ impl App {
 
         let active = match self.screen {
             Screen::Paper => self.active_paper_stroke.as_mut(),
+            Screen::Newspaper => self.active_news_stroke.as_mut(),
             Screen::Builder => self.active_builder_stroke.as_mut(),
+            Screen::Sheets => self.active_sheet_stroke.as_mut(),
             Screen::Art => self.active_art_stroke.as_mut(),
             _ => None,
         };
@@ -1832,6 +2474,8 @@ impl App {
 
     pub fn flush_all_drafts(&mut self) {
         if self.drafts_dirty_at.take().is_some() {
+            self.sync_current_paper_page();
+            self.store.save_paper_pages(&self.paper_pages);
             self.store.save_strokes("paper", &self.paper_strokes);
             self.store.save_strokes("builder", &self.builder_strokes);
             self.store.save_strokes("art", &self.art_strokes);
@@ -1844,8 +2488,14 @@ impl App {
             Screen::Paper => self.active_paper_stroke.take().map(|s| {
                 self.paper_strokes.push(s);
             }),
+            Screen::Newspaper => self.active_news_stroke.take().map(|s| {
+                self.news_strokes.push(s);
+            }),
             Screen::Builder => self.active_builder_stroke.take().map(|s| {
                 self.builder_strokes.push(s);
+            }),
+            Screen::Sheets => self.active_sheet_stroke.take().map(|s| {
+                self.sheet_strokes.push(s);
             }),
             Screen::Art => self.active_art_stroke.take().map(|s| {
                 self.art_strokes.push(s);
@@ -1853,7 +2503,6 @@ impl App {
             _ => None,
         };
         if committed.is_some() {
-            // Defer flash write so fast handwriting never blocks on FAT32 FUSE I/O
             self.drafts_dirty_at = Some(Instant::now());
             self.refresh_canvas_header_only(display);
         }
@@ -1869,7 +2518,7 @@ impl App {
 
         let (title, sub) = match self.screen {
             Screen::Paper => {
-                let mode_str = if self.cfg.ruled_paper { "Ruled paper" } else { "Blank paper" };
+                let mode_str = if self.cfg.ruled_paper { "Ruled" } else { "Blank" };
                 let strokes_str = if self.paper_strokes.is_empty() {
                     "Ready".to_string()
                 } else if self.paper_strokes.len() == 1 {
@@ -1877,9 +2526,12 @@ impl App {
                 } else {
                     format!("{} strokes", self.paper_strokes.len())
                 };
+                let page_num = self.paper_page_idx + 1;
+                let page_total = self.paper_pages.len().max(1);
+                let host = self.cfg.active_host_label();
                 (
-                    "Hermes Paper".to_string(),
-                    format!("{mode_str}  ·  {strokes_str}  ·  {}", self.bridge_status),
+                    format!("Paper · Page {page_num}/{page_total}"),
+                    format!("{mode_str}  ·  {strokes_str}  ·  {host} {}", self.bridge_status),
                 )
             }
             Screen::Builder => {
@@ -1975,6 +2627,7 @@ impl App {
                 self.screen = Screen::Paper;
                 self.render(display, Waveform::Gl16);
             }
+            BtnAction::OpenNewspaper => self.open_newspaper(display),
             BtnAction::OpenCurrentPage => {
                 self.screen = Screen::Builder;
                 self.render(display, Waveform::Gl16);
@@ -1985,6 +2638,7 @@ impl App {
                     self.render(display, Waveform::Du);
                 }
             }
+            BtnAction::OpenSheets => self.open_sheets(display),
             BtnAction::OpenArtStudio => {
                 self.screen = Screen::Art;
                 self.render(display, Waveform::Gl16);
@@ -2013,14 +2667,69 @@ impl App {
                 self.screen = Screen::Settings;
                 self.render(display, Waveform::Gl16);
             }
-            BtnAction::LaunchKoreader => {
-                self.exit_action = ExitAction::LaunchKoreader;
+            BtnAction::OpenMorningBrief => {
+                self.screen = Screen::Builder;
+                self.builder_view.reset();
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Showing cached Executive Brief.");
+                    self.render(display, Waveform::Gl16);
+                } else {
+                    self.builder_strokes.clear();
+                    self.store.save_strokes("builder", &self.builder_strokes);
+                    self.render(display, Waveform::Gl16);
+                    self.send_builder_prompt(
+                        "Build a crisp, high-contrast black-and-white e-ink Executive Daily Brief HTML page for today. Include today's date in the masthead, Top 3 Priorities with square [ ] checkboxes, Active Firm & Client Matters, Schedule / Deadlines, and a clean lined Margin Notes box at the bottom.",
+                        display,
+                    );
+                }
             }
-            // Paper actions (pure writing & chat — never touches Builder HTML!)
+            BtnAction::OpenMeetingPad => {
+                self.start_new_paper(display);
+                self.set_toast("Meeting Pad ready · Write notes, then tap Actions.");
+                self.render(display, Waveform::Du);
+            }
+            // Fleet Host Dropdown
+            BtnAction::OpenHostDropdown => {
+                if !self.cfg.air_gap {
+                    if let Ok(hosts) = self.bridge.fetch_fleet_hosts(&self.cfg) {
+                        if !hosts.is_empty() {
+                            self.fleet_hosts = hosts;
+                        }
+                    }
+                }
+                self.host_dropdown_open = true;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::CloseHostDropdown => {
+                self.host_dropdown_open = false;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SelectHost(id, label) => {
+                self.host_dropdown_open = false;
+                self.cfg.active_host = id;
+                self.cfg.active_host_label = label;
+                self.bridge.reset();
+                self.save_cfg();
+                self.draw_busy_banner(
+                    display,
+                    &format!("Switching to {}…", self.cfg.active_host_label()),
+                );
+                self.probe_bridge_status();
+                self.set_toast(format!(
+                    "Active Hermes host: {} ({})",
+                    self.cfg.active_host_label(),
+                    self.bridge_status
+                ));
+                self.render(display, Waveform::Gl16);
+            }
+            // Paper actions (multi-page: each page owns its own Hermes conversation session!)
             BtnAction::PaperNew => self.start_new_paper(display),
+            BtnAction::PaperPrevPage => self.paper_prev_page(display),
+            BtnAction::PaperNextPage => self.paper_next_page(display),
             BtnAction::PaperUndo => {
                 if self.paper_strokes.pop().is_some() {
-                    self.store.save_strokes("paper", &self.paper_strokes);
+                    self.sync_current_paper_page();
+                    self.store.save_paper_pages(&self.paper_pages);
                     self.render(display, Waveform::Gl16);
                 }
             }
@@ -2028,12 +2737,12 @@ impl App {
                 self.paper_strokes.clear();
                 self.paper_sent_count = 0;
                 self.paper_replies.clear();
-                self.store.save_strokes("paper", &self.paper_strokes);
-                self.store.save_paper_replies(&self.paper_replies);
+                self.sync_current_paper_page();
+                self.store.save_paper_pages(&self.paper_pages);
                 self.render(display, Waveform::Gl16);
             }
             BtnAction::PaperChat => {
-                let id = self.cfg.active_notebook_session().to_string();
+                let id = self.active_paper_session_id();
                 if id.is_empty() {
                     self.handle_action_open_chat_list(display);
                 } else {
@@ -2052,7 +2761,8 @@ impl App {
                 ));
                 self.render(display, Waveform::Du);
             }
-            BtnAction::PaperSend => self.send_paper_ink(display),
+            BtnAction::PaperActions => self.send_paper_ink(Some("meeting-actions"), display),
+            BtnAction::PaperSend => self.send_paper_ink(None, display),
             BtnAction::PaperReplyExpand => {
                 if !self.paper_replies.is_empty() {
                     let stitched = self
@@ -2062,7 +2772,7 @@ impl App {
                             let h = if r.host.is_empty() {
                                 self.cfg.active_host_label()
                             } else {
-                                r.host.as_str()
+                                r.host.clone()
                             };
                             format!("HERMES ({h}):\n{}", r.text)
                         })
@@ -2077,7 +2787,44 @@ impl App {
                     self.render(display, Waveform::Gl16);
                 }
             }
-            // Dedicated HTML Builder actions
+            // Curated Newspaper actions
+            BtnAction::NewsRefresh => self.refresh_newspaper(display),
+            BtnAction::NewsTopics => {
+                let cur = self.news_topics.join(", ");
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Curated Newspaper Beats",
+                        "Comma-separated topics (e.g. AI, CPA Tax, Markets)…",
+                        "Save Topics",
+                        &cur,
+                    ),
+                    KeyboardTarget::NewspaperTopics,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::NewsUndo => {
+                if self.news_strokes.pop().is_some() {
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::NewsClear => {
+                self.news_strokes.clear();
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::NewsPrompt => {
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Edit Newspaper with Hermes",
+                        "e.g. 'Expand the top AI story' or 'Add a tax section'…",
+                        "Update Paper",
+                        "",
+                    ),
+                    KeyboardTarget::NewspaperPrompt,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::NewsApply => self.submit_newspaper_edit("", display),
+            // Dedicated Multi-Format Builder actions (Build & Deployed Artifacts)
             BtnAction::BuilderNewPage => self.new_builder_page(display),
             BtnAction::BuilderUndo => {
                 if self.builder_strokes.pop().is_some() {
@@ -2091,19 +2838,19 @@ impl App {
                 self.render(display, Waveform::Gl16);
             }
             BtnAction::BuilderOpenCode => self.open_builder_code(display),
-            BtnAction::BuilderRefresh => self.refresh_builder_page(display),
+            BtnAction::BuilderDeployCurrent => self.deploy_builder_current(display),
             BtnAction::BuilderPrompt => {
                 let (title, placeholder, submit) = if self.live_image.is_some() {
                     (
-                        "Edit HTML Page",
-                        "Describe layout, style, or content changes for this HTML page…",
+                        "Edit Artifact with Hermes",
+                        "Describe layout, style, or content changes…",
                         "Apply Edits",
                     )
                 } else {
                     (
-                        "Build HTML Page",
-                        "Describe the HTML page or mini-app Hermes should build…",
-                        "Build HTML",
+                        "Build HTML / Document Artifact",
+                        "Describe the HTML app, brief, or page Hermes should build…",
+                        "Build Now",
                     )
                 };
                 self.keyboard = Some((
@@ -2114,18 +2861,26 @@ impl App {
             }
             BtnAction::BuilderApply => self.send_builder_ink(display),
             BtnAction::BuilderOpenPages => self.open_builder_pages(display),
+            BtnAction::BuilderTabBuild => {
+                self.builder_show_deployed = false;
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::BuilderTabDeployed => {
+                self.builder_show_deployed = true;
+                self.render(display, Waveform::Du);
+            }
             BtnAction::BuilderSaveCurrent => {
                 if self.cfg.air_gap {
-                    self.set_toast("Air-Gap Mode ON · Page is cached locally.");
+                    self.set_toast("Air-Gap Mode ON · Artifact is cached locally.");
                     self.render(display, Waveform::Du);
                     return;
                 }
                 let default_name = self.live_title.clone();
                 self.keyboard = Some((
                     OnScreenKeyboard::new(
-                        "Save HTML Page As",
-                        "Page name (e.g. Weekly Dashboard)…",
-                        "Save Page",
+                        "Save Build Artifact As",
+                        "Artifact name (e.g. Client Tax Dashboard)…",
+                        "Save Artifact",
                         &default_name,
                     ),
                     KeyboardTarget::BuilderSaveName,
@@ -2134,6 +2889,8 @@ impl App {
             }
             BtnAction::BuilderSelectPage(id) => self.select_builder_page(&id, display),
             BtnAction::BuilderDeletePage(id) => self.delete_builder_page(&id, display),
+            BtnAction::BuilderForkDeployed(slug) => self.fork_deployed_artifact(&slug, display),
+            BtnAction::BuilderUnpublishDeployed(slug) => self.unpublish_deployed_artifact(&slug, display),
             BtnAction::BuilderBackToCanvas => {
                 self.screen = Screen::Builder;
                 self.render(display, Waveform::Gc16Full);
@@ -2144,6 +2901,91 @@ impl App {
             }
             BtnAction::CodeScrollDown => {
                 self.code_scroll += 20;
+                self.render(display, Waveform::Gl16);
+            }
+            // Dedicated Excel / Sheets actions
+            BtnAction::SheetNew => {
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "New Excel Workbook",
+                        "Workbook title (e.g. Q4 Tax Model)…",
+                        "Create Book",
+                        "",
+                    ),
+                    KeyboardTarget::SheetNewTitle,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetSelectCell(cell_ref) => {
+                self.sheet_selected_cell = cell_ref;
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetEditCell => {
+                let cur = self.current_sheet_cell_raw();
+                let title = format!("Edit Cell {}", self.sheet_selected_cell);
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        &title,
+                        "Enter value or formula (e.g. =SUM(B2:B4))…",
+                        "Save Cell",
+                        &cur,
+                    ),
+                    KeyboardTarget::SheetEditCell,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetEditCitation => {
+                let cur = self.current_sheet_cell_citation();
+                let title = format!("Citation for Cell {}", self.sheet_selected_cell);
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        &title,
+                        "Source & note (e.g. IRS Rev Proc 2026-12 | Q4 rate)…",
+                        "Save Citation",
+                        &cur,
+                    ),
+                    KeyboardTarget::SheetEditCitation,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetExportXlsx => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Connect to export .xlsx.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                self.draw_busy_banner(display, "Exporting .xlsx with Citations sheet…");
+                match self.bridge.sheets_export_xlsx(&self.cfg, &id) {
+                    Ok(p) => self.set_toast(format!("Exported .xlsx -> {p}")),
+                    Err(e) => self.set_toast(format!("Export failed: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetPrompt => {
+                let title = format!("Ask Hermes about Sheet (Cell {})", self.sheet_selected_cell);
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        &title,
+                        "e.g. 'Add Q4 forecast formula with IRS citation'…",
+                        "Apply with AI",
+                        "",
+                    ),
+                    KeyboardTarget::SheetPrompt,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetSendInk => self.submit_sheets_ai("", display),
+            BtnAction::SheetClearInk => {
+                self.sheet_strokes.clear();
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetScrollUp => {
+                self.sheet_row_offset = self.sheet_row_offset.saturating_sub(5);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetScrollDown => {
+                self.sheet_row_offset += 5;
                 self.render(display, Waveform::Gl16);
             }
             // Art actions
@@ -2285,6 +3127,10 @@ impl App {
                         self.paper_view.zoom_by(crect, 0.8);
                         self.render(display, Waveform::Gl16);
                     }
+                    Screen::Newspaper => {
+                        self.news_view.zoom_by(crect, 0.8);
+                        self.render(display, Waveform::Gl16);
+                    }
                     Screen::Builder => {
                         self.builder_view.zoom_by(crect, 0.8);
                         self.render(display, Waveform::Gl16);
@@ -2296,6 +3142,10 @@ impl App {
                 match self.screen {
                     Screen::Paper => {
                         self.paper_view.reset();
+                        self.render(display, Waveform::Gl16);
+                    }
+                    Screen::Newspaper => {
+                        self.news_view.reset();
                         self.render(display, Waveform::Gl16);
                     }
                     Screen::Builder => {
@@ -2312,6 +3162,10 @@ impl App {
                         self.paper_view.zoom_by(crect, 1.25);
                         self.render(display, Waveform::Gl16);
                     }
+                    Screen::Newspaper => {
+                        self.news_view.zoom_by(crect, 1.25);
+                        self.render(display, Waveform::Gl16);
+                    }
                     Screen::Builder => {
                         self.builder_view.zoom_by(crect, 1.25);
                         self.render(display, Waveform::Gl16);
@@ -2319,27 +3173,53 @@ impl App {
                     _ => {}
                 }
             }
-            // Settings & Hardware
-            BtnAction::ToggleHost => {
-                self.cfg.active_host = if self.cfg.is_onyx() {
-                    "shatner".to_string()
+            // Executive Wake PIN Lock
+            BtnAction::PinDigit(ch) => {
+                if self.pin_entry.len() < 8 {
+                    self.pin_entry.push(ch);
+                }
+                let expected = self.cfg.pin_code.trim();
+                if !expected.is_empty() && self.pin_entry == expected {
+                    self.pin_entry.clear();
+                    self.screen = self.pin_return_screen;
+                    self.set_toast("Unlocked.");
+                    self.render(display, Waveform::Gl16);
+                } else if !expected.is_empty() && self.pin_entry.len() >= expected.len() {
+                    self.pin_entry.clear();
+                    self.set_toast("Incorrect PIN — try again.");
+                    self.render(display, Waveform::Du);
                 } else {
-                    "onyx".to_string()
-                };
-                self.bridge.reset();
-                self.save_cfg();
-                self.draw_busy_banner(
-                    display,
-                    &format!("Switching to {} Hermes…", self.cfg.active_host_label()),
-                );
-                self.probe_bridge_status();
-                self.set_toast(format!(
-                    "Connected host: {} ({})",
-                    self.cfg.active_host_label(),
-                    self.bridge_status
+                    self.render(display, Waveform::Du);
+                }
+            }
+            BtnAction::PinBackspace => {
+                self.pin_entry.pop();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::PinClear => {
+                self.pin_entry.clear();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::EditPinCode => {
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Set Executive Wake PIN",
+                        "Enter 4 to 8 digits (e.g. 1234)…",
+                        "Save PIN",
+                        "",
+                    ),
+                    KeyboardTarget::SettingPinCode,
                 ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ClearPinCode => {
+                self.cfg.pin_code.clear();
+                self.pin_entry.clear();
+                self.save_cfg();
+                self.set_toast("Wake PIN Lock disabled.");
                 self.render(display, Waveform::Gl16);
             }
+            // Settings & Hardware
             BtnAction::ToggleAirGap => {
                 self.cfg.air_gap = !self.cfg.air_gap;
                 self.bridge.reset();
@@ -2447,7 +3327,7 @@ impl App {
                     self.render(display, Waveform::Gl16);
                     return;
                 }
-                self.send_paper_payload(Some(text.trim()), None, false, display);
+                self.send_paper_payload(Some(text.trim()), None, false, None, display);
             }
             KeyboardTarget::BuilderPrompt => {
                 if text.trim().is_empty() {
@@ -2458,6 +3338,81 @@ impl App {
             }
             KeyboardTarget::BuilderSaveName => {
                 self.save_builder_page(text.trim(), display);
+            }
+            KeyboardTarget::NewspaperTopics => {
+                if !self.cfg.air_gap && !text.trim().is_empty() {
+                    self.draw_busy_banner(display, "Saving newspaper topics…");
+                    if let Ok(resp) = self.bridge.newspaper_set_topics(&self.cfg, text.trim()) {
+                        self.news_topics = resp.topics;
+                        self.set_toast("Updated beats · Tap Refresh for a fresh edition.");
+                    }
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            KeyboardTarget::NewspaperPrompt => {
+                if text.trim().is_empty() {
+                    self.render(display, Waveform::Gl16);
+                    return;
+                }
+                self.submit_newspaper_edit(text.trim(), display);
+            }
+            KeyboardTarget::SheetEditCell => {
+                let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                let cell = self.sheet_selected_cell.clone();
+                if !self.cfg.air_gap {
+                    self.draw_busy_banner(display, &format!("Updating cell {cell}…"));
+                    match self.bridge.sheets_update_cell(&self.cfg, &id, &cell, Some(text.trim()), None) {
+                        Ok(resp) => {
+                            if let Some(wb) = resp.workbook {
+                                self.workbook = Some(wb);
+                            }
+                            self.sheets_list = resp.workbooks;
+                        }
+                        Err(e) => self.set_toast(format!("Cell update failed: {e}")),
+                    }
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            KeyboardTarget::SheetEditCitation => {
+                let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                let cell = self.sheet_selected_cell.clone();
+                let mut parts = text.trim().splitn(2, '|');
+                let src = parts.next().unwrap_or("").trim();
+                let note = parts.next().unwrap_or("").trim();
+                if !self.cfg.air_gap {
+                    self.draw_busy_banner(display, &format!("Saving citation on {cell}…"));
+                    match self.bridge.sheets_update_cell(&self.cfg, &id, &cell, None, Some((src, note))) {
+                        Ok(resp) => {
+                            if let Some(wb) = resp.workbook {
+                                self.workbook = Some(wb);
+                            }
+                            self.sheets_list = resp.workbooks;
+                            self.set_toast(format!("Saved citation on {cell}."));
+                        }
+                        Err(e) => self.set_toast(format!("Citation failed: {e}")),
+                    }
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            KeyboardTarget::SheetPrompt => {
+                if text.trim().is_empty() {
+                    self.render(display, Waveform::Gl16);
+                    return;
+                }
+                self.submit_sheets_ai(text.trim(), display);
+            }
+            KeyboardTarget::SheetNewTitle => {
+                if !self.cfg.air_gap {
+                    self.draw_busy_banner(display, "Creating new workbook…");
+                    if let Ok(resp) = self.bridge.sheets_new(&self.cfg, text.trim()) {
+                        self.workbook = resp.workbook;
+                        self.sheets_list = resp.workbooks;
+                        self.sheet_selected_cell = "A1".to_string();
+                        self.sheet_row_offset = 0;
+                        self.sheet_strokes.clear();
+                    }
+                }
+                self.render(display, Waveform::Gl16);
             }
             KeyboardTarget::ArtPrompt => {
                 let mode = if self.art_image.is_some() { "edit" } else { "generate" };
@@ -2491,6 +3446,17 @@ impl App {
                 self.probe_bridge_status();
                 self.render(display, Waveform::Gl16);
             }
+            KeyboardTarget::SettingPinCode => {
+                let pin = text.trim();
+                if pin.len() >= 4 && pin.len() <= 8 && pin.chars().all(|c| c.is_ascii_digit()) {
+                    self.cfg.pin_code = pin.to_string();
+                    self.save_cfg();
+                    self.set_toast("Wake PIN Lock enabled.");
+                } else {
+                    self.set_toast("PIN must be 4 to 8 digits.");
+                }
+                self.render(display, Waveform::Gl16);
+            }
         }
     }
 
@@ -2510,23 +3476,110 @@ impl App {
             || lower.contains("read status failed")
     }
 
+    fn sync_current_paper_page(&mut self) {
+        if self.paper_pages.is_empty() {
+            self.paper_pages.push(PaperPage {
+                id: "page-1".to_string(),
+                title: "Page 1".to_string(),
+                session_id: String::new(),
+                strokes: Vec::new(),
+                replies: Vec::new(),
+                sent_count: 0,
+            });
+            self.paper_page_idx = 0;
+        }
+        if let Some(pg) = self.paper_pages.get_mut(self.paper_page_idx) {
+            pg.strokes = self.paper_strokes.clone();
+            pg.replies = self.paper_replies.clone();
+            pg.sent_count = self.paper_sent_count;
+        }
+    }
+
+    fn load_paper_page(&mut self, idx: usize) {
+        if idx >= self.paper_pages.len() {
+            return;
+        }
+        self.paper_page_idx = idx;
+        let pg = &self.paper_pages[idx];
+        self.paper_strokes = pg.strokes.clone();
+        self.paper_replies = pg.replies.clone();
+        self.paper_sent_count = pg.sent_count;
+        self.paper_view.reset();
+    }
+
+    fn active_paper_session_id(&self) -> String {
+        self.paper_pages
+            .get(self.paper_page_idx)
+            .map(|p| p.session_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.cfg.active_notebook_session().to_string())
+    }
+
+    fn set_active_paper_session_id(&mut self, id: String) {
+        if let Some(pg) = self.paper_pages.get_mut(self.paper_page_idx) {
+            pg.session_id = id.clone();
+        }
+        self.cfg.set_active_notebook_session(id);
+        self.save_cfg();
+        self.store.save_paper_pages(&self.paper_pages);
+    }
+
+    fn paper_prev_page(&mut self, display: &mut Display) {
+        self.sync_current_paper_page();
+        self.store.save_paper_pages(&self.paper_pages);
+        if self.paper_page_idx > 0 {
+            let next_i = self.paper_page_idx - 1;
+            self.load_paper_page(next_i);
+            self.render(display, Waveform::Gl16);
+        } else {
+            self.set_toast("Already on Page 1.");
+            self.render(display, Waveform::Du);
+        }
+    }
+
+    fn paper_next_page(&mut self, display: &mut Display) {
+        self.sync_current_paper_page();
+        self.store.save_paper_pages(&self.paper_pages);
+        if self.paper_page_idx + 1 < self.paper_pages.len() {
+            let next_i = self.paper_page_idx + 1;
+            self.load_paper_page(next_i);
+            self.render(display, Waveform::Gl16);
+        } else {
+            self.start_new_paper(display);
+        }
+    }
+
     fn start_new_paper(&mut self, display: &mut Display) {
+        // Save the current page & its session first, then append a fresh page with its OWN conversation session!
+        self.sync_current_paper_page();
+        let next_num = self.paper_pages.len() + 1;
+        let new_page = PaperPage {
+            id: format!("page-{next_num}"),
+            title: format!("Page {next_num}"),
+            session_id: String::new(),
+            strokes: Vec::new(),
+            replies: Vec::new(),
+            sent_count: 0,
+        };
+        self.paper_pages.push(new_page);
+        let new_idx = self.paper_pages.len() - 1;
+        self.load_paper_page(new_idx);
         self.cfg.set_active_notebook_session(String::new());
         self.save_cfg();
-        self.paper_strokes.clear();
-        self.paper_sent_count = 0;
-        self.paper_replies.clear();
-        self.paper_view.reset();
         self.drafts_dirty_at = None;
-        self.store.save_strokes("paper", &self.paper_strokes);
-        self.store.save_paper_replies(&self.paper_replies);
+        self.store.save_paper_pages(&self.paper_pages);
         self.screen = Screen::Paper;
         self.render(display, Waveform::Gl16);
     }
 
-    fn send_paper_ink(&mut self, display: &mut Display) {
+    fn send_paper_ink(&mut self, intent: Option<&str>, display: &mut Display) {
         if self.paper_strokes.is_empty() {
-            self.set_toast("Write on the paper first, then tap Send.");
+            let msg = if intent == Some("meeting-actions") {
+                "Write meeting notes first, then tap Actions."
+            } else {
+                "Write on the paper first, then tap Send."
+            };
+            self.set_toast(msg);
             self.render(display, Waveform::Du);
             return;
         }
@@ -2539,7 +3592,7 @@ impl App {
         let slice = &self.paper_strokes[start_idx..];
 
         match export_cropped_strokes_png(slice) {
-            Ok(bytes) => self.send_paper_payload(None, Some(&bytes), true, display),
+            Ok(bytes) => self.send_paper_payload(None, Some(&bytes), true, intent, display),
             Err(e) => {
                 self.set_toast(format!("Ink export failed: {e}"));
                 self.render(display, Waveform::Du);
@@ -2552,10 +3605,11 @@ impl App {
         text: Option<&str>,
         png: Option<&[u8]>,
         from_ink: bool,
+        intent: Option<&str>,
         display: &mut Display,
     ) {
         if self.cfg.air_gap {
-            match self.store.enqueue_paper(text, png, None, "") {
+            match self.store.enqueue_paper(text, png, intent, "") {
                 Ok(_) => {
                     if from_ink {
                         self.paper_sent_count = self.paper_strokes.len();
@@ -2572,17 +3626,18 @@ impl App {
             return;
         }
 
-        self.draw_busy_banner(
-            display,
-            &format!("Sending note to {} Hermes…", self.cfg.active_host_label()),
-        );
-        let sess_id = self.cfg.active_notebook_session().to_string();
-        match self.bridge.send_note(&self.cfg, &sess_id, text, png, None, "") {
+        let busy_msg = if intent == Some("meeting-actions") {
+            format!("Extracting actions via {}…", self.cfg.active_host_label())
+        } else {
+            format!("Sending note to {}…", self.cfg.active_host_label())
+        };
+        self.draw_busy_banner(display, &busy_msg);
+        let sess_id = self.active_paper_session_id();
+        match self.bridge.send_note(&self.cfg, &sess_id, text, png, intent, "") {
             Ok(reply) => {
                 self.bridge_status = "Online".to_string();
                 if !reply.session_id.is_empty() {
-                    self.cfg.set_active_notebook_session(reply.session_id.clone());
-                    self.save_cfg();
+                    self.set_active_paper_session_id(reply.session_id.clone());
                 }
                 if from_ink {
                     self.paper_sent_count = self.paper_strokes.len();
@@ -2612,6 +3667,8 @@ impl App {
                 };
                 let new_bottom_y = self.reply_bottom_world_y(&inline, crect);
                 self.paper_replies.push(inline);
+                self.sync_current_paper_page();
+                self.store.save_paper_pages(&self.paper_pages);
                 self.store.save_paper_replies(&self.paper_replies);
 
                 // Smoothly auto-pan down if the new reply extends past the visible bottom of the page
@@ -2628,7 +3685,7 @@ impl App {
             Err(e) => {
                 if self.should_queue_offline(&e) {
                     self.bridge_status = "Offline".to_string();
-                    match self.store.enqueue_paper(text, png, None, "") {
+                    match self.store.enqueue_paper(text, png, intent, "") {
                         Ok(_) => {
                             if from_ink {
                                 self.paper_sent_count = self.paper_strokes.len();
@@ -2678,7 +3735,292 @@ impl App {
         }
         if let Ok(resp) = self.bridge.builder_list_pages(&self.cfg) {
             self.builder_pages = resp.pages;
+            self.builder_deployed = resp.deployed;
             self.builder_active_page_id = resp.active_id;
+        }
+    }
+
+    fn deploy_builder_current(&mut self, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to deploy HTML artifact.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        if self.live_image.is_none() && self.live_html_source.trim().is_empty() {
+            self.set_toast("Build an HTML page first, then tap Deploy.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Deploying interactive HTML artifact…");
+        let active_id = self.builder_active_page_id.clone();
+        match self.bridge.builder_deploy_page(&self.cfg, active_id.as_deref()) {
+            Ok(resp) => {
+                self.builder_pages = resp.pages;
+                self.builder_deployed = resp.deployed;
+                self.builder_active_page_id = resp.active_id;
+                let url = if resp.deploy_url.is_empty() {
+                    "Deployed live!".to_string()
+                } else {
+                    format!("LIVE -> {}", resp.deploy_url)
+                };
+                self.set_toast(url);
+                self.builder_show_deployed = true;
+                self.screen = Screen::BuilderPages;
+                self.render(display, Waveform::Gl16);
+            }
+            Err(e) => {
+                self.set_toast(format!("Deploy failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    fn fork_deployed_artifact(&mut self, slug: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap Mode is active.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Cloning deployed artifact into Build…");
+        match self.bridge.builder_fork_deployed(&self.cfg, slug) {
+            Ok((meta, resp)) => {
+                self.live_revision = meta.revision;
+                self.live_title = meta.title;
+                self.builder_pages = resp.pages;
+                self.builder_deployed = resp.deployed;
+                self.builder_active_page_id = resp.active_id;
+                self.builder_show_deployed = false;
+                self.sync_builder_render_and_source(display);
+                self.set_toast("Cloned into Build Artifacts for editing.");
+                self.screen = Screen::Builder;
+                self.render(display, Waveform::Gc16Full);
+            }
+            Err(e) => {
+                self.set_toast(format!("Fork failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    fn unpublish_deployed_artifact(&mut self, slug: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap Mode is active.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        match self.bridge.builder_unpublish_deployed(&self.cfg, slug) {
+            Ok(resp) => {
+                self.builder_pages = resp.pages;
+                self.builder_deployed = resp.deployed;
+                self.builder_active_page_id = resp.active_id;
+                self.set_toast("Unpublished deployed artifact.");
+            }
+            Err(e) => self.set_toast(format!("Unpublish failed: {e}")),
+        }
+        self.render(display, Waveform::Gl16);
+    }
+
+    // ---- Curated Newspaper Flows (morning_paper.py + RSS + AI Edits) ------
+
+    fn open_newspaper(&mut self, display: &mut Display) {
+        self.screen = Screen::Newspaper;
+        self.render(display, Waveform::Gl16);
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gapped · Showing cached Newspaper.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Loading curated newspaper…");
+        if let Ok(st) = self.bridge.newspaper_state(&self.cfg) {
+            self.news_topics = st.topics;
+            self.news_edition = st.edition;
+        }
+        let crect = self.canvas_rect;
+        if let Ok(png) = self.bridge.newspaper_render_png(&self.cfg, crect.w, crect.h) {
+            if let Ok(img) = Canvas::decode_image(&png) {
+                let title = self
+                    .news_edition
+                    .as_ref()
+                    .map(|e| e.title.as_str())
+                    .unwrap_or("The Morning Hermes");
+                self.store.save_cached_newspaper(title, Some(&png));
+                self.news_image = Some(img);
+            }
+        }
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn refresh_newspaper(&mut self, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to refresh newspaper.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Compiling today's curated newspaper…");
+        match self.bridge.newspaper_refresh(&self.cfg) {
+            Ok(st) => {
+                self.news_topics = st.topics;
+                self.news_edition = st.edition;
+                self.news_strokes.clear();
+                self.draw_busy_banner(display, "Rendering e-ink broadsheet…");
+                let crect = self.canvas_rect;
+                if let Ok(png) = self.bridge.newspaper_render_png(&self.cfg, crect.w, crect.h) {
+                    if let Ok(img) = Canvas::decode_image(&png) {
+                        let title = self
+                            .news_edition
+                            .as_ref()
+                            .map(|e| e.title.as_str())
+                            .unwrap_or("The Morning Hermes");
+                        self.store.save_cached_newspaper(title, Some(&png));
+                        self.news_image = Some(img);
+                    }
+                }
+                self.set_toast("Fresh curated edition ready.");
+            }
+            Err(e) => self.set_toast(format!("Refresh failed: {e}")),
+        }
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn submit_newspaper_edit(&mut self, prompt: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect for Hermes newspaper edits.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        if prompt.trim().is_empty() && self.news_strokes.is_empty() {
+            self.set_toast("Mark up a story or tap Ask AI first.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let png_bytes = if !self.news_strokes.is_empty() {
+            export_cropped_strokes_png(&self.news_strokes).ok()
+        } else {
+            None
+        };
+        self.draw_busy_banner(
+            display,
+            &format!("{} is editing your newspaper…", self.cfg.active_host_label()),
+        );
+        match self.bridge.newspaper_edit(&self.cfg, prompt, png_bytes.as_deref()) {
+            Ok(resp) => {
+                self.news_strokes.clear();
+                if let Some(ed) = resp.edition {
+                    self.news_edition = Some(ed);
+                }
+                if resp.changed {
+                    self.draw_busy_banner(display, "Rendering updated broadsheet…");
+                    let crect = self.canvas_rect;
+                    if let Ok(png) = self.bridge.newspaper_render_png(&self.cfg, crect.w, crect.h) {
+                        if let Ok(img) = Canvas::decode_image(&png) {
+                            let title = self
+                                .news_edition
+                                .as_ref()
+                                .map(|e| e.title.as_str())
+                                .unwrap_or("The Morning Hermes");
+                            self.store.save_cached_newspaper(title, Some(&png));
+                            self.news_image = Some(img);
+                        }
+                    }
+                }
+                let summary: String = resp.reply.lines().next().unwrap_or("Edition updated.").chars().take(72).collect();
+                self.set_toast(summary);
+                self.render(display, Waveform::Gc16Full);
+            }
+            Err(e) => {
+                self.set_toast(format!("Newspaper AI failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    // ---- Dedicated Excel / Sheets Flows (Formulas + Citations + AI) -------
+
+    fn open_sheets(&mut self, display: &mut Display) {
+        self.screen = Screen::Sheets;
+        self.render(display, Waveform::Gl16);
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to load Sheets.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Loading Hermes Sheets…");
+        match self.bridge.sheets_get(&self.cfg, None) {
+            Ok(resp) => {
+                self.sheets_list = resp.workbooks;
+                self.workbook = resp.workbook;
+            }
+            Err(e) => self.set_toast(format!("Sheets load failed: {e}")),
+        }
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn current_sheet_cell_raw(&self) -> String {
+        self.workbook
+            .as_ref()
+            .and_then(|wb| wb.sheets.get(wb.active_sheet).or_else(|| wb.sheets.first()))
+            .and_then(|sh| sh.cells.get(&self.sheet_selected_cell))
+            .map(|c| c.raw.clone())
+            .unwrap_or_default()
+    }
+
+    fn current_sheet_cell_citation(&self) -> String {
+        self.workbook
+            .as_ref()
+            .and_then(|wb| wb.sheets.get(wb.active_sheet).or_else(|| wb.sheets.first()))
+            .and_then(|sh| sh.cells.get(&self.sheet_selected_cell))
+            .and_then(|c| c.citation.as_ref())
+            .map(|ct| {
+                if ct.note.is_empty() {
+                    ct.source.clone()
+                } else {
+                    format!("{} | {}", ct.source, ct.note)
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn submit_sheets_ai(&mut self, prompt: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect for Sheets AI.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        if prompt.trim().is_empty() && self.sheet_strokes.is_empty() {
+            self.set_toast("Mark up cells with pen or tap Ask AI first.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let png_bytes = if !self.sheet_strokes.is_empty() {
+            export_cropped_strokes_png(&self.sheet_strokes).ok()
+        } else {
+            None
+        };
+        let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+        let sel = self.sheet_selected_cell.clone();
+        self.draw_busy_banner(
+            display,
+            &format!("{} is updating formulas & citations…", self.cfg.active_host_label()),
+        );
+        match self.bridge.sheets_ai(&self.cfg, &id, &sel, prompt, png_bytes.as_deref()) {
+            Ok(resp) => {
+                self.sheet_strokes.clear();
+                self.sheets_list = resp.workbooks;
+                if let Some(wb) = resp.workbook {
+                    self.workbook = Some(wb);
+                }
+                let summary: String = if !resp.reply.trim().is_empty() {
+                    resp.reply.lines().next().unwrap_or("Sheet updated.").chars().take(72).collect()
+                } else {
+                    format!("Applied {} spreadsheet edits.", resp.applied)
+                };
+                self.set_toast(summary);
+                self.render(display, Waveform::Gl16);
+            }
+            Err(e) => {
+                self.set_toast(format!("Sheets AI failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
         }
     }
 
@@ -2746,7 +4088,7 @@ impl App {
     ) {
         let rev = self.live_revision.clone();
         if self.cfg.air_gap {
-            match self.store.enqueue_paper(prompt, png, Some("redline"), &rev) {
+            match self.store.enqueue_paper(prompt, png, Some("build"), &rev) {
                 Ok(_) => {
                     if consume_ink {
                         self.builder_strokes.clear();
@@ -2774,7 +4116,7 @@ impl App {
             },
         );
         let sess_id = self.cfg.active_builder_session().to_string();
-        match self.bridge.send_note(&self.cfg, &sess_id, prompt, png, Some("redline"), &rev) {
+        match self.bridge.send_note(&self.cfg, &sess_id, prompt, png, Some("build"), &rev) {
             Ok(reply) => {
                 self.bridge_status = "Online".to_string();
                 if !reply.session_id.is_empty() {
@@ -2810,7 +4152,7 @@ impl App {
             Err(e) => {
                 if self.should_queue_offline(&e) {
                     self.bridge_status = "Offline".to_string();
-                    match self.store.enqueue_paper(prompt, png, Some("redline"), &rev) {
+                    match self.store.enqueue_paper(prompt, png, Some("build"), &rev) {
                         Ok(_) => {
                             if consume_ink {
                                 self.builder_strokes.clear();
@@ -2839,6 +4181,7 @@ impl App {
             match self.bridge.builder_list_pages(&self.cfg) {
                 Ok(resp) => {
                     self.builder_pages = resp.pages;
+                    self.builder_deployed = resp.deployed;
                     self.builder_active_page_id = resp.active_id;
                 }
                 Err(e) => self.set_toast(e),
@@ -2923,10 +4266,27 @@ impl App {
                 self.live_revision = meta.revision;
                 self.live_title = meta.title;
                 self.builder_pages = resp.pages;
+                self.builder_deployed = resp.deployed;
                 self.builder_active_page_id = resp.active_id;
                 self.builder_strokes.clear();
                 self.store.save_strokes("builder", &self.builder_strokes);
-                self.sync_builder_render_and_source(display);
+                let is_non_html = self
+                    .builder_pages
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| !p.format.eq_ignore_ascii_case("html"))
+                    .unwrap_or(false);
+                if is_non_html {
+                    self.draw_busy_banner(display, "Rendering document artifact…");
+                    let crect = self.canvas_rect;
+                    if let Ok(png) = self.bridge.fetch_builder_artifact_png(&self.cfg, id, 1, crect.w, crect.h) {
+                        if let Ok(img) = Canvas::decode_image(&png) {
+                            self.live_image = Some(img);
+                        }
+                    }
+                } else {
+                    self.sync_builder_render_and_source(display);
+                }
                 self.screen = Screen::Builder;
                 self.render(display, Waveform::Gc16Full);
             }
@@ -3157,7 +4517,7 @@ impl App {
                     png_file,
                 } => {
                     let png = png_file.as_deref().and_then(|f| self.store.read_outbox_blob(f));
-                    let is_builder = intent.as_deref() == Some("redline");
+                    let is_builder = matches!(intent.as_deref(), Some("build") | Some("redline"));
                     let sess_id = if is_builder {
                         self.cfg.builder_session_id.clone()
                     } else {

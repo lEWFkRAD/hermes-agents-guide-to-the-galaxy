@@ -3,14 +3,26 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createBuilderPagesStore } from "../lib/builder-pages.mjs";
+import { createBuilderPagesStore, extractHtmlFromReply } from "../lib/builder-pages.mjs";
+
+test("extractHtmlFromReply extracts fenced HTML blocks and raw HTML documents cleanly", () => {
+  const fenced = extractHtmlFromReply("Here is your page:\n```html\n<!doctype html><html><head><title>Brief</title></head><body><h1>Today</h1></body></html>\n```\nDone.");
+  assert.ok(fenced.html.startsWith("<!doctype html>"));
+  assert.equal(fenced.cleanReply.includes("<html>"), false);
+
+  const raw = extractHtmlFromReply("<!doctype html><html><body><h1>Raw</h1></body></html>");
+  assert.equal(raw.html, "<!doctype html><html><body><h1>Raw</h1></body></html>");
+
+  const plain = extractHtmlFromReply("Just a normal chat reply with no HTML.");
+  assert.equal(plain.html, "");
+});
 
 test("BuilderPagesStore saves, lists, opens, updates, and deletes HTML pages cleanly", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hermes-builder-pages-"));
   try {
     const store = createBuilderPagesStore(dir);
     await store.init();
-    assert.deepEqual(store.snapshot(), { activeId: null, pages: [] });
+    assert.deepEqual(store.snapshot(), { activeId: null, pages: [], deployed: [] });
 
     const html1 = "<!doctype html><html><head><title>Weekly Plan</title></head><body><h1>Weekly Plan</h1></body></html>";
     const saved1 = await store.savePage({ html: html1 });

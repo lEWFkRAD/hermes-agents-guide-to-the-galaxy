@@ -23,14 +23,60 @@ pub struct LivePageSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetHostMeta {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub machine: String,
+    #[serde(default, rename = "isLocal")]
+    pub is_local: bool,
+    #[serde(default)]
+    pub reachable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuilderPageSummary {
     pub id: String,
     #[serde(default)]
     pub title: String,
+    #[serde(default = "default_html_fmt")]
+    pub format: String,
+    #[serde(default = "default_one")]
+    #[serde(rename = "pageCount")]
+    pub page_count: usize,
+    #[serde(default, rename = "sessionId")]
+    pub session_id: String,
+    #[serde(default, rename = "deploySlug")]
+    pub deploy_slug: String,
     #[serde(default)]
     pub bytes: usize,
     #[serde(default, rename = "updatedAt")]
     pub updated_at: String,
+}
+
+fn default_html_fmt() -> String {
+    "html".to_string()
+}
+fn default_one() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployedArtifact {
+    pub slug: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, rename = "sourceId")]
+    pub source_id: String,
+    #[serde(default, rename = "sessionId")]
+    pub session_id: String,
+    #[serde(default, rename = "deployPath")]
+    pub deploy_path: String,
+    #[serde(default, rename = "deployedAt")]
+    pub deployed_at: String,
+    #[serde(default)]
+    pub bytes: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,6 +85,134 @@ pub struct BuilderPagesResp {
     pub active_id: Option<String>,
     #[serde(default)]
     pub pages: Vec<BuilderPageSummary>,
+    #[serde(default)]
+    pub deployed: Vec<DeployedArtifact>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct BuilderDeployResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, rename = "deployUrl")]
+    pub deploy_url: String,
+    #[serde(default, rename = "activeId")]
+    pub active_id: Option<String>,
+    #[serde(default)]
+    pub pages: Vec<BuilderPageSummary>,
+    #[serde(default)]
+    pub deployed: Vec<DeployedArtifact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NewspaperEdition {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default, rename = "sessionId")]
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewspaperStateResp {
+    #[serde(default)]
+    pub topics: Vec<String>,
+    pub edition: Option<NewspaperEdition>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct NewspaperEditResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub reply: String,
+    pub edition: Option<NewspaperEdition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CellCitation {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, rename = "verifiedBy")]
+    pub verified_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SheetCell {
+    #[serde(default)]
+    pub raw: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub citation: Option<CellCitation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SheetTab {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_cols")]
+    pub cols: usize,
+    #[serde(default = "default_rows")]
+    pub rows: usize,
+    #[serde(default)]
+    pub cells: std::collections::HashMap<String, SheetCell>,
+}
+
+fn default_cols() -> usize { 6 }
+fn default_rows() -> usize { 16 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Workbook {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, rename = "sessionId")]
+    pub session_id: String,
+    #[serde(default, rename = "activeSheet")]
+    pub active_sheet: usize,
+    #[serde(default)]
+    pub sheets: Vec<SheetTab>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbookSummary {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, rename = "citationCount")]
+    pub citation_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct SheetsResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub workbooks: Vec<WorkbookSummary>,
+    pub workbook: Option<Workbook>,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default)]
+    pub applied: usize,
+    #[serde(default)]
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +350,9 @@ impl BridgeClient {
             ("accept", "application/json"),
             ("x-diary-remote-key", cfg.effective_remote_key()),
         ];
+        if let Some(agent) = cfg.active_agent_header() {
+            hdrs.push(("x-hermes-agent", agent));
+        }
         if body_bytes.is_some() {
             hdrs.push(("content-type", "application/json"));
         }
@@ -279,6 +456,190 @@ impl BridgeClient {
         serde_json::from_value(val).map_err(|e| e.to_string())
     }
 
+    pub fn builder_deploy_page(&mut self, cfg: &ShellConfig, id: Option<&str>) -> Result<BuilderDeployResp, String> {
+        let mut body = json!({});
+        if let Some(pid) = id {
+            if !pid.is_empty() {
+                body["id"] = json!(pid);
+            }
+        }
+        let val = self.call_json(cfg, "POST", "/api/builder/pages/deploy", Some(&body), 15)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Deploy failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn builder_unpublish_deployed(&mut self, cfg: &ShellConfig, slug: &str) -> Result<BuilderPagesResp, String> {
+        let val = self.call_json(cfg, "POST", "/api/builder/deployed/unpublish", Some(&json!({ "slug": slug })), 10)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Unpublish failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn builder_fork_deployed(&mut self, cfg: &ShellConfig, slug: &str) -> Result<(LivePageMeta, BuilderPagesResp), String> {
+        let val = self.call_json(cfg, "POST", "/api/builder/deployed/fork", Some(&json!({ "slug": slug })), 15)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Fork failed").to_string());
+        }
+        let meta: LivePageMeta = serde_json::from_value(val.get("livePage").cloned().unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let pages: BuilderPagesResp = serde_json::from_value(val).map_err(|e| e.to_string())?;
+        Ok((meta, pages))
+    }
+
+    pub fn fetch_builder_artifact_png(
+        &mut self,
+        cfg: &ShellConfig,
+        id: &str,
+        page: usize,
+        w: i32,
+        h: i32,
+    ) -> Result<Vec<u8>, String> {
+        let base = self.resolve_base(cfg)?;
+        let url = format!("{base}/api/builder/artifact/render.png?id={id}&page={page}&w={w}&h={h}");
+        let hdrs = [
+            ("accept", "image/png"),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
+        ];
+        let resp = http::request("GET", &url, &hdrs, None, 35)?;
+        if resp.status != 200 || resp.body.is_empty() {
+            return Err(format!("Artifact render HTTP {}", resp.status));
+        }
+        Ok(resp.body)
+    }
+
+    // ---- Fleet Hosts (All Hermes agents across all machines) --------------
+
+    pub fn fetch_fleet_hosts(&mut self, cfg: &ShellConfig) -> Result<Vec<FleetHostMeta>, String> {
+        let val = self.call_json(cfg, "GET", "/api/fleet/hosts", None, 6)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("Fleet host list unavailable".to_string());
+        }
+        serde_json::from_value(val.get("hosts").cloned().unwrap_or_else(|| json!([])))
+            .map_err(|e| e.to_string())
+    }
+
+    // ---- Curated Newspaper API --------------------------------------------
+
+    pub fn newspaper_state(&mut self, cfg: &ShellConfig) -> Result<NewspaperStateResp, String> {
+        let val = self.call_json(cfg, "GET", "/api/newspaper", None, 10)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn newspaper_render_png(&mut self, cfg: &ShellConfig, w: i32, h: i32) -> Result<Vec<u8>, String> {
+        let base = self.resolve_base(cfg)?;
+        let url = format!("{base}/api/newspaper/render.png?w={w}&h={h}");
+        let hdrs = [
+            ("accept", "image/png"),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
+        ];
+        let resp = http::request("GET", &url, &hdrs, None, 35)?;
+        if resp.status != 200 || resp.body.is_empty() {
+            return Err(format!("Newspaper render HTTP {}", resp.status));
+        }
+        Ok(resp.body)
+    }
+
+    pub fn newspaper_refresh(&mut self, cfg: &ShellConfig) -> Result<NewspaperStateResp, String> {
+        let val = self.call_json(cfg, "POST", "/api/newspaper/refresh", Some(&json!({})), 75)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Refresh failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn newspaper_set_topics(&mut self, cfg: &ShellConfig, topics: &str) -> Result<NewspaperStateResp, String> {
+        let val = self.call_json(cfg, "POST", "/api/newspaper/topics", Some(&json!({ "topics": topics })), 10)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn newspaper_edit(
+        &mut self,
+        cfg: &ShellConfig,
+        prompt: &str,
+        png_bytes: Option<&[u8]>,
+    ) -> Result<NewspaperEditResp, String> {
+        let mut body = json!({ "prompt": prompt });
+        if let Some(bytes) = png_bytes {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            body["imageDataUrl"] = json!(format!("data:image/png;base64,{b64}"));
+        }
+        let val = self.call_json(cfg, "POST", "/api/newspaper/edit", Some(&body), 180)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Edit failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    // ---- Dedicated Excel / Sheets API (Formulas + Citations + AI) ---------
+
+    pub fn sheets_get(&mut self, cfg: &ShellConfig, id: Option<&str>) -> Result<SheetsResp, String> {
+        let path = match id {
+            Some(i) if !i.is_empty() => format!("/api/sheets?id={i}"),
+            _ => "/api/sheets".to_string(),
+        };
+        let val = self.call_json(cfg, "GET", &path, None, 10)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn sheets_new(&mut self, cfg: &ShellConfig, title: &str) -> Result<SheetsResp, String> {
+        let val = self.call_json(cfg, "POST", "/api/sheets/new", Some(&json!({ "title": title })), 10)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn sheets_update_cell(
+        &mut self,
+        cfg: &ShellConfig,
+        id: &str,
+        cell_ref: &str,
+        raw: Option<&str>,
+        citation: Option<(&str, &str)>,
+    ) -> Result<SheetsResp, String> {
+        let mut body = json!({ "id": id, "cellRef": cell_ref });
+        if let Some(r) = raw {
+            body["raw"] = json!(r);
+        }
+        if let Some((src, note)) = citation {
+            body["citation"] = json!({ "source": src, "note": note, "verifiedBy": "User" });
+        }
+        let val = self.call_json(cfg, "POST", "/api/sheets/cell", Some(&body), 12)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn sheets_export_xlsx(&mut self, cfg: &ShellConfig, id: &str) -> Result<String, String> {
+        let val = self.call_json(cfg, "POST", "/api/sheets/export", Some(&json!({ "id": id })), 25)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Export failed").to_string());
+        }
+        Ok(val.get("path").and_then(|p| p.as_str()).unwrap_or("exported.xlsx").to_string())
+    }
+
+    pub fn sheets_ai(
+        &mut self,
+        cfg: &ShellConfig,
+        id: &str,
+        selected_cell: &str,
+        prompt: &str,
+        png_bytes: Option<&[u8]>,
+    ) -> Result<SheetsResp, String> {
+        let mut body = json!({
+            "id": id,
+            "selectedCell": selected_cell,
+            "prompt": prompt
+        });
+        if let Some(bytes) = png_bytes {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            body["imageDataUrl"] = json!(format!("data:image/png;base64,{b64}"));
+        }
+        let val = self.call_json(cfg, "POST", "/api/sheets/ai", Some(&body), 180)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Sheets AI failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
     pub fn send_note(
         &mut self,
         cfg: &ShellConfig,
@@ -288,7 +649,9 @@ impl BridgeClient {
         intent: Option<&str>,
         live_rev: &str,
     ) -> Result<SendReply, String> {
-        let mut body = json!({ "source": if intent == Some("redline") { "live-page" } else { "paper" } });
+        let mut body = json!({
+            "source": if matches!(intent, Some("build") | Some("redline")) { "live-page" } else { "paper" }
+        });
         if !session_id.is_empty() {
             body["sessionId"] = json!(session_id);
         }
