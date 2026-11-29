@@ -6,12 +6,15 @@ import { fileURLToPath } from "node:url";
 import { LivePageStore, createLivePageTemplate, renderLivingDocument } from "./lib/live-page.mjs";
 import { LiveInkStore } from "./lib/live-page-ink.mjs";
 import { LivePageJourneyStore } from "./lib/live-page-journey.mjs";
+import { createArtStudioStore, extractMediaPaths } from "./lib/art-studio.mjs";
+import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
 import { fetchWithTimeout, OUTBOUND_TIMEOUTS } from "./lib/outbound.mjs";
 import {
   createRequestAuthPolicy,
   parseDeviceKeys,
-  isRemoteBookmarkRequest
+  isRemoteBookmarkRequest,
+  requestRemoteIp
 } from "./lib/request-auth.mjs";
 import {
   NOTEBOOK_SERVICE,
@@ -56,6 +59,8 @@ const archiveDir = path.join(dataDir, "archive");
 const livePageStore = new LivePageStore(dataDir);
 const liveInkStore = new LiveInkStore(dataDir);
 const liveJourneyStore = new LivePageJourneyStore(dataDir);
+const artStudioStore = createArtStudioStore({ dataDir });
+const livePagePngRenderer = createLivePagePngRenderer({ dataDir });
 const liveWriteTokenFile = path.join(dataDir, "live-page-write.token");
 const liveSourceFile = path.join(dataDir, "live-page-source.html");
 const liveTransitionFile = path.join(dataDir, "live-page-transition.json");
@@ -242,9 +247,28 @@ function livePageWriteOk(req) {
   return requestAuth.livePublisherOk(req, liveWriteToken);
 }
 
+function localArtPublishOk(req) {
+  const ip = requestRemoteIp(req);
+  if (ip !== "127.0.0.1" && ip !== "::1") return false;
+  if (!liveWriteToken) return false;
+  const header = String(req.headers?.["x-diary-live-write"] || "");
+  const a = crypto.createHash("sha256").update(header, "utf8").digest();
+  const b = crypto.createHash("sha256").update(liveWriteToken, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 async function loadHermesToken() {
   if (process.env.HERMES_TOKEN || process.env.HERMES_API_KEY || process.env.API_SERVER_KEY) {
     return process.env.HERMES_TOKEN || process.env.HERMES_API_KEY || process.env.API_SERVER_KEY;
+  }
+
+  try {
+    const envPath = path.join(path.dirname(notebookRuntime.configPath), ".env");
+    const envText = await fs.readFile(envPath, "utf8");
+    const envMatch = envText.match(/^\s*API_SERVER_KEY\s*=\s*['"]?([^'"\r\n#]+)['"]?\s*$/m);
+    if (envMatch && envMatch[1].trim()) return envMatch[1].trim();
+  } catch {
+    /* fall back to config.yaml */
   }
 
   try {
@@ -1048,6 +1072,41 @@ async function handleLivePageApi(req, res) {
     return;
   }
 
+  if (url.pathname === "/api/live-page/render.png") {
+    if (req.method !== "GET") {
+      send(res, 405, "Method not allowed", "text/plain; charset=utf-8", { allow: "GET" });
+      return;
+    }
+    try {
+      const snapshot = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      const w = url.searchParams.get("w") || "1860";
+      const h = url.searchParams.get("h") || "2280";
+      const theme = url.searchParams.get("theme") === "dark" ? "dark" : "light";
+      const etag = `"${snapshot.page.revision}:${w}x${h}:${theme}"`;
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, { etag, "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+      const rendered = await livePagePngRenderer.render({
+        html: renderLivingDocument(snapshot.html, theme),
+        revision: `${snapshot.page.revision}:${theme}`,
+        width: Number(w),
+        height: Number(h)
+      });
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "content-length": rendered.buffer.length,
+        "cache-control": "no-store",
+        etag
+      });
+      res.end(rendered.buffer);
+    } catch (error) {
+      send(res, Number(error.status) || 503, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
   if (url.pathname === "/api/live-page/content") {
     if (req.method !== "GET") {
       send(res, 405, "Method not allowed", "text/plain; charset=utf-8", { allow: "GET" });
@@ -1266,6 +1325,48 @@ async function handleSend(req, res) {
             model: defaultVisionModel,
             error: error instanceof Error ? error.message : String(error)
           });
+          // Fallback: if dedicated local vision OCR is down (e.g., GPU training),
+          // transcribe directly through the Hermes API server (which has cloud fallback).
+          if (hermesEndpoint && hermesEndpoint !== defaultVisionEndpoint) {
+            try {
+              const fb = await callChat({
+                endpoint: hermesEndpoint,
+                model: defaultTextModel,
+                token: hermesToken,
+                sessionKey: `${visionSessionKey}-fallback`,
+                text: isLivePageSource
+                  ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output ONLY the transcription and mark descriptions. Do not answer the note."
+                  : "Transcribe the handwriting in this image verbatim. Output ONLY the exact transcribed text with no commentary or reply.",
+                imageDataUrl: body.imageDataUrl,
+                mode: "vision"
+              });
+              const fbRaw = (fb.text || "").trim();
+              const fbQuoted = fbRaw.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
+              const fbClean = normalizeKindleTranscription((fbQuoted?.[1] || fbRaw).trim());
+              if (fbClean) {
+                rawTranscription = fbClean;
+                cleanedTranscription = fbClean;
+                ocrConfidence = 0.85;
+                noteText = (noteText ? noteText + "\n\n" : "") + cleanedTranscription;
+                logSend({
+                  kind: "ocr_fallback_ok",
+                  target: "hermes",
+                  endpoint: hermesEndpoint,
+                  model: defaultTextModel,
+                  cleanedTranscription,
+                  imageBytes
+                });
+              }
+            } catch (fbError) {
+              logSend({
+                kind: "ocr_fallback_error",
+                target: "hermes",
+                endpoint: hermesEndpoint,
+                model: defaultTextModel,
+                error: fbError instanceof Error ? fbError.message : String(fbError)
+              });
+            }
+          }
         }
       }
       if (hasInk && !noteText.trim()) {
@@ -1434,6 +1535,193 @@ async function handleSend(req, res) {
   }
 }
 
+async function handleArtStudioApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  const pathname = url.pathname;
+
+  if (pathname === "/api/art/state" && req.method === "GET") {
+    send(res, 200, JSON.stringify({ ok: true, ...artStudioStore.snapshot() }));
+    return;
+  }
+
+  if (pathname === "/api/art/image" && req.method === "GET") {
+    const id = url.searchParams.get("id") || "";
+    const image = await artStudioStore.readArtworkImage(id);
+    if (!image) {
+      send(res, 404, JSON.stringify({ ok: false, error: "No artwork available" }));
+      return;
+    }
+    const etag = `"${image.revision}"`;
+    if (req.headers["if-none-match"] === etag) {
+      res.writeHead(304, { etag, "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": image.contentType,
+      "content-length": image.buffer.length,
+      "cache-control": "no-store",
+      etag
+    });
+    res.end(image.buffer);
+    return;
+  }
+
+  if (pathname === "/api/art/new" && req.method === "POST") {
+    const state = await artStudioStore.resetCanvas();
+    logSend({ kind: "art-studio-new" });
+    send(res, 200, JSON.stringify({ ok: true, ...state }));
+    return;
+  }
+
+  if (pathname === "/api/art/select" && req.method === "POST") {
+    try {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const artwork = await artStudioStore.selectArtwork(body.id);
+      send(res, 200, JSON.stringify({ ok: true, artwork }));
+    } catch (error) {
+      send(res, Number(error.status) || 400, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  if (pathname === "/api/art/current" && req.method === "PUT") {
+    if (!localArtPublishOk(req)) {
+      send(res, 403, JSON.stringify({ ok: false, error: "Art Studio publishing is local-only" }));
+      return;
+    }
+    try {
+      const body = JSON.parse(await readBody(req, 28_000_000) || "{}");
+      const meta = { title: body.title, prompt: body.prompt, sessionId: body.sessionId };
+      const committed = typeof body.imageDataUrl === "string"
+        ? await artStudioStore.importArtworkDataUrl(body.imageDataUrl, meta)
+        : await artStudioStore.importArtworkFile(body.filePath, meta);
+      logSend({ kind: "art-studio-publish", id: committed.entry.id, title: committed.entry.title });
+      send(res, 200, JSON.stringify({ ok: true, artwork: committed.entry }));
+    } catch (error) {
+      send(res, Number(error.status) || 400, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  if (pathname === "/api/art/send" && req.method === "POST") {
+    try {
+      const body = JSON.parse(await readBody(req, 28_000_000) || "{}");
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      const hasSketch = typeof body.sketchDataUrl === "string" && body.sketchDataUrl.startsWith("data:image/");
+      const hasStrokes = typeof body.strokesDataUrl === "string" && body.strokesDataUrl.startsWith("data:image/");
+      if (!prompt && !hasSketch) {
+        send(res, 400, JSON.stringify({ ok: false, error: "Draw something on the canvas or enter a prompt first" }));
+        return;
+      }
+
+      const prevEntry = artStudioStore.currentEntry();
+      const prevArtPath = artStudioStore.currentFilePath();
+      const beforeRevision = prevEntry ? prevEntry.revision : "";
+      const mode = body.mode === "edit" || (body.mode !== "generate" && Boolean(prevEntry))
+        ? "edit"
+        : "generate";
+
+      let sketchFile = null;
+      let strokesFile = null;
+      if (hasSketch) sketchFile = await artStudioStore.saveInputImage(body.sketchDataUrl, mode === "edit" ? "edit-canvas" : "sketch");
+      if (hasStrokes) strokesFile = await artStudioStore.saveInputImage(body.strokesDataUrl, "strokes");
+
+      let session = body.sessionId ? sessions.find(s => s.id === body.sessionId) : null;
+      const isNewSession = !session;
+      if (!session) {
+        session = {
+          id: newSessionId(),
+          title: (prompt || (mode === "edit" ? "Art Studio Edit" : "Art Studio Sketch")).slice(0, 60),
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messages: []
+        };
+      }
+      if (!session.channelThreadId) session.channelThreadId = session.id;
+
+      const lines = [
+        "[Kindle Scribe Art Studio]",
+        `Mode: ${mode === "edit" ? "edit existing artwork using the user's pen markings and instructions" : "generate new artwork from the user's sketch/prompt"}.`
+      ];
+      if (prompt) lines.push(`User instruction: ${prompt}`);
+      if (sketchFile) {
+        lines.push(mode === "edit"
+          ? `Marked-up canvas image (artwork + pen edits): ${sketchFile.fullPath}`
+          : `User hand-drawn sketch image: ${sketchFile.fullPath}`);
+      }
+      if (strokesFile) lines.push(`Isolated pen strokes overlay: ${strokesFile.fullPath}`);
+      if (mode === "edit" && prevArtPath) lines.push(`Previous artwork before edits: ${prevArtPath}`);
+      lines.push(
+        sketchFile || strokesFile
+          ? "Inspect the sketch/markings image file(s) provided above, then use your image generation/editing tools (such as studio_picture, image_generate, or ComfyUI) to create the resulting high-contrast, e-ink-friendly artwork."
+          : "Generate the high-contrast, e-ink-friendly artwork directly using your image generation tools (such as studio_picture, image_generate, or ComfyUI). Do not call vision tools to re-inspect your own output; return it immediately.",
+        "Return the generated image file path as a MEDIA:<absolute_path> line in your reply (or publish it with art_studio_publish) so it displays directly on the Kindle Scribe Art Studio canvas.",
+        "[/Kindle Scribe Art Studio]"
+      );
+
+      const verifiedOwner = await verifyKindleAdapterIdentity();
+      const result = await callKindleChannel({
+        text: lines.join("\n"),
+        chatId: session.channelThreadId,
+        verifiedOwner
+      });
+
+      const { paths: mediaPaths, cleanText } = extractMediaPaths(result.text || "");
+      let imageChanged = false;
+      let artwork = artStudioStore.currentEntry() ? artStudioStore.snapshot().artwork : null;
+
+      if (artwork && artwork.revision !== beforeRevision) {
+        imageChanged = true;
+      } else if (mediaPaths.length > 0) {
+        for (let i = mediaPaths.length - 1; i >= 0; i -= 1) {
+          try {
+            const committed = await artStudioStore.importArtworkFile(mediaPaths[i], {
+              title: prompt || session.title,
+              prompt,
+              sessionId: session.id
+            });
+            artwork = committed.entry;
+            imageChanged = true;
+            break;
+          } catch {
+            /* try earlier MEDIA path if one was non-image or unreadable */
+          }
+        }
+      }
+
+      const replyText = cleanText || (imageChanged ? "Your artwork is ready on the canvas." : (result.text || ""));
+      if (isNewSession) sessions.unshift(session);
+      const now = new Date().toISOString();
+      session.messages.push({
+        role: "user",
+        text: prompt || (mode === "edit" ? "[Art Studio pen edit]" : "[Art Studio sketch]"),
+        intent: mode === "edit" ? "art-edit" : "art-generate",
+        time: now
+      });
+      session.messages.push({ role: "assistant", text: replyText, time: now });
+      session.updatedAt = now;
+      await saveSessions();
+
+      logSend({ kind: "art-studio-send", mode, sessionId: session.id, imageChanged, mediaCount: mediaPaths.length });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        text: replyText,
+        sessionId: session.id,
+        title: session.title,
+        imageChanged,
+        artwork
+      }));
+    } catch (error) {
+      logSend({ kind: "art-studio-error", error: error.message });
+      send(res, Number(error.status) || 502, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  send(res, 404, JSON.stringify({ ok: false, error: "Unknown Art Studio route" }));
+}
+
 async function handleSessions(req, res) {
   try {
     const url = new URL(req.url, "http://diary.local");
@@ -1551,9 +1839,14 @@ async function handleHttpRequest(req, res) {
   const requestPath = new URL(req.url, "http://diary.local").pathname;
   const protectedPath = requestPath.startsWith("/api/") || requestPath.startsWith("/img/");
   const localLivePublish = requestPath === "/api/live-page" && req.method === "PUT" && livePageWriteOk(req);
-  if (protectedPath && !requestAuth.protectedRequestOk(req) && !localLivePublish) {
+  const localArtPublish = requestPath === "/api/art/current" && req.method === "PUT" && localArtPublishOk(req);
+  if (protectedPath && !requestAuth.protectedRequestOk(req) && !localLivePublish && !localArtPublish) {
     logRateLimited(`auth-reject:${requestPath}`, { kind: "auth-reject", method: req.method, path: requestPath, ua: shortUserAgent(req) });
     send(res, 401, JSON.stringify({ ok: false, error: "unauthorized - use a configured diary credential" }));
+    return;
+  }
+  if (requestPath.startsWith("/api/art/")) {
+    await handleArtStudioApi(req, res);
     return;
   }
   if (requestPath === "/api/config") {
@@ -1580,7 +1873,7 @@ async function handleHttpRequest(req, res) {
     await handleLivePageJourneyApi(req, res);
     return;
   }
-  if (requestPath === "/api/live-page" || requestPath === "/api/live-page/content" || requestPath === "/api/live-page/template") {
+  if (requestPath === "/api/live-page" || requestPath === "/api/live-page/content" || requestPath === "/api/live-page/template" || requestPath === "/api/live-page/render.png") {
     await handleLivePageApi(req, res);
     return;
   }
@@ -1693,6 +1986,7 @@ await liveJourneyStore.recordStrokes(liveInkStore.snapshot().strokes, livePageSt
   await liveJourneyStore.recordStrokes(startupRollover.clearedStrokes, livePageStore.metadata().revision);
 }
 await liveJourneyStore.verifyContents();
+await artStudioStore.init();
 liveWriteToken = await loadLiveWriteToken();
 
 server.listen(port, host, () => {

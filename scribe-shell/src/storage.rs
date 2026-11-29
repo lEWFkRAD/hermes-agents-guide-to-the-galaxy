@@ -1,0 +1,276 @@
+use crate::app::Stroke;
+use crate::bridge::ArtworkMeta;
+use crate::fb::Canvas;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedLiveMeta {
+    pub title: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum OutboxKind {
+    Paper {
+        text: Option<String>,
+        intent: Option<String>,
+        live_rev: String,
+        png_file: Option<String>,
+    },
+    Art {
+        mode: String,
+        prompt: String,
+        composite_file: Option<String>,
+        strokes_file: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxItem {
+    pub id: String,
+    pub created_ts: u64,
+    pub label: String,
+    pub payload: OutboxKind,
+}
+
+pub struct LocalStore {
+    root: PathBuf,
+}
+
+impl LocalStore {
+    pub fn new(root: PathBuf) -> Self {
+        let _ = fs::create_dir_all(root.join("drafts"));
+        let _ = fs::create_dir_all(root.join("outbox"));
+        Self { root }
+    }
+
+    fn drafts_dir(&self) -> PathBuf {
+        self.root.join("drafts")
+    }
+
+    fn outbox_dir(&self) -> PathBuf {
+        self.root.join("outbox")
+    }
+
+    // ---- Stroke drafts (survive reboot / air-gap) -------------------------
+
+    pub fn save_strokes(&self, name: &str, strokes: &[Stroke]) {
+        let path = self.drafts_dir().join(format!("{name}.json"));
+        let tmp = self.drafts_dir().join(format!("{name}.json.tmp"));
+        if let Ok(raw) = serde_json::to_string(strokes) {
+            if fs::write(&tmp, raw).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn load_strokes(&self, name: &str) -> Vec<Stroke> {
+        let path = self.drafts_dir().join(format!("{name}.json"));
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<Stroke>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    // ---- Cached Live HTML Page & Art Studio image -------------------------
+
+    pub fn save_cached_live(&self, title: &str, revision: &str, png_bytes: Option<&[u8]>) {
+        let meta_path = self.drafts_dir().join("cached_live.json");
+        let img_path = self.drafts_dir().join("cached_live.png");
+        let meta = CachedLiveMeta {
+            title: title.to_string(),
+            revision: revision.to_string(),
+        };
+        if let Ok(raw) = serde_json::to_string(&meta) {
+            let _ = fs::write(meta_path, raw);
+        }
+        if let Some(bytes) = png_bytes {
+            let _ = fs::write(img_path, bytes);
+        } else {
+            let _ = fs::remove_file(img_path);
+        }
+    }
+
+    pub fn load_cached_live(&self) -> (String, String, Option<Canvas>) {
+        let meta_path = self.drafts_dir().join("cached_live.json");
+        let img_path = self.drafts_dir().join("cached_live.png");
+        let meta = fs::read_to_string(meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<CachedLiveMeta>(&s).ok());
+        let img = fs::read(img_path)
+            .ok()
+            .and_then(|b| Canvas::decode_image(&b).ok());
+        match meta {
+            Some(m) => (m.title, m.revision, img),
+            None => (String::new(), String::new(), None),
+        }
+    }
+
+    pub fn save_cached_art(&self, meta: Option<&ArtworkMeta>, img_bytes: Option<&[u8]>) {
+        let meta_path = self.drafts_dir().join("cached_art.json");
+        let img_path = self.drafts_dir().join("cached_art.img");
+        if let Some(m) = meta {
+            if let Ok(raw) = serde_json::to_string(m) {
+                let _ = fs::write(meta_path, raw);
+            }
+            if let Some(bytes) = img_bytes {
+                let _ = fs::write(img_path, bytes);
+            }
+        } else {
+            let _ = fs::remove_file(meta_path);
+            let _ = fs::remove_file(img_path);
+        }
+    }
+
+    pub fn load_cached_art(&self) -> (Option<ArtworkMeta>, Option<Canvas>) {
+        let meta_path = self.drafts_dir().join("cached_art.json");
+        let img_path = self.drafts_dir().join("cached_art.img");
+        let meta = fs::read_to_string(meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ArtworkMeta>(&s).ok());
+        let img = fs::read(img_path)
+            .ok()
+            .and_then(|b| Canvas::decode_image(&b).ok());
+        (meta, img)
+    }
+
+    // ---- Offline Outbox Queue ---------------------------------------------
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn enqueue_paper(
+        &self,
+        text: Option<&str>,
+        png: Option<&[u8]>,
+        intent: Option<&str>,
+        live_rev: &str,
+    ) -> Result<OutboxItem, String> {
+        let ts = Self::now_secs();
+        let id = format!("ob-{ts:012}-{}", self.outbox_count() + 1);
+        let png_file = if let Some(bytes) = png {
+            let name = format!("{id}.png");
+            fs::write(self.outbox_dir().join(&name), bytes).map_err(|e| e.to_string())?;
+            Some(name)
+        } else {
+            None
+        };
+        let label = match (text, intent) {
+            (Some(t), _) if !t.trim().is_empty() => format!("Note: {}", t.trim().chars().take(42).collect::<String>()),
+            (_, Some("redline")) => "HTML Page Edit (ink)".to_string(),
+            _ => "Handwritten Paper Note".to_string(),
+        };
+        let item = OutboxItem {
+            id: id.clone(),
+            created_ts: ts,
+            label,
+            payload: OutboxKind::Paper {
+                text: text.map(|s| s.to_string()),
+                intent: intent.map(|s| s.to_string()),
+                live_rev: live_rev.to_string(),
+                png_file,
+            },
+        };
+        let raw = serde_json::to_string_pretty(&item).map_err(|e| e.to_string())?;
+        fs::write(self.outbox_dir().join(format!("{id}.json")), raw).map_err(|e| e.to_string())?;
+        Ok(item)
+    }
+
+    pub fn enqueue_art(
+        &self,
+        mode: &str,
+        prompt: &str,
+        composite_png: Option<&[u8]>,
+        strokes_png: Option<&[u8]>,
+    ) -> Result<OutboxItem, String> {
+        let ts = Self::now_secs();
+        let id = format!("ob-{ts:012}-{}", self.outbox_count() + 1);
+        let composite_file = if let Some(bytes) = composite_png {
+            let name = format!("{id}_comp.png");
+            fs::write(self.outbox_dir().join(&name), bytes).map_err(|e| e.to_string())?;
+            Some(name)
+        } else {
+            None
+        };
+        let strokes_file = if let Some(bytes) = strokes_png {
+            let name = format!("{id}_strokes.png");
+            fs::write(self.outbox_dir().join(&name), bytes).map_err(|e| e.to_string())?;
+            Some(name)
+        } else {
+            None
+        };
+        let label = if !prompt.trim().is_empty() {
+            format!("Art ({mode}): {}", prompt.trim().chars().take(36).collect::<String>())
+        } else {
+            format!("Art Studio ({mode})")
+        };
+        let item = OutboxItem {
+            id: id.clone(),
+            created_ts: ts,
+            label,
+            payload: OutboxKind::Art {
+                mode: mode.to_string(),
+                prompt: prompt.to_string(),
+                composite_file,
+                strokes_file,
+            },
+        };
+        let raw = serde_json::to_string_pretty(&item).map_err(|e| e.to_string())?;
+        fs::write(self.outbox_dir().join(format!("{id}.json")), raw).map_err(|e| e.to_string())?;
+        Ok(item)
+    }
+
+    pub fn list_outbox(&self) -> Vec<OutboxItem> {
+        let Ok(rd) = fs::read_dir(self.outbox_dir()) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(item) = serde_json::from_str::<OutboxItem>(&raw) {
+                        items.push(item);
+                    }
+                }
+            }
+        }
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        items
+    }
+
+    pub fn outbox_count(&self) -> usize {
+        self.list_outbox().len()
+    }
+
+    pub fn read_outbox_blob(&self, file_name: &str) -> Option<Vec<u8>> {
+        let clean = Path::new(file_name).file_name()?;
+        fs::read(self.outbox_dir().join(clean)).ok()
+    }
+
+    pub fn remove_outbox_item(&self, item: &OutboxItem) {
+        let _ = fs::remove_file(self.outbox_dir().join(format!("{}.json", item.id)));
+        match &item.payload {
+            OutboxKind::Paper { png_file, .. } => {
+                if let Some(f) = png_file {
+                    let _ = fs::remove_file(self.outbox_dir().join(f));
+                }
+            }
+            OutboxKind::Art { composite_file, strokes_file, .. } => {
+                if let Some(f) = composite_file {
+                    let _ = fs::remove_file(self.outbox_dir().join(f));
+                }
+                if let Some(f) = strokes_file {
+                    let _ = fs::remove_file(self.outbox_dir().join(f));
+                }
+            }
+        }
+    }
+}

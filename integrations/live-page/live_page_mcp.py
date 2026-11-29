@@ -163,5 +163,23 @@ def live_page_status() -> dict[str, Any]:
     return _request("/api/live-page").get("page", {})
 
 
+@mcp.tool()
+def art_studio_publish(file_path: str, title: str = "", prompt: str = "") -> dict[str, Any]:
+    """Publish a generated or edited local image file to the Kindle Scribe Art Studio canvas."""
+    if not isinstance(file_path, str) or not file_path.strip():
+        raise ValueError("file_path must be a non-empty string")
+    result = _request(
+        "/api/art/current",
+        method="PUT",
+        body={"filePath": file_path.strip(), "title": title, "prompt": prompt},
+    )
+    artwork = result.get("artwork", {})
+    return {
+        "ok": True,
+        "artwork": artwork,
+        "message": "The artwork was published to the Kindle Scribe Art Studio canvas.",
+    }
+
+
 if __name__ == "__main__":
     mcp.run(transport="stdio")

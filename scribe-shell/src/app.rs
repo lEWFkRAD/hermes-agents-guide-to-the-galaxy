@@ -1,0 +1,2227 @@
+use crate::bridge::{ArtworkMeta, BridgeClient, SessionSummary};
+use crate::config::{
+    adjust_frontlight, frontlight_percent, read_battery_percent, read_clock_hhmm, read_frontlight,
+    read_wifi_radio, set_wifi_radio, write_frontlight, ShellConfig,
+};
+use crate::fb::{
+    Canvas, Display, Rect, Waveform, BLACK, DARK_GRAY, LIGHT_BG, MID_GRAY, RULE_GRAY, WHITE,
+};
+use crate::font::Fonts;
+use crate::input::{InputEvent, PenTool};
+use crate::keyboard::{KeyboardAction, OnScreenKeyboard};
+use crate::storage::{LocalStore, OutboxItem, OutboxKind};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Paper,
+    Art,
+    ChatList,
+    ChatView,
+    Reply,
+    Gallery,
+    Outbox,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitAction {
+    None,
+    LaunchKoreader,
+    ExitToKindle,
+    Reboot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stroke {
+    pub points: Vec<(i32, i32, i32)>, // (canvas_x, canvas_y, thickness)
+    pub color: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BrushSpec {
+    pub label: &'static str,
+    pub base_size: i32,
+    pub color: u8,
+}
+
+pub const ART_BRUSHES: [BrushSpec; 5] = [
+    BrushSpec { label: "Fine", base_size: 3, color: BLACK },
+    BrushSpec { label: "Med", base_size: 7, color: BLACK },
+    BrushSpec { label: "Bold", base_size: 15, color: BLACK },
+    BrushSpec { label: "Shade", base_size: 22, color: MID_GRAY },
+    BrushSpec { label: "White", base_size: 14, color: WHITE },
+];
+
+#[derive(Debug, Clone, Copy)]
+pub enum KeyboardTarget {
+    PaperType,
+    ArtPrompt,
+    SettingBridgeUrl,
+    SettingLanUrl,
+    SettingRemoteKey,
+}
+
+#[derive(Debug, Clone)]
+struct HitButton {
+    rect: Rect,
+    action: BtnAction,
+}
+
+#[derive(Debug, Clone)]
+enum BtnAction {
+    GoHome,
+    OpenNewPaper,
+    OpenCurrentPage,
+    OpenArtStudio,
+    OpenChatHistory,
+    OpenSettings,
+    LaunchKoreader,
+    // Paper
+    PaperNew,
+    PaperUndo,
+    PaperClear,
+    PaperChat,
+    PaperType,
+    PaperEditPage,
+    PaperSend,
+    PaperRefresh,
+    // Art
+    ArtNew,
+    ArtCycleBrush,
+    ArtUndo,
+    ArtClear,
+    ArtPrompt,
+    ArtEdit,
+    ArtMake,
+    ArtGallery,
+    ArtRefresh,
+    // Lists / overlays
+    SelectSession(String),
+    SelectArtwork(String),
+    ReplyBackToPage,
+    ReplyTypeFollowup,
+    ReplyViewFullChat,
+    ChatUseActive,
+    ChatReplyType,
+    ScrollUp,
+    ScrollDown,
+    // Outbox
+    OpenOutbox,
+    SyncOutbox,
+    DeleteOutbox(String),
+    // Settings & Hardware
+    ToggleAirGap,
+    WifiOn,
+    WifiOff,
+    LightOff,
+    LightDown,
+    LightUp,
+    ToggleRuled,
+    EditBridgeUrl,
+    EditLanUrl,
+    EditRemoteKey,
+    TestBridge,
+    EnterSleep,
+    ExitToKindle,
+    RebootKindle,
+}
+
+pub struct App {
+    pub cfg: ShellConfig,
+    pub cfg_path: PathBuf,
+    pub store: LocalStore,
+    pub fonts: Fonts,
+    pub bridge: BridgeClient,
+    pub screen: Screen,
+    pub exit_action: ExitAction,
+
+    pub bridge_status: String,
+    pub toast: Option<(String, Instant)>,
+
+    // Hardware sleep state
+    pub sleeping: bool,
+    saved_frontlight: (i32, i32),
+
+    // Offline outbox
+    pub outbox_items: Vec<OutboxItem>,
+
+    // Paper / Live HTML Builder state
+    pub builder_mode: bool,
+    pub live_title: String,
+    pub live_revision: String,
+    pub live_image: Option<Canvas>,
+    pub paper_strokes: Vec<Stroke>,
+    active_paper_stroke: Option<Stroke>,
+
+    // Art Studio state
+    pub art_meta: Option<ArtworkMeta>,
+    pub art_image: Option<Canvas>,
+    pub art_history: Vec<ArtworkMeta>,
+    pub art_strokes: Vec<Stroke>,
+    active_art_stroke: Option<Stroke>,
+
+    // Chat / Reply viewer state
+    pub sessions: Vec<SessionSummary>,
+    pub viewer_title: String,
+    pub viewer_text: String,
+    pub viewer_scroll: usize,
+    pub viewer_session_id: String,
+    pub reply_page_updated: bool,
+
+    // On-screen keyboard overlay
+    pub keyboard: Option<(OnScreenKeyboard, KeyboardTarget)>,
+
+    // Dynamic layout hitboxes for current rendered frame
+    buttons: Vec<HitButton>,
+    canvas_rect: Rect,
+}
+
+impl App {
+    pub fn new(cfg: ShellConfig, cfg_path: PathBuf) -> Self {
+        let store_root = cfg_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/mnt/us/hermes-shell"))
+            .to_path_buf();
+        let store = LocalStore::new(store_root);
+        let paper_strokes = store.load_strokes("paper");
+        let art_strokes = store.load_strokes("art");
+        let (live_title, live_revision, live_image) = store.load_cached_live();
+        let (art_meta, art_image) = store.load_cached_art();
+        let outbox_items = store.list_outbox();
+        let bridge_status = if cfg.air_gap {
+            "Air-Gapped".to_string()
+        } else {
+            "Checking…".to_string()
+        };
+
+        Self {
+            cfg,
+            cfg_path,
+            store,
+            fonts: Fonts::load(),
+            bridge: BridgeClient::new(),
+            screen: Screen::Home,
+            exit_action: ExitAction::None,
+            bridge_status,
+            toast: None,
+            sleeping: false,
+            saved_frontlight: (0, 0),
+            outbox_items,
+            builder_mode: false,
+            live_title,
+            live_revision,
+            live_image,
+            paper_strokes,
+            active_paper_stroke: None,
+            art_meta,
+            art_image,
+            art_history: Vec::new(),
+            art_strokes,
+            active_art_stroke: None,
+            sessions: Vec::new(),
+            viewer_title: String::new(),
+            viewer_text: String::new(),
+            viewer_scroll: 0,
+            viewer_session_id: String::new(),
+            reply_page_updated: false,
+            keyboard: None,
+            buttons: Vec::new(),
+            canvas_rect: Rect::new(0, 240, 1860, 2240),
+        }
+    }
+
+    pub fn save_cfg(&self) {
+        let _ = self.cfg.save(&self.cfg_path);
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn status_json(&self) -> String {
+        serde_json::json!({
+            "ok": true,
+            "screen": format!("{:?}", self.screen),
+            "bridge_status": self.bridge_status,
+            "air_gap": self.cfg.air_gap,
+            "sleeping": self.sleeping,
+            "outbox_count": self.outbox_items.len(),
+            "frontlight_pct": frontlight_percent(),
+            "paper_strokes": self.paper_strokes.len(),
+            "art_strokes": self.art_strokes.len(),
+            "has_html_page": self.live_image.is_some(),
+            "has_artwork": self.art_image.is_some(),
+            "keyboard_open": self.keyboard.is_some(),
+        })
+        .to_string()
+    }
+
+    pub fn probe_bridge_status(&mut self) {
+        if self.cfg.air_gap {
+            self.bridge_status = "Air-Gapped".to_string();
+            return;
+        }
+        if self.cfg.bridge_url.is_empty() && self.cfg.lan_url.is_empty() {
+            self.bridge_status = "Setup needed".to_string();
+            return;
+        }
+        match self.bridge.probe(&self.cfg) {
+            Ok(_) => self.bridge_status = "Online".to_string(),
+            Err(_) => self.bridge_status = "Offline".to_string(),
+        }
+    }
+
+    pub fn enter_sleep(&mut self, display: &mut Display) {
+        self.saved_frontlight = read_frontlight();
+        write_frontlight(0, 0);
+        self.sleeping = true;
+        self.keyboard = None;
+        self.draw_sleep_cover(display);
+    }
+
+    pub fn wake_from_sleep(&mut self, display: &mut Display) {
+        self.sleeping = false;
+        write_frontlight(self.saved_frontlight.0, self.saved_frontlight.1);
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn draw_sleep_cover(&mut self, display: &mut Display) {
+        self.buttons.clear();
+        let w = display.width();
+        let h = display.height();
+        display.canvas.clear(WHITE);
+
+        let clock = read_clock_hhmm();
+        let batt = read_battery_percent()
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "Scribe".to_string());
+        let mode_note = if self.cfg.air_gap {
+            "Air-Gapped"
+        } else {
+            self.bridge_status.as_str()
+        };
+
+        if let Some(ref art) = self.art_image {
+            let art_rect = Rect::new(0, 0, w, h - 200);
+            display.canvas.blit_fit_gray(art, art_rect, true);
+            display.canvas.fill_rect(Rect::new(0, h - 200, w, 200), WHITE);
+            display.canvas.fill_rect(Rect::new(0, h - 200, w, 4), BLACK);
+            let title = self
+                .art_meta
+                .as_ref()
+                .filter(|m| !m.title.is_empty())
+                .map(|m| m.title.as_str())
+                .unwrap_or("Hermes Art Studio");
+            self.fonts.draw_centered(
+                &mut display.canvas,
+                w / 2,
+                h - 134,
+                title,
+                38.0,
+                true,
+                BLACK,
+                Some(w - 120),
+            );
+            let sub = format!("{clock}  ·  {batt}  ·  {mode_note}  ·  Press power button to wake");
+            self.fonts.draw_centered(
+                &mut display.canvas,
+                w / 2,
+                h - 68,
+                &sub,
+                26.0,
+                false,
+                DARK_GRAY,
+                Some(w - 120),
+            );
+        } else {
+            // Calm Swiss minimalist typographic sleep cover
+            display.canvas.fill_rounded_rect(
+                Rect::new(72, 72, w - 144, h - 144),
+                24,
+                WHITE,
+                Some((4, BLACK)),
+            );
+            self.fonts.draw_centered(
+                &mut display.canvas,
+                w / 2,
+                h / 2 - 140,
+                "HERMES",
+                96.0,
+                true,
+                BLACK,
+                Some(w - 240),
+            );
+            display.canvas.fill_rect(Rect::new(w / 2 - 120, h / 2 - 44, 240, 4), BLACK);
+            let status_line = if self.outbox_items.is_empty() {
+                format!("{clock}  ·  {batt}  ·  {mode_note}")
+            } else {
+                format!(
+                    "{clock}  ·  {batt}  ·  {mode_note}  ·  {} queued offline",
+                    self.outbox_items.len()
+                )
+            };
+            self.fonts.draw_centered(
+                &mut display.canvas,
+                w / 2,
+                h / 2 + 28,
+                &status_line,
+                32.0,
+                false,
+                DARK_GRAY,
+                Some(w - 240),
+            );
+            self.fonts.draw_centered(
+                &mut display.canvas,
+                w / 2,
+                h - 180,
+                "Sleeping  ·  Press power button to wake",
+                28.0,
+                false,
+                MID_GRAY,
+                Some(w - 240),
+            );
+        }
+
+        display.flush_full(Waveform::Gc16Full);
+    }
+
+    // ---- Rendering --------------------------------------------------------
+
+    pub fn render(&mut self, display: &mut Display, waveform: Waveform) {
+        self.buttons.clear();
+        let w = display.width();
+        let h = display.height();
+        display.canvas.clear(WHITE);
+
+        match self.screen {
+            Screen::Home => self.draw_home(&mut display.canvas, w, h),
+            Screen::Paper => self.draw_paper(&mut display.canvas, w, h),
+            Screen::Art => self.draw_art(&mut display.canvas, w, h),
+            Screen::ChatList => self.draw_chat_list(&mut display.canvas, w, h),
+            Screen::ChatView => self.draw_text_viewer(&mut display.canvas, w, h, false),
+            Screen::Reply => self.draw_text_viewer(&mut display.canvas, w, h, true),
+            Screen::Gallery => self.draw_gallery(&mut display.canvas, w, h),
+            Screen::Outbox => self.draw_outbox(&mut display.canvas, w, h),
+            Screen::Settings => self.draw_settings(&mut display.canvas, w, h),
+        }
+
+        if let Some((ref mut kb, _)) = self.keyboard {
+            kb.draw(&mut display.canvas, &self.fonts);
+        } else if let Some((ref msg, ts)) = self.toast {
+            if ts.elapsed().as_secs() < 5 {
+                let tw = (w - 160).min(1200);
+                let tr = Rect::new((w - tw) / 2, h - 168, tw, 96);
+                display.canvas.fill_rounded_rect(tr, 16, BLACK, None);
+                self.fonts.draw_centered(
+                    &mut display.canvas,
+                    tr.x + tr.w / 2,
+                    tr.y + tr.h / 2,
+                    msg,
+                    30.0,
+                    true,
+                    WHITE,
+                    Some(tr.w - 48),
+                );
+            } else {
+                self.toast = None;
+            }
+        }
+
+        display.flush_full(waveform);
+    }
+
+    fn draw_busy_banner(&self, display: &mut Display, text: &str) {
+        let w = display.width();
+        let h = display.height();
+        let bw = 1120;
+        let bh = 150;
+        let rect = Rect::new((w - bw) / 2, (h - bh) / 2, bw, bh);
+        display.canvas.fill_rounded_rect(rect, 18, WHITE, Some((5, BLACK)));
+        self.fonts.draw_centered(
+            &mut display.canvas,
+            rect.x + rect.w / 2,
+            rect.y + rect.h / 2,
+            text,
+            34.0,
+            true,
+            BLACK,
+            Some(rect.w - 60),
+        );
+        display.flush(rect, Waveform::Du);
+    }
+
+    fn draw_button(&mut self, canvas: &mut Canvas, rect: Rect, label: &str, primary: bool, action: BtnAction) {
+        let (fill, fg) = if primary { (BLACK, WHITE) } else { (WHITE, BLACK) };
+        canvas.fill_rounded_rect(rect, 12, fill, Some((3, BLACK)));
+        self.fonts.draw_centered(
+            canvas,
+            rect.x + rect.w / 2,
+            rect.y + rect.h / 2,
+            label,
+            30.0,
+            true,
+            fg,
+            Some(rect.w - 20),
+        );
+        self.buttons.push(HitButton { rect, action });
+    }
+
+    fn draw_header(
+        &mut self,
+        canvas: &mut Canvas,
+        w: i32,
+        left_label: Option<(&str, BtnAction)>,
+        title: &str,
+        subtitle: &str,
+        right_label: Option<(&str, BtnAction)>,
+    ) -> i32 {
+        let header_h = 128;
+        canvas.fill_rect(Rect::new(0, 0, w, header_h), WHITE);
+        canvas.fill_rect(Rect::new(0, header_h - 3, w, 3), BLACK);
+
+        let mut text_left = 44;
+        if let Some((lbl, act)) = left_label {
+            let r = Rect::new(28, 22, 210, 82);
+            self.draw_button(canvas, r, lbl, false, act);
+            text_left = 266;
+        }
+        let mut text_right = w - 44;
+        if let Some((lbl, act)) = right_label {
+            let r = Rect::new(w - 258, 22, 230, 82);
+            self.draw_button(canvas, r, lbl, false, act);
+            text_right = w - 280;
+        }
+
+        let avail_w = (text_right - text_left).max(200);
+        self.fonts.draw_text(canvas, text_left, 20, title, 40.0, true, BLACK, Some(avail_w));
+        self.fonts.draw_text(canvas, text_left, 72, subtitle, 25.0, false, DARK_GRAY, Some(avail_w));
+        header_h
+    }
+
+    fn draw_home(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let clock = read_clock_hhmm();
+        let batt = read_battery_percent()
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "Scribe".to_string());
+        let status_label = if self.cfg.air_gap {
+            "Air-Gapped".to_string()
+        } else {
+            format!("Hermes {}", self.bridge_status)
+        };
+        let sub = format!("{clock}  ·  {batt}  ·  {status_label}");
+        let top = self.draw_header(canvas, w, None, "HERMES", &sub, Some(("Settings", BtnAction::OpenSettings)));
+
+        let pad = 56;
+        let gap = 40;
+        let card_w = (w - pad * 2 - gap) / 2;
+        let card_h = 540;
+        let start_y = top + 120;
+
+        let cards: [(Rect, &str, &str, &str, bool, BtnAction); 4] = [
+            (
+                Rect::new(pad, start_y, card_w, card_h),
+                "01",
+                "New Paper",
+                "Fresh sheet of paper.\nPick up your pen, write notes, and talk with Hermes.",
+                true,
+                BtnAction::OpenNewPaper,
+            ),
+            (
+                Rect::new(pad + card_w + gap, start_y, card_w, card_h),
+                "02",
+                "Builder",
+                "Build and edit live HTML pages with Hermes.\nSketch layouts or mark edits right on top.",
+                false,
+                BtnAction::OpenCurrentPage,
+            ),
+            (
+                Rect::new(pad, start_y + card_h + gap, card_w, card_h),
+                "03",
+                "Art Studio",
+                "Draw sketches, generate AI art, and edit images with your pen.",
+                false,
+                BtnAction::OpenArtStudio,
+            ),
+            (
+                Rect::new(pad + card_w + gap, start_y + card_h + gap, card_w, card_h),
+                "04",
+                "Chat History",
+                "Read past conversations with Hermes and pick up any thread.",
+                false,
+                BtnAction::OpenChatHistory,
+            ),
+        ];
+
+        for (rect, badge, title, desc, primary, action) in cards {
+            let (fill, border_w, fg, sub_fg) = if primary {
+                (LIGHT_BG, 5, BLACK, DARK_GRAY)
+            } else {
+                (WHITE, 3, BLACK, DARK_GRAY)
+            };
+            canvas.fill_rounded_rect(rect, 22, fill, Some((border_w, BLACK)));
+            self.fonts.draw_text(canvas, rect.x + 42, rect.y + 42, badge, 30.0, true, DARK_GRAY, Some(120));
+            self.fonts.draw_text(canvas, rect.x + 42, rect.y + 116, title, 52.0, true, fg, Some(rect.w - 84));
+            canvas.fill_rect(Rect::new(rect.x + 42, rect.y + 196, 110, 4), BLACK);
+            let lines = self.fonts.wrap_lines(desc, 31.0, false, rect.w - 84);
+            for (i, line) in lines.iter().take(5).enumerate() {
+                self.fonts.draw_text(canvas, rect.x + 42, rect.y + 232 + i as i32 * 46, line, 31.0, false, sub_fg, Some(rect.w - 84));
+            }
+            self.buttons.push(HitButton { rect, action });
+        }
+
+        let footer_y = h - 220;
+
+        // Contextual Air-Gap / Offline Outbox banner (only shown when relevant, keeping Home calm)
+        let queued = self.outbox_items.len();
+        if self.cfg.air_gap || queued > 0 {
+            let bar_r = Rect::new(pad, footer_y - 210, w - pad * 2, 134);
+            let fill = if self.cfg.air_gap { LIGHT_BG } else { WHITE };
+            canvas.fill_rounded_rect(bar_r, 18, fill, Some((4, BLACK)));
+            let headline = if self.cfg.air_gap && queued > 0 {
+                format!("Air-Gap Mode Active  ·  {queued} queued offline")
+            } else if self.cfg.air_gap {
+                "Air-Gap Mode Active  ·  All network traffic blocked".to_string()
+            } else if queued == 1 {
+                "1 offline note queued in Outbox".to_string()
+            } else {
+                format!("{queued} offline notes queued in Outbox")
+            };
+            self.fonts.draw_text(
+                canvas,
+                bar_r.x + 36,
+                bar_r.y + 48,
+                &headline,
+                31.0,
+                true,
+                BLACK,
+                Some(bar_r.w - 520),
+            );
+            if queued > 0 {
+                let view_r = Rect::new(bar_r.x + bar_r.w - 468, bar_r.y + 22, 204, 90);
+                self.draw_button(canvas, view_r, "Outbox", false, BtnAction::OpenOutbox);
+            }
+            let right_r = Rect::new(bar_r.x + bar_r.w - 248, bar_r.y + 22, 224, 90);
+            if self.cfg.air_gap {
+                self.draw_button(canvas, right_r, "Go Online", true, BtnAction::ToggleAirGap);
+            } else {
+                self.draw_button(canvas, right_r, "Sync Now", true, BtnAction::SyncOutbox);
+            }
+        }
+
+        // Clean bottom bar: 1-tap jump into KOReader for books
+        canvas.fill_rect(Rect::new(pad, footer_y - 38, w - pad * 2, 2), RULE_GRAY);
+        let books_rect = Rect::new(pad, footer_y, w - pad * 2, 134);
+        canvas.fill_rounded_rect(books_rect, 18, WHITE, Some((3, BLACK)));
+        self.fonts.draw_centered(
+            canvas,
+            books_rect.x + books_rect.w / 2,
+            books_rect.y + books_rect.h / 2,
+            "Read Books  (Open KOReader)",
+            36.0,
+            true,
+            BLACK,
+            Some(books_rect.w - 60),
+        );
+        self.buttons.push(HitButton { rect: books_rect, action: BtnAction::LaunchKoreader });
+    }
+
+    fn draw_paper(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let title = if self.live_image.is_some() && !self.live_title.is_empty() {
+            self.live_title.clone()
+        } else if self.builder_mode {
+            "Builder".to_string()
+        } else {
+            "Hermes Paper".to_string()
+        };
+        let mode_str = if self.live_image.is_some() {
+            "Builder · HTML"
+        } else if self.builder_mode {
+            "HTML Builder"
+        } else if self.cfg.ruled_paper {
+            "Ruled paper"
+        } else {
+            "Blank paper"
+        };
+        let strokes_str = if self.paper_strokes.is_empty() {
+            "Ready".to_string()
+        } else if self.paper_strokes.len() == 1 {
+            "1 stroke".to_string()
+        } else {
+            format!("{} strokes", self.paper_strokes.len())
+        };
+        let sub = format!("{mode_str}  ·  {strokes_str}  ·  {}", self.bridge_status);
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            &title,
+            &sub,
+            Some(("Refresh", BtnAction::PaperRefresh)),
+        );
+
+        let bar_h = 112;
+        let bar_y = top + 8;
+        let html_btn_lbl = if self.live_image.is_some() { "Edit HTML" } else { "Build HTML" };
+        let specs: [(&str, bool, BtnAction); 7] = [
+            ("New Paper", false, BtnAction::PaperNew),
+            ("Undo", false, BtnAction::PaperUndo),
+            ("Clear", false, BtnAction::PaperClear),
+            ("Chat", false, BtnAction::PaperChat),
+            ("Type", false, BtnAction::PaperType),
+            (html_btn_lbl, false, BtnAction::PaperEditPage),
+            ("Send", true, BtnAction::PaperSend),
+        ];
+        let pad_x = 18;
+        let gap = 12;
+        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
+        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
+            self.draw_button(canvas, r, lbl, prim, act);
+        }
+
+        let div_y = bar_y + bar_h - 4;
+        canvas.fill_rect(Rect::new(0, div_y, w, 4), BLACK);
+
+        let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
+        self.canvas_rect = crect;
+        self.paint_paper_canvas(canvas, crect);
+    }
+
+    fn paint_paper_canvas(&self, canvas: &mut Canvas, crect: Rect) {
+        if let Some(ref img) = self.live_image {
+            canvas.blit_fit_gray(img, crect, false);
+        } else {
+            canvas.fill_rect(crect, WHITE);
+            if self.cfg.ruled_paper && !self.builder_mode {
+                let mut y = crect.y + 110;
+                while y < crect.y + crect.h - 40 {
+                    canvas.fill_rect(Rect::new(56, y, crect.w - 112, 2), RULE_GRAY);
+                    y += 84;
+                }
+            }
+            if self.paper_strokes.is_empty() && self.active_paper_stroke.is_none() {
+                let hint = if self.builder_mode {
+                    "Sketch an HTML layout or tap Type to build a live page with Hermes."
+                } else {
+                    "Write anywhere on the paper, then tap Send."
+                };
+                self.fonts.draw_centered(
+                    canvas,
+                    crect.x + crect.w / 2,
+                    crect.y + 58,
+                    hint,
+                    28.0,
+                    false,
+                    MID_GRAY,
+                    Some(crect.w - 120),
+                );
+            }
+        }
+        for s in &self.paper_strokes {
+            draw_stroke_on(canvas, crect, s, None);
+        }
+        if let Some(ref s) = self.active_paper_stroke {
+            draw_stroke_on(canvas, crect, s, None);
+        }
+    }
+
+    fn draw_art(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let title = self
+            .art_meta
+            .as_ref()
+            .filter(|m| !m.title.is_empty())
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| "Hermes Art Studio".to_string());
+        let brush = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
+        let state_str = if self.art_image.is_some() { "Artwork loaded" } else { "Blank canvas" };
+        let stroke_lbl = if self.art_strokes.len() == 1 {
+            "1 stroke".to_string()
+        } else {
+            format!("{} strokes", self.art_strokes.len())
+        };
+        let sub = format!("{state_str}  ·  Brush: {}  ·  {stroke_lbl}", brush.label);
+
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            &title,
+            &sub,
+            Some(("Gallery", BtnAction::ArtGallery)),
+        );
+
+        let bar_h = 112;
+        let bar_y = top + 8;
+        let brush_lbl = format!("Brush: {}", brush.label);
+        let specs: [(&str, bool, BtnAction); 7] = [
+            ("New", false, BtnAction::ArtNew),
+            (&brush_lbl, false, BtnAction::ArtCycleBrush),
+            ("Undo", false, BtnAction::ArtUndo),
+            ("Clear", false, BtnAction::ArtClear),
+            ("Prompt", false, BtnAction::ArtPrompt),
+            ("Edit Art", false, BtnAction::ArtEdit),
+            ("Make Art", true, BtnAction::ArtMake),
+        ];
+        let pad_x = 18;
+        let gap = 12;
+        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
+        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
+            self.draw_button(canvas, r, lbl, prim, act);
+        }
+
+        let div_y = bar_y + bar_h - 4;
+        canvas.fill_rect(Rect::new(0, div_y, w, 4), BLACK);
+
+        let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
+        self.canvas_rect = crect;
+        self.paint_art_canvas(canvas, crect);
+    }
+
+    fn paint_art_canvas(&self, canvas: &mut Canvas, crect: Rect) {
+        if let Some(ref img) = self.art_image {
+            canvas.blit_fit_gray(img, crect, true);
+        } else {
+            canvas.fill_rect(crect, WHITE);
+            if self.art_strokes.is_empty() && self.active_art_stroke.is_none() {
+                self.fonts.draw_centered(
+                    canvas,
+                    crect.x + crect.w / 2,
+                    crect.y + 62,
+                    "Draw a sketch or tap Prompt, then tap Make Art.",
+                    28.0,
+                    false,
+                    MID_GRAY,
+                    Some(crect.w - 120),
+                );
+            }
+        }
+        for s in &self.art_strokes {
+            draw_stroke_on(canvas, crect, s, None);
+        }
+        if let Some(ref s) = self.active_art_stroke {
+            draw_stroke_on(canvas, crect, s, None);
+        }
+    }
+
+    fn draw_chat_list(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            "Chat History",
+            "Tap any conversation to read or continue",
+            Some(("New Paper", BtnAction::OpenNewPaper)),
+        );
+        let pad = 44;
+        let row_h = 138;
+        let mut y = top + 30;
+        if self.sessions.is_empty() {
+            self.fonts.draw_centered(canvas, w / 2, h / 2, "No conversations yet.", 36.0, false, DARK_GRAY, Some(w - 120));
+            return;
+        }
+        let max_rows = ((h - y - 40) / (row_h + 18)).max(1) as usize;
+        let items: Vec<SessionSummary> = self.sessions.iter().take(max_rows).cloned().collect();
+        for sess in items {
+            let r = Rect::new(pad, y, w - pad * 2, row_h);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let title = if sess.title.is_empty() { sess.id.clone() } else { sess.title.clone() };
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 28, &title, 34.0, true, BLACK, Some(r.w - 220));
+            let cnt = format!("{} msgs", sess.count);
+            self.fonts.draw_text(canvas, r.x + r.w - 180, r.y + 44, &cnt, 26.0, false, DARK_GRAY, Some(150));
+            self.buttons.push(HitButton { rect: r, action: BtnAction::SelectSession(sess.id) });
+            y += row_h + 18;
+        }
+    }
+
+    fn draw_gallery(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Studio", BtnAction::OpenArtStudio)),
+            "Art Studio Gallery",
+            "Tap any previous artwork to load and edit it",
+            Some(("Refresh", BtnAction::ArtRefresh)),
+        );
+        let pad = 44;
+        let row_h = 138;
+        let mut y = top + 30;
+        if self.art_history.is_empty() {
+            self.fonts.draw_centered(canvas, w / 2, h / 2, "No saved artworks yet.", 36.0, false, DARK_GRAY, Some(w - 120));
+            return;
+        }
+        let max_rows = ((h - y - 40) / (row_h + 18)).max(1) as usize;
+        let items: Vec<ArtworkMeta> = self.art_history.iter().take(max_rows).cloned().collect();
+        for art in items {
+            let r = Rect::new(pad, y, w - pad * 2, row_h);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let title = if art.title.is_empty() { art.id.clone() } else { art.title.clone() };
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 38, &title, 34.0, true, BLACK, Some(r.w - 64));
+            self.buttons.push(HitButton { rect: r, action: BtnAction::SelectArtwork(art.id) });
+            y += row_h + 18;
+        }
+    }
+
+    fn draw_text_viewer(&mut self, canvas: &mut Canvas, w: i32, h: i32, is_reply: bool) {
+        let title = self.viewer_title.clone();
+        let sub = if is_reply && self.reply_page_updated {
+            "Hermes updated your HTML page!"
+        } else {
+            "Scroll with Up/Down or swipe"
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Back", if is_reply { BtnAction::ReplyBackToPage } else { BtnAction::OpenChatHistory })),
+            &title,
+            sub,
+            None,
+        );
+
+        let footer_h = 156;
+        let text_area = Rect::new(56, top + 28, w - 112, h - top - footer_h - 48);
+        let lines = self.fonts.wrap_lines(&self.viewer_text, 34.0, false, text_area.w);
+        let line_h = 50;
+        let visible = (text_area.h / line_h).max(1) as usize;
+        if self.viewer_scroll > lines.len().saturating_sub(visible) {
+            self.viewer_scroll = lines.len().saturating_sub(visible);
+        }
+        for (i, line) in lines.iter().skip(self.viewer_scroll).take(visible).enumerate() {
+            self.fonts.draw_text(canvas, text_area.x, text_area.y + i as i32 * line_h, line, 34.0, false, BLACK, Some(text_area.w));
+        }
+
+        let fy = h - footer_h + 16;
+        canvas.fill_rect(Rect::new(0, h - footer_h, w, 3), BLACK);
+        let pad = 28;
+        let gap = 16;
+        if is_reply {
+            let back_lbl = if self.reply_page_updated { "View Updated Page" } else { "Back to Paper" };
+            let specs: [(&str, bool, BtnAction); 5] = [
+                (back_lbl, true, BtnAction::ReplyBackToPage),
+                ("Reply (Type)", false, BtnAction::ReplyTypeFollowup),
+                ("Full Chat", false, BtnAction::ReplyViewFullChat),
+                ("Up", false, BtnAction::ScrollUp),
+                ("Down", false, BtnAction::ScrollDown),
+            ];
+            let bw = (w - pad * 2 - gap * 4) / 5;
+            for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+                self.draw_button(canvas, Rect::new(pad + i as i32 * (bw + gap), fy, bw, 112), lbl, prim, act);
+            }
+        } else {
+            let specs: [(&str, bool, BtnAction); 4] = [
+                ("Use This Chat", true, BtnAction::ChatUseActive),
+                ("Reply (Type)", false, BtnAction::ChatReplyType),
+                ("Up", false, BtnAction::ScrollUp),
+                ("Down", false, BtnAction::ScrollDown),
+            ];
+            let bw = (w - pad * 2 - gap * 3) / 4;
+            for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+                self.draw_button(canvas, Rect::new(pad + i as i32 * (bw + gap), fy, bw, 112), lbl, prim, act);
+            }
+        }
+    }
+
+    fn draw_outbox(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let count = self.outbox_items.len();
+        let sub = if self.cfg.air_gap {
+            format!("{count} queued locally  ·  Air-Gap Mode is ON")
+        } else {
+            format!("{count} queued locally  ·  Tap Sync All when online")
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            "Offline Outbox",
+            &sub,
+            Some(("Sync All", BtnAction::SyncOutbox)),
+        );
+        let pad = 44;
+        let row_h = 138;
+        let mut y = top + 30;
+        if self.outbox_items.is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                h / 2,
+                "Outbox is empty — all notes and artwork are synced.",
+                34.0,
+                false,
+                DARK_GRAY,
+                Some(w - 120),
+            );
+            return;
+        }
+        let max_rows = ((h - y - 40) / (row_h + 18)).max(1) as usize;
+        let items: Vec<OutboxItem> = self.outbox_items.iter().take(max_rows).cloned().collect();
+        for item in items {
+            let r = Rect::new(pad, y, w - pad * 2, row_h);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 30, &item.label, 33.0, true, BLACK, Some(r.w - 280));
+            let kind_str = match item.payload {
+                OutboxKind::Paper { .. } => "Paper / HTML Note",
+                OutboxKind::Art { .. } => "Art Studio Request",
+            };
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 78, kind_str, 24.0, false, DARK_GRAY, Some(r.w - 280));
+            let del_r = Rect::new(r.x + r.w - 220, r.y + 24, 192, 90);
+            self.draw_button(canvas, del_r, "Discard", false, BtnAction::DeleteOutbox(item.id));
+            y += row_h + 18;
+        }
+    }
+
+    fn draw_settings(&mut self, canvas: &mut Canvas, w: i32, _h: i32) {
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            "Settings",
+            "Air-gap, radio, frontlight, bridge connection, and power",
+            None,
+        );
+        let pad = 56;
+        let row_w = w - pad * 2;
+        let row_h = 132;
+        let row_gap = 22;
+        let mut y = top + 36;
+
+        // 1. Air-Gap Mode
+        {
+            let r = Rect::new(pad, y, row_w, row_h);
+            let fill = if self.cfg.air_gap { LIGHT_BG } else { WHITE };
+            canvas.fill_rounded_rect(r, 14, fill, Some((if self.cfg.air_gap { 5 } else { 3 }, BLACK)));
+            let label = if self.cfg.air_gap {
+                "Air-Gap Mode:  ON  (blocks bridge & remote server)"
+            } else {
+                "Air-Gap Mode:  OFF  (online with Hermes)"
+            };
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 46, label, 30.0, self.cfg.air_gap, BLACK, Some(r.w - 320));
+            let br = Rect::new(r.x + r.w - 260, r.y + 21, 234, 90);
+            self.draw_button(
+                canvas,
+                br,
+                if self.cfg.air_gap { "Turn Off" } else { "Air-Gap" },
+                self.cfg.air_gap,
+                BtnAction::ToggleAirGap,
+            );
+            y += row_h + row_gap;
+        }
+
+        // 2. Wi-Fi Radio (hardware wirelessEnable)
+        {
+            let r = Rect::new(pad, y, row_w, row_h);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let wifi_state = match read_wifi_radio() {
+                Some(true) => "ON",
+                Some(false) => "OFF",
+                None => "Unknown",
+            };
+            let label = format!("Wi-Fi Radio:  {wifi_state}");
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 46, &label, 30.0, false, BLACK, Some(r.w - 440));
+            let off_r = Rect::new(r.x + r.w - 416, r.y + 21, 184, 90);
+            let on_r = Rect::new(r.x + r.w - 212, r.y + 21, 184, 90);
+            self.draw_button(canvas, off_r, "Radio Off", false, BtnAction::WifiOff);
+            self.draw_button(canvas, on_r, "Radio On", false, BtnAction::WifiOn);
+            y += row_h + row_gap;
+        }
+
+        // 3. Hardware Frontlight
+        {
+            let r = Rect::new(pad, y, row_w, row_h);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let pct = frontlight_percent();
+            let label = format!("Frontlight Brightness:  {pct}%");
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 46, &label, 30.0, false, BLACK, Some(r.w - 500));
+            let off_r = Rect::new(r.x + r.w - 472, r.y + 21, 144, 90);
+            let dn_r = Rect::new(r.x + r.w - 312, r.y + 21, 136, 90);
+            let up_r = Rect::new(r.x + r.w - 160, r.y + 21, 136, 90);
+            self.draw_button(canvas, off_r, "Off", false, BtnAction::LightOff);
+            self.draw_button(canvas, dn_r, "-", false, BtnAction::LightDown);
+            self.draw_button(canvas, up_r, "+", false, BtnAction::LightUp);
+            y += row_h + row_gap;
+        }
+
+        // 4. Offline Outbox
+        {
+            let r = Rect::new(pad, y, row_w, row_h);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let label = format!("Offline Outbox:  {} queued", self.outbox_items.len());
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 46, &label, 30.0, false, BLACK, Some(r.w - 440));
+            let view_r = Rect::new(r.x + r.w - 416, r.y + 21, 184, 90);
+            let sync_r = Rect::new(r.x + r.w - 212, r.y + 21, 184, 90);
+            self.draw_button(canvas, view_r, "View", false, BtnAction::OpenOutbox);
+            self.draw_button(canvas, sync_r, "Sync", !self.outbox_items.is_empty() && !self.cfg.air_gap, BtnAction::SyncOutbox);
+            y += row_h + row_gap;
+        }
+
+        let key_masked = if self.cfg.remote_key.is_empty() {
+            "(not set)".to_string()
+        } else {
+            format!("•••••• ({} chars)", self.cfg.remote_key.len())
+        };
+
+        let rows: [(String, &str, BtnAction); 5] = [
+            (format!("Primary Bridge URL:  {}", self.cfg.bridge_url), "Edit", BtnAction::EditBridgeUrl),
+            (format!("Fallback LAN URL:  {}", self.cfg.lan_url), "Edit", BtnAction::EditLanUrl),
+            (format!("Remote Key:  {key_masked}"), "Edit", BtnAction::EditRemoteKey),
+            (format!("Paper Style:  {}", if self.cfg.ruled_paper { "Ruled Lines" } else { "Blank White" }), "Toggle", BtnAction::ToggleRuled),
+            (format!("Hermes Bridge Status:  {}", self.bridge_status), "Test Now", BtnAction::TestBridge),
+        ];
+
+        for (desc, btn_lbl, act) in rows {
+            let r = Rect::new(pad, y, row_w, row_h);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 46, &desc, 30.0, false, BLACK, Some(r.w - 310));
+            let br = Rect::new(r.x + r.w - 250, r.y + 21, 224, 90);
+            self.draw_button(canvas, br, btn_lbl, false, act);
+            y += row_h + row_gap;
+        }
+
+        // 10. Device Power (Sleep / Exit to Kindle / Reboot)
+        {
+            let r = Rect::new(pad, y, row_w, row_h);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            self.fonts.draw_text(canvas, r.x + 32, r.y + 46, "Device Power", 30.0, true, BLACK, Some(r.w - 760));
+            let slp_r = Rect::new(r.x + r.w - 716, r.y + 21, 196, 90);
+            let ext_r = Rect::new(r.x + r.w - 504, r.y + 21, 256, 90);
+            let rbt_r = Rect::new(r.x + r.w - 232, r.y + 21, 206, 90);
+            self.draw_button(canvas, slp_r, "Sleep", false, BtnAction::EnterSleep);
+            self.draw_button(canvas, ext_r, "Kindle Home", false, BtnAction::ExitToKindle);
+            self.draw_button(canvas, rbt_r, "Reboot", false, BtnAction::RebootKindle);
+        }
+    }
+
+    // ---- Input Handling ---------------------------------------------------
+
+    pub fn handle_event(&mut self, ev: InputEvent, display: &mut Display) {
+        // While sleeping, ignore all touches/pen input; only PowerButton wakes cleanly.
+        if self.sleeping {
+            if matches!(ev, InputEvent::PowerButton) {
+                self.wake_from_sleep(display);
+            }
+            return;
+        }
+
+        // Keyboard captures all finger/pen taps when open
+        if let Some((mut kb, target)) = self.keyboard.take() {
+            if matches!(ev, InputEvent::PowerButton) {
+                self.enter_sleep(display);
+                return;
+            }
+            let pos = match ev {
+                InputEvent::FingerTap { x, y } | InputEvent::PenDown { x, y, .. } => Some((x, y)),
+                _ => None,
+            };
+            if let Some((x, y)) = pos {
+                match kb.handle_tap(x, y) {
+                    KeyboardAction::None => {
+                        self.keyboard = Some((kb, target));
+                    }
+                    KeyboardAction::Changed => {
+                        self.keyboard = Some((kb, target));
+                        self.render(display, Waveform::Du);
+                    }
+                    KeyboardAction::Cancel => {
+                        self.render(display, Waveform::Gl16);
+                    }
+                    KeyboardAction::Submit(text) => {
+                        self.on_keyboard_submit(target, text, display);
+                    }
+                }
+            } else {
+                self.keyboard = Some((kb, target));
+            }
+            return;
+        }
+
+        match ev {
+            InputEvent::FingerTap { x, y } => {
+                self.handle_tap(x, y, display);
+            }
+            InputEvent::FingerSwipe { dy } => {
+                if matches!(self.screen, Screen::Reply | Screen::ChatView) {
+                    if dy < -60 {
+                        self.viewer_scroll += 10;
+                        self.render(display, Waveform::Gl16);
+                    } else if dy > 60 {
+                        self.viewer_scroll = self.viewer_scroll.saturating_sub(10);
+                        self.render(display, Waveform::Gl16);
+                    }
+                }
+            }
+            InputEvent::PenDown { x, y, pressure, tool } => {
+                // Allow stylus to tap buttons on non-canvas screens OR above the canvas bar!
+                if !matches!(self.screen, Screen::Paper | Screen::Art) || !self.canvas_rect.contains(x, y) {
+                    self.handle_tap(x, y, display);
+                    return;
+                }
+                self.on_pen_down(x, y, pressure, tool, display);
+            }
+            InputEvent::PenMove { x, y, pressure, tool } => {
+                if matches!(self.screen, Screen::Paper | Screen::Art) && self.canvas_rect.contains(x, y) {
+                    self.on_pen_move(x, y, pressure, tool, display);
+                }
+            }
+            InputEvent::PenUp => {
+                self.on_pen_up(display);
+            }
+            InputEvent::PowerButton => {
+                self.enter_sleep(display);
+            }
+        }
+    }
+
+    fn on_pen_down(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
+        let crect = self.canvas_rect;
+        let cx = sx - crect.x;
+        let cy = sy - crect.y;
+
+        if matches!(tool, PenTool::Eraser) {
+            self.erase_at(cx, cy, display);
+            return;
+        }
+
+        let (thickness, color) = match self.screen {
+            Screen::Art => {
+                let b = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
+                let t = ((b.base_size as f32) * (0.7 + 0.6 * pressure)).round() as i32;
+                (t.max(2), b.color)
+            }
+            _ => {
+                let t = (2.5 + 4.5 * pressure).round() as i32;
+                (t.max(3), BLACK)
+            }
+        };
+
+        let stroke = Stroke { points: vec![(cx, cy, thickness)], color };
+        let was_empty = match self.screen {
+            Screen::Paper => self.paper_strokes.is_empty() && self.live_image.is_none(),
+            Screen::Art => self.art_strokes.is_empty() && self.art_image.is_none(),
+            _ => false,
+        };
+
+        match self.screen {
+            Screen::Paper => self.active_paper_stroke = Some(stroke),
+            Screen::Art => self.active_art_stroke = Some(stroke),
+            _ => return,
+        }
+
+        if was_empty {
+            // Clear the quiet hint line on first pen touch
+            self.render(display, Waveform::Du);
+        } else {
+            display.canvas.fill_circle(sx, sy, (thickness / 2).max(1), color);
+            let pad = thickness + 6;
+            display.flush(Rect::new(sx - pad, sy - pad, pad * 2, pad * 2), Waveform::A2);
+        }
+    }
+
+    fn on_pen_move(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
+        let crect = self.canvas_rect;
+        let cx = sx - crect.x;
+        let cy = sy - crect.y;
+
+        if matches!(tool, PenTool::Eraser) {
+            self.erase_at(cx, cy, display);
+            return;
+        }
+
+        let active = match self.screen {
+            Screen::Paper => self.active_paper_stroke.as_mut(),
+            Screen::Art => self.active_art_stroke.as_mut(),
+            _ => None,
+        };
+        let Some(stroke) = active else { return };
+        let Some(&(lx, ly, _)) = stroke.points.last() else { return };
+        if (cx - lx).abs() < 2 && (cy - ly).abs() < 2 {
+            return;
+        }
+
+        let thickness = match self.screen {
+            Screen::Art => {
+                let b = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
+                ((b.base_size as f32) * (0.7 + 0.6 * pressure)).round() as i32
+            }
+            _ => (2.5 + 4.5 * pressure).round() as i32,
+        }
+        .max(2);
+
+        stroke.points.push((cx, cy, thickness));
+        let x0 = crect.x + lx;
+        let y0 = crect.y + ly;
+        display.canvas.draw_thick_line(x0, y0, sx, sy, thickness, stroke.color);
+
+        let pad = thickness + 6;
+        let rx = x0.min(sx) - pad;
+        let ry = y0.min(sy) - pad;
+        let rw = (x0.max(sx) - x0.min(sx)) + pad * 2;
+        let rh = (y0.max(sy) - y0.min(sy)) + pad * 2;
+        display.flush(Rect::new(rx, ry, rw, rh), Waveform::A2);
+    }
+
+    fn on_pen_up(&mut self, display: &mut Display) {
+        let committed = match self.screen {
+            Screen::Paper => self.active_paper_stroke.take().map(|s| {
+                self.paper_strokes.push(s);
+                self.store.save_strokes("paper", &self.paper_strokes);
+            }),
+            Screen::Art => self.active_art_stroke.take().map(|s| {
+                self.art_strokes.push(s);
+                self.store.save_strokes("art", &self.art_strokes);
+            }),
+            _ => None,
+        };
+        if committed.is_some() {
+            // Update ONLY the header title/subtitle region so writing fast never stutters or flashes the canvas
+            self.refresh_canvas_header_only(display);
+        }
+    }
+
+    fn refresh_canvas_header_only(&self, display: &mut Display) {
+        let w = display.width();
+        let text_left = 266;
+        let text_right = w - 280;
+        let avail_w = (text_right - text_left).max(200);
+        let patch = Rect::new(text_left - 8, 8, avail_w + 16, 114);
+        display.canvas.fill_rect(patch, WHITE);
+
+        let (title, sub) = match self.screen {
+            Screen::Paper => {
+                let title = if self.live_image.is_some() && !self.live_title.is_empty() {
+                    self.live_title.clone()
+                } else if self.builder_mode {
+                    "Builder".to_string()
+                } else {
+                    "Hermes Paper".to_string()
+                };
+                let mode_str = if self.live_image.is_some() {
+                    "Builder · HTML"
+                } else if self.builder_mode {
+                    "HTML Builder"
+                } else if self.cfg.ruled_paper {
+                    "Ruled paper"
+                } else {
+                    "Blank paper"
+                };
+                let strokes_str = if self.paper_strokes.is_empty() {
+                    "Ready".to_string()
+                } else if self.paper_strokes.len() == 1 {
+                    "1 stroke".to_string()
+                } else {
+                    format!("{} strokes", self.paper_strokes.len())
+                };
+                (title, format!("{mode_str}  ·  {strokes_str}  ·  {}", self.bridge_status))
+            }
+            Screen::Art => {
+                let title = self
+                    .art_meta
+                    .as_ref()
+                    .filter(|m| !m.title.is_empty())
+                    .map(|m| m.title.clone())
+                    .unwrap_or_else(|| "Hermes Art Studio".to_string());
+                let brush = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
+                let state_str = if self.art_image.is_some() { "Artwork loaded" } else { "Blank canvas" };
+                let stroke_lbl = if self.art_strokes.len() == 1 {
+                    "1 stroke".to_string()
+                } else {
+                    format!("{} strokes", self.art_strokes.len())
+                };
+                (title, format!("{state_str}  ·  Brush: {}  ·  {stroke_lbl}", brush.label))
+            }
+            _ => return,
+        };
+
+        self.fonts.draw_text(&mut display.canvas, text_left, 20, &title, 40.0, true, BLACK, Some(avail_w));
+        self.fonts.draw_text(&mut display.canvas, text_left, 72, &sub, 25.0, false, DARK_GRAY, Some(avail_w));
+        display.flush(patch, Waveform::Du);
+    }
+
+    fn erase_at(&mut self, cx: i32, cy: i32, display: &mut Display) {
+        let r2 = 34 * 34;
+        let (changed, kind) = match self.screen {
+            Screen::Paper => {
+                let before = self.paper_strokes.len();
+                self.paper_strokes.retain(|s| {
+                    !s.points.iter().any(|&(px, py, _)| (px - cx).pow(2) + (py - cy).pow(2) <= r2)
+                });
+                (self.paper_strokes.len() != before, "paper")
+            }
+            Screen::Art => {
+                let before = self.art_strokes.len();
+                self.art_strokes.retain(|s| {
+                    !s.points.iter().any(|&(px, py, _)| (px - cx).pow(2) + (py - cy).pow(2) <= r2)
+                });
+                (self.art_strokes.len() != before, "art")
+            }
+            _ => return,
+        };
+        if changed {
+            if kind == "paper" {
+                self.store.save_strokes("paper", &self.paper_strokes);
+            } else {
+                self.store.save_strokes("art", &self.art_strokes);
+            }
+            self.render(display, Waveform::Gl16);
+        }
+    }
+
+    fn handle_tap(&mut self, x: i32, y: i32, display: &mut Display) {
+        let hit = self.buttons.iter().find(|b| b.rect.contains(x, y)).map(|b| b.action.clone());
+        let Some(action) = hit else { return };
+
+        match action {
+            BtnAction::GoHome => {
+                self.screen = Screen::Home;
+                self.render(display, Waveform::Gc16Full);
+            }
+            BtnAction::OpenNewPaper => {
+                self.builder_mode = false;
+                self.start_new_paper(display);
+            }
+            BtnAction::OpenCurrentPage => {
+                self.builder_mode = true;
+                self.screen = Screen::Paper;
+                self.render(display, Waveform::Gl16);
+                if !self.cfg.air_gap {
+                    self.refresh_live_page(display);
+                } else if self.live_image.is_some() {
+                    self.set_toast("Air-Gapped · Showing cached Builder page");
+                    self.render(display, Waveform::Du);
+                }
+            }
+            BtnAction::OpenArtStudio => {
+                self.screen = Screen::Art;
+                self.render(display, Waveform::Gl16);
+                if !self.cfg.air_gap {
+                    self.refresh_art_state(display);
+                } else if self.art_image.is_some() {
+                    self.set_toast("Air-Gapped · Showing cached artwork");
+                    self.render(display, Waveform::Du);
+                }
+            }
+            BtnAction::OpenChatHistory => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap Mode is active (chat history is on bridge).");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(display, "Loading chat history…");
+                match self.bridge.list_sessions(&self.cfg) {
+                    Ok(list) => self.sessions = list,
+                    Err(e) => self.set_toast(e),
+                }
+                self.screen = Screen::ChatList;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::OpenSettings => {
+                self.screen = Screen::Settings;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::LaunchKoreader => {
+                self.exit_action = ExitAction::LaunchKoreader;
+            }
+            // Paper actions
+            BtnAction::PaperNew => self.start_new_paper(display),
+            BtnAction::PaperUndo => {
+                if self.paper_strokes.pop().is_some() {
+                    self.store.save_strokes("paper", &self.paper_strokes);
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::PaperClear => {
+                self.paper_strokes.clear();
+                self.store.save_strokes("paper", &self.paper_strokes);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperRefresh => self.refresh_live_page(display),
+            BtnAction::PaperChat => {
+                if self.cfg.notebook_session_id.is_empty() {
+                    self.handle_action_open_chat_list(display);
+                } else {
+                    let id = self.cfg.notebook_session_id.clone();
+                    self.open_session(&id, display);
+                }
+            }
+            BtnAction::PaperType => {
+                let (title, placeholder, submit) = if self.builder_mode {
+                    (
+                        "HTML Builder",
+                        "Describe the HTML page or layout change you want Hermes to build…",
+                        "Build HTML",
+                    )
+                } else {
+                    (
+                        "Message Hermes",
+                        "Write a note, ask a question, or ask Hermes to build an HTML page…",
+                        "Send to Hermes",
+                    )
+                };
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(title, placeholder, submit, ""),
+                    KeyboardTarget::PaperType,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::PaperEditPage => self.send_paper_ink(Some("redline"), display),
+            BtnAction::PaperSend => {
+                let intent = if self.builder_mode { Some("redline") } else { None };
+                self.send_paper_ink(intent, display);
+            }
+            // Art actions
+            BtnAction::ArtNew => {
+                if !self.cfg.air_gap {
+                    let _ = self.bridge.art_new(&self.cfg);
+                }
+                self.cfg.art_session_id.clear();
+                self.save_cfg();
+                self.art_meta = None;
+                self.art_image = None;
+                self.art_strokes.clear();
+                self.store.save_cached_art(None, None);
+                self.store.save_strokes("art", &self.art_strokes);
+                self.render(display, Waveform::Gc16Full);
+            }
+            BtnAction::ArtCycleBrush => {
+                self.cfg.art_brush = (self.cfg.art_brush + 1) % ART_BRUSHES.len();
+                self.save_cfg();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ArtUndo => {
+                if self.art_strokes.pop().is_some() {
+                    self.store.save_strokes("art", &self.art_strokes);
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::ArtClear => {
+                self.art_strokes.clear();
+                self.store.save_strokes("art", &self.art_strokes);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ArtPrompt => {
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Art Studio Prompt",
+                        "Describe the artwork or edit (e.g. 'sumi-e ink mountain castle')…",
+                        if self.art_image.is_some() { "Edit Artwork" } else { "Make Art" },
+                        "",
+                    ),
+                    KeyboardTarget::ArtPrompt,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ArtEdit => self.submit_art("edit", "", display),
+            BtnAction::ArtMake => self.submit_art("generate", "", display),
+            BtnAction::ArtGallery => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap Mode is active (gallery is on bridge).");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(display, "Loading Art Gallery…");
+                if let Ok(st) = self.bridge.art_state(&self.cfg) {
+                    self.art_history = st.history;
+                }
+                self.screen = Screen::Gallery;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ArtRefresh => self.refresh_art_state(display),
+            // Lists / Viewer
+            BtnAction::SelectSession(id) => self.open_session(&id, display),
+            BtnAction::SelectArtwork(id) => {
+                self.draw_busy_banner(display, "Loading artwork…");
+                if let Ok(meta) = self.bridge.art_select(&self.cfg, &id) {
+                    if let Ok(bytes) = self.bridge.art_download(&self.cfg, Some(&meta.id)) {
+                        if let Ok(img) = Canvas::decode_image(&bytes) {
+                            self.store.save_cached_art(Some(&meta), Some(&bytes));
+                            self.art_meta = Some(meta);
+                            self.art_image = Some(img);
+                            self.art_strokes.clear();
+                            self.store.save_strokes("art", &self.art_strokes);
+                        }
+                    }
+                }
+                self.screen = Screen::Art;
+                self.render(display, Waveform::Gc16Full);
+            }
+            BtnAction::ReplyBackToPage => {
+                self.screen = Screen::Paper;
+                self.render(display, Waveform::Gc16Full);
+            }
+            BtnAction::ReplyTypeFollowup | BtnAction::ChatReplyType => {
+                if !self.viewer_session_id.is_empty() {
+                    self.cfg.notebook_session_id = self.viewer_session_id.clone();
+                    self.save_cfg();
+                }
+                self.screen = Screen::Paper;
+                self.keyboard = Some((
+                    OnScreenKeyboard::new("Reply to Hermes", "Type your reply…", "Send", ""),
+                    KeyboardTarget::PaperType,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ReplyViewFullChat => {
+                let id = self.cfg.notebook_session_id.clone();
+                if !id.is_empty() {
+                    self.open_session(&id, display);
+                }
+            }
+            BtnAction::ChatUseActive => {
+                if !self.viewer_session_id.is_empty() {
+                    self.cfg.notebook_session_id = self.viewer_session_id.clone();
+                    self.save_cfg();
+                }
+                self.screen = Screen::Paper;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ScrollUp => {
+                self.viewer_scroll = self.viewer_scroll.saturating_sub(14);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ScrollDown => {
+                self.viewer_scroll += 14;
+                self.render(display, Waveform::Gl16);
+            }
+            // Outbox
+            BtnAction::OpenOutbox => {
+                self.outbox_items = self.store.list_outbox();
+                self.screen = Screen::Outbox;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SyncOutbox => {
+                self.sync_outbox(display);
+            }
+            BtnAction::DeleteOutbox(id) => {
+                if let Some(item) = self.outbox_items.iter().find(|it| it.id == id).cloned() {
+                    self.store.remove_outbox_item(&item);
+                    self.outbox_items = self.store.list_outbox();
+                    self.set_toast("Discarded queued item.");
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            // Settings & Hardware
+            BtnAction::ToggleAirGap => {
+                self.cfg.air_gap = !self.cfg.air_gap;
+                self.bridge.reset();
+                self.save_cfg();
+                if self.cfg.air_gap {
+                    self.bridge_status = "Air-Gapped".to_string();
+                    self.set_toast("Air-Gap ON · All bridge & remote traffic blocked.");
+                } else {
+                    self.probe_bridge_status();
+                    self.set_toast(format!("Air-Gap OFF · Bridge: {}", self.bridge_status));
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::WifiOff => {
+                set_wifi_radio(false);
+                self.set_toast("Wi-Fi radio turned OFF.");
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::WifiOn => {
+                set_wifi_radio(true);
+                self.set_toast("Wi-Fi radio turned ON.");
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::LightOff => {
+                write_frontlight(0, 0);
+                self.set_toast("Frontlight turned OFF.");
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::LightDown => {
+                adjust_frontlight(-12);
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::LightUp => {
+                adjust_frontlight(12);
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ToggleRuled => {
+                self.cfg.ruled_paper = !self.cfg.ruled_paper;
+                self.save_cfg();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::EditBridgeUrl => {
+                let cur = self.cfg.bridge_url.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new("Primary Bridge URL", "http://100.x.y.z:8791", "Save", &cur),
+                    KeyboardTarget::SettingBridgeUrl,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::EditLanUrl => {
+                let cur = self.cfg.lan_url.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new("Fallback LAN URL", "http://192.168.1.x:8791", "Save", &cur),
+                    KeyboardTarget::SettingLanUrl,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::EditRemoteKey => {
+                let cur = self.cfg.remote_key.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new("Bridge Remote Key", "x-diary-remote-key", "Save", &cur),
+                    KeyboardTarget::SettingRemoteKey,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::TestBridge => {
+                if self.cfg.air_gap {
+                    self.bridge_status = "Air-Gapped".to_string();
+                    self.set_toast("Air-Gap Mode is ON — network test blocked.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(display, "Testing Hermes connection…");
+                self.probe_bridge_status();
+                self.set_toast(format!("Bridge: {}", self.bridge_status));
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::EnterSleep => self.enter_sleep(display),
+            BtnAction::ExitToKindle => self.exit_action = ExitAction::ExitToKindle,
+            BtnAction::RebootKindle => self.exit_action = ExitAction::Reboot,
+        }
+    }
+
+    fn handle_action_open_chat_list(&mut self, display: &mut Display) {
+        self.draw_busy_banner(display, "Loading chat history…");
+        if let Ok(list) = self.bridge.list_sessions(&self.cfg) {
+            self.sessions = list;
+        }
+        self.screen = Screen::ChatList;
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn on_keyboard_submit(&mut self, target: KeyboardTarget, text: String, display: &mut Display) {
+        match target {
+            KeyboardTarget::PaperType => {
+                if text.trim().is_empty() {
+                    self.render(display, Waveform::Gl16);
+                    return;
+                }
+                let intent = if self.builder_mode { Some("redline") } else { None };
+                self.send_paper_payload(Some(text.trim()), None, intent, false, display);
+            }
+            KeyboardTarget::ArtPrompt => {
+                let mode = if self.art_image.is_some() { "edit" } else { "generate" };
+                self.submit_art(mode, text.trim(), display);
+            }
+            KeyboardTarget::SettingBridgeUrl => {
+                self.cfg.bridge_url = text.trim().trim_end_matches('/').to_string();
+                self.bridge.reset();
+                self.save_cfg();
+                self.probe_bridge_status();
+                self.render(display, Waveform::Gl16);
+            }
+            KeyboardTarget::SettingLanUrl => {
+                self.cfg.lan_url = text.trim().trim_end_matches('/').to_string();
+                self.bridge.reset();
+                self.save_cfg();
+                self.probe_bridge_status();
+                self.render(display, Waveform::Gl16);
+            }
+            KeyboardTarget::SettingRemoteKey => {
+                self.cfg.remote_key = text.trim().to_string();
+                self.bridge.reset();
+                self.save_cfg();
+                self.probe_bridge_status();
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    // ---- Bridge & Offline Outbox Flows ------------------------------------
+
+    fn should_queue_offline(&self, err: &str) -> bool {
+        if self.cfg.air_gap {
+            return true;
+        }
+        let lower = err.to_ascii_lowercase();
+        lower.contains("air-gap")
+            || lower.contains("connect failed")
+            || lower.contains("dns/resolve")
+            || lower.contains("no address")
+            || lower.contains("bridge url not configured")
+            || lower.contains("write headers failed")
+            || lower.contains("read status failed")
+    }
+
+    fn start_new_paper(&mut self, display: &mut Display) {
+        self.cfg.notebook_session_id.clear();
+        self.save_cfg();
+        if !self.cfg.air_gap {
+            let prev_rev = self.live_revision.clone();
+            if let Ok(meta) = self.bridge.create_blank_paper(&self.cfg, &prev_rev) {
+                self.live_revision = meta.revision;
+            }
+        }
+        self.live_title.clear();
+        self.live_image = None;
+        self.paper_strokes.clear();
+        self.store.save_cached_live("", &self.live_revision, None);
+        self.store.save_strokes("paper", &self.paper_strokes);
+        self.screen = Screen::Paper;
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn refresh_live_page(&mut self, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.bridge_status = "Air-Gapped".to_string();
+            self.set_toast("Air-Gap Mode ON · Using cached page.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let Ok(meta) = self.bridge.fetch_live_page_meta(&self.cfg) else {
+            self.bridge_status = "Offline".to_string();
+            self.render(display, Waveform::Gl16);
+            return;
+        };
+        self.bridge_status = "Online".to_string();
+        self.live_revision = meta.revision;
+        self.live_title = meta.title.clone();
+        if meta.title.eq_ignore_ascii_case("Blank page") || meta.title.is_empty() {
+            self.live_image = None;
+            self.store.save_cached_live(&self.live_title, &self.live_revision, None);
+        } else {
+            self.draw_busy_banner(display, "Rendering HTML page…");
+            let crect = self.canvas_rect;
+            if let Ok(png) = self.bridge.fetch_live_page_png(&self.cfg, crect.w, crect.h) {
+                if let Ok(img) = Canvas::decode_image(&png) {
+                    self.store.save_cached_live(&self.live_title, &self.live_revision, Some(&png));
+                    self.live_image = Some(img);
+                }
+            }
+        }
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn send_paper_ink(&mut self, intent: Option<&str>, display: &mut Display) {
+        if self.paper_strokes.is_empty() {
+            self.set_toast("Write on the paper first, then tap Send.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let crect = self.canvas_rect;
+        let png_bytes = if self.live_image.is_some() {
+            // Capture rendered HTML + your ink annotations together
+            let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
+            let local = Rect::new(0, 0, crect.w, crect.h);
+            self.paint_paper_canvas(&mut composite, local);
+            composite.encode_png()
+        } else {
+            // Pure white background + pure black strokes (no faint ruled lines -> cleanest OCR!)
+            let mut clean = Canvas::new(crect.w as usize, crect.h as usize);
+            let local = Rect::new(0, 0, crect.w, crect.h);
+            for s in &self.paper_strokes {
+                draw_stroke_on(&mut clean, local, s, Some(BLACK));
+            }
+            clean.encode_png()
+        };
+
+        match png_bytes {
+            Ok(bytes) => self.send_paper_payload(None, Some(&bytes), intent, true, display),
+            Err(e) => {
+                self.set_toast(format!("Ink export failed: {e}"));
+                self.render(display, Waveform::Du);
+            }
+        }
+    }
+
+    fn send_paper_payload(
+        &mut self,
+        text: Option<&str>,
+        png: Option<&[u8]>,
+        intent: Option<&str>,
+        consume_ink: bool,
+        display: &mut Display,
+    ) {
+        let rev = self.live_revision.clone();
+        if self.cfg.air_gap {
+            match self.store.enqueue_paper(text, png, intent, &rev) {
+                Ok(_) => {
+                    if consume_ink {
+                        self.paper_strokes.clear();
+                        self.store.save_strokes("paper", &self.paper_strokes);
+                    }
+                    self.outbox_items = self.store.list_outbox();
+                    self.set_toast(format!(
+                        "Air-Gapped · Saved to Outbox ({} pending)",
+                        self.outbox_items.len()
+                    ));
+                }
+                Err(e) => self.set_toast(format!("Outbox save failed: {e}")),
+            }
+            self.render(display, Waveform::Gl16);
+            return;
+        }
+
+        self.draw_busy_banner(display, "Sending to Hermes…");
+        match self.bridge.send_note(&self.cfg, text, png, intent, &rev) {
+            Ok(reply) => {
+                self.bridge_status = "Online".to_string();
+                if !reply.session_id.is_empty() {
+                    self.cfg.notebook_session_id = reply.session_id.clone();
+                    self.save_cfg();
+                }
+                if consume_ink {
+                    self.paper_strokes.clear();
+                    self.store.save_strokes("paper", &self.paper_strokes);
+                }
+                self.reply_page_updated = reply.page_changed;
+                if reply.page_changed {
+                    if let Ok(meta) = self.bridge.fetch_live_page_meta(&self.cfg) {
+                        self.live_revision = meta.revision;
+                        self.live_title = meta.title;
+                        let crect = self.canvas_rect;
+                        if let Ok(png_bytes) = self.bridge.fetch_live_page_png(&self.cfg, crect.w, crect.h) {
+                            if let Ok(img) = Canvas::decode_image(&png_bytes) {
+                                self.store.save_cached_live(
+                                    &self.live_title,
+                                    &self.live_revision,
+                                    Some(&png_bytes),
+                                );
+                                self.live_image = Some(img);
+                            }
+                        }
+                    }
+                }
+                self.viewer_title = if reply.page_changed {
+                    "Hermes · Page Updated".to_string()
+                } else {
+                    "Hermes".to_string()
+                };
+                self.viewer_text = reply.text;
+                self.viewer_scroll = 0;
+                self.viewer_session_id = self.cfg.notebook_session_id.clone();
+                self.screen = Screen::Reply;
+                self.render(display, Waveform::Gc16Full);
+            }
+            Err(e) => {
+                if self.should_queue_offline(&e) {
+                    self.bridge_status = "Offline".to_string();
+                    match self.store.enqueue_paper(text, png, intent, &rev) {
+                        Ok(_) => {
+                            if consume_ink {
+                                self.paper_strokes.clear();
+                                self.store.save_strokes("paper", &self.paper_strokes);
+                            }
+                            self.outbox_items = self.store.list_outbox();
+                            self.set_toast(format!(
+                                "Offline · Saved to Outbox ({} pending)",
+                                self.outbox_items.len()
+                            ));
+                        }
+                        Err(oe) => self.set_toast(format!("Offline & outbox error: {oe}")),
+                    }
+                } else {
+                    self.set_toast(format!("Send failed: {e}"));
+                }
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    fn open_session(&mut self, id: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap Mode is active.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Loading conversation…");
+        match self.bridge.get_session_messages(&self.cfg, id) {
+            Ok((title, msgs)) => {
+                let mut blocks = Vec::new();
+                for m in msgs {
+                    if m.role == "user" {
+                        let t = if !m.transcription.is_empty() { m.transcription } else { m.text };
+                        blocks.push(format!("YOU:\n{t}"));
+                    } else if m.role == "assistant" {
+                        blocks.push(format!("HERMES:\n{}", m.text));
+                    }
+                }
+                self.viewer_title = title;
+                self.viewer_text = if blocks.is_empty() {
+                    "No messages yet.".to_string()
+                } else {
+                    blocks.join("\n\n────────────────────────\n\n")
+                };
+                self.viewer_scroll = 0;
+                self.viewer_session_id = id.to_string();
+                self.screen = Screen::ChatView;
+                self.render(display, Waveform::Gl16);
+            }
+            Err(e) => {
+                self.set_toast(e);
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    fn refresh_art_state(&mut self, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap Mode ON · Using cached artwork.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let Ok(st) = self.bridge.art_state(&self.cfg) else {
+            self.render(display, Waveform::Gl16);
+            return;
+        };
+        self.art_history = st.history;
+        if let Some(meta) = st.artwork {
+            if meta.has_image {
+                if let Ok(bytes) = self.bridge.art_download(&self.cfg, Some(&meta.id)) {
+                    if let Ok(img) = Canvas::decode_image(&bytes) {
+                        self.store.save_cached_art(Some(&meta), Some(&bytes));
+                        self.art_meta = Some(meta);
+                        self.art_image = Some(img);
+                    }
+                }
+            }
+        }
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn submit_art(&mut self, mode: &str, prompt: &str, display: &mut Display) {
+        if self.art_strokes.is_empty() && prompt.trim().is_empty() {
+            self.set_toast("Draw on the canvas or tap Prompt first.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let crect = self.canvas_rect;
+        let local = Rect::new(0, 0, crect.w, crect.h);
+        let composite_png = if !self.art_strokes.is_empty() || self.art_image.is_some() {
+            let mut comp = Canvas::new(crect.w as usize, crect.h as usize);
+            self.paint_art_canvas(&mut comp, local);
+            comp.encode_png().ok()
+        } else {
+            None
+        };
+        let strokes_png = if self.art_image.is_some() && !self.art_strokes.is_empty() {
+            let mut mask = Canvas::new(crect.w as usize, crect.h as usize);
+            for s in &self.art_strokes {
+                let col = if s.color == WHITE { DARK_GRAY } else { s.color };
+                draw_stroke_on(&mut mask, local, s, Some(col));
+            }
+            mask.encode_png().ok()
+        } else {
+            None
+        };
+
+        if self.cfg.air_gap {
+            match self.store.enqueue_art(mode, prompt, composite_png.as_deref(), strokes_png.as_deref()) {
+                Ok(_) => {
+                    self.art_strokes.clear();
+                    self.store.save_strokes("art", &self.art_strokes);
+                    self.outbox_items = self.store.list_outbox();
+                    self.set_toast(format!(
+                        "Air-Gapped · Art saved to Outbox ({} pending)",
+                        self.outbox_items.len()
+                    ));
+                }
+                Err(e) => self.set_toast(format!("Outbox save failed: {e}")),
+            }
+            self.render(display, Waveform::Gl16);
+            return;
+        }
+
+        self.draw_busy_banner(
+            display,
+            if mode == "edit" {
+                "Sending edits to Hermes… updating artwork."
+            } else {
+                "Hermes is generating your artwork…"
+            },
+        );
+
+        match self.bridge.art_send(
+            &self.cfg,
+            mode,
+            prompt,
+            composite_png.as_deref(),
+            strokes_png.as_deref(),
+        ) {
+            Ok(resp) => {
+                self.bridge_status = "Online".to_string();
+                if !resp.session_id.is_empty() {
+                    self.cfg.art_session_id = resp.session_id;
+                    self.save_cfg();
+                }
+                if resp.image_changed {
+                    if let Some(meta) = resp.artwork {
+                        if let Ok(bytes) = self.bridge.art_download(&self.cfg, Some(&meta.id)) {
+                            if let Ok(img) = Canvas::decode_image(&bytes) {
+                                self.store.save_cached_art(Some(&meta), Some(&bytes));
+                                self.art_meta = Some(meta);
+                                self.art_image = Some(img);
+                                self.art_strokes.clear();
+                                self.store.save_strokes("art", &self.art_strokes);
+                                if !resp.text.is_empty() {
+                                    self.set_toast(resp.text.chars().take(72).collect::<String>());
+                                }
+                                self.render(display, Waveform::Gc16Full);
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.viewer_title = "Hermes Art Studio".to_string();
+                self.viewer_text = if resp.text.is_empty() {
+                    "Hermes replied without returning an image.".to_string()
+                } else {
+                    resp.text
+                };
+                self.viewer_scroll = 0;
+                self.reply_page_updated = false;
+                self.screen = Screen::Reply;
+                self.render(display, Waveform::Gl16);
+            }
+            Err(e) => {
+                if self.should_queue_offline(&e) {
+                    self.bridge_status = "Offline".to_string();
+                    match self.store.enqueue_art(mode, prompt, composite_png.as_deref(), strokes_png.as_deref()) {
+                        Ok(_) => {
+                            self.art_strokes.clear();
+                            self.store.save_strokes("art", &self.art_strokes);
+                            self.outbox_items = self.store.list_outbox();
+                            self.set_toast(format!(
+                                "Offline · Art saved to Outbox ({} pending)",
+                                self.outbox_items.len()
+                            ));
+                        }
+                        Err(oe) => self.set_toast(format!("Offline & outbox error: {oe}")),
+                    }
+                } else {
+                    self.set_toast(format!("Art error: {e}"));
+                }
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    fn sync_outbox(&mut self, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Turn off Air-Gap Mode first to sync Outbox.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let items = self.store.list_outbox();
+        if items.is_empty() {
+            self.outbox_items.clear();
+            self.set_toast("Outbox is empty.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let total = items.len();
+        let mut synced = 0usize;
+        for (idx, item) in items.iter().enumerate() {
+            self.draw_busy_banner(display, &format!("Syncing ({}/{total}): {}", idx + 1, item.label));
+            let res: Result<(), String> = match &item.payload {
+                OutboxKind::Paper {
+                    text,
+                    intent,
+                    live_rev,
+                    png_file,
+                } => {
+                    let png = png_file.as_deref().and_then(|f| self.store.read_outbox_blob(f));
+                    self.bridge
+                        .send_note(
+                            &self.cfg,
+                            text.as_deref(),
+                            png.as_deref(),
+                            intent.as_deref(),
+                            live_rev,
+                        )
+                        .map(|reply| {
+                            if !reply.session_id.is_empty() {
+                                self.cfg.notebook_session_id = reply.session_id;
+                                self.save_cfg();
+                            }
+                            if reply.page_changed {
+                                if let Ok(meta) = self.bridge.fetch_live_page_meta(&self.cfg) {
+                                    self.live_revision = meta.revision;
+                                    self.live_title = meta.title;
+                                    let crect = self.canvas_rect;
+                                    if let Ok(png_bytes) =
+                                        self.bridge.fetch_live_page_png(&self.cfg, crect.w, crect.h)
+                                    {
+                                        if let Ok(img) = Canvas::decode_image(&png_bytes) {
+                                            self.store.save_cached_live(
+                                                &self.live_title,
+                                                &self.live_revision,
+                                                Some(&png_bytes),
+                                            );
+                                            self.live_image = Some(img);
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                }
+                OutboxKind::Art {
+                    mode,
+                    prompt,
+                    composite_file,
+                    strokes_file,
+                } => {
+                    let comp = composite_file.as_deref().and_then(|f| self.store.read_outbox_blob(f));
+                    let strokes = strokes_file.as_deref().and_then(|f| self.store.read_outbox_blob(f));
+                    self.bridge
+                        .art_send(&self.cfg, mode, prompt, comp.as_deref(), strokes.as_deref())
+                        .map(|resp| {
+                            if !resp.session_id.is_empty() {
+                                self.cfg.art_session_id = resp.session_id;
+                                self.save_cfg();
+                            }
+                            if resp.image_changed {
+                                if let Some(meta) = resp.artwork {
+                                    if let Ok(bytes) = self.bridge.art_download(&self.cfg, Some(&meta.id)) {
+                                        if let Ok(img) = Canvas::decode_image(&bytes) {
+                                            self.store.save_cached_art(Some(&meta), Some(&bytes));
+                                            self.art_meta = Some(meta);
+                                            self.art_image = Some(img);
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                }
+            };
+            match res {
+                Ok(()) => {
+                    self.store.remove_outbox_item(item);
+                    synced += 1;
+                }
+                Err(e) => {
+                    self.outbox_items = self.store.list_outbox();
+                    self.set_toast(format!("Synced {synced}/{total}. Stopped: {e}"));
+                    self.render(display, Waveform::Gl16);
+                    return;
+                }
+            }
+        }
+        self.bridge_status = "Online".to_string();
+        self.outbox_items = self.store.list_outbox();
+        self.set_toast(format!("Synced all {synced} queued item(s) to Hermes!"));
+        self.render(display, Waveform::Gc16Full);
+    }
+}
+
+fn draw_stroke_on(canvas: &mut Canvas, crect: Rect, stroke: &Stroke, override_color: Option<u8>) {
+    let color = override_color.unwrap_or(stroke.color);
+    if stroke.points.is_empty() {
+        return;
+    }
+    if stroke.points.len() == 1 {
+        let (x, y, t) = stroke.points[0];
+        canvas.fill_circle(crect.x + x, crect.y + y, (t / 2).max(1), color);
+        return;
+    }
+    for pair in stroke.points.windows(2) {
+        let (x0, y0, _) = pair[0];
+        let (x1, y1, t1) = pair[1];
+        canvas.draw_thick_line(crect.x + x0, crect.y + y0, crect.x + x1, crect.y + y1, t1, color);
+    }
+}
