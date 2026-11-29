@@ -184,6 +184,11 @@ enum BtnAction {
     BuilderOpenCode,
     BuilderDeployCurrent,
     BuilderPrompt,
+    BuilderPromptKeyboard,
+    BuilderPromptUndo,
+    BuilderPromptClear,
+    BuilderPromptCancel,
+    BuilderPromptSend,
     BuilderApply,
     BuilderOpenPages,
     BuilderSaveCurrent,
@@ -324,6 +329,10 @@ pub struct App {
     pub builder_strokes: Vec<Stroke>,
     pub builder_view: CanvasView,
     active_builder_stroke: Option<Stroke>,
+    pub builder_prompt_pad_open: bool,
+    pub builder_prompt_strokes: Vec<Stroke>,
+    active_builder_prompt_stroke: Option<Stroke>,
+    builder_prompt_rect: Rect,
     pub builder_pages: Vec<BuilderPageSummary>,
     pub builder_deployed: Vec<DeployedArtifact>,
     pub builder_show_deployed: bool,
@@ -445,6 +454,10 @@ impl App {
             builder_strokes,
             builder_view: CanvasView::default(),
             active_builder_stroke: None,
+            builder_prompt_pad_open: false,
+            builder_prompt_strokes: Vec::new(),
+            active_builder_prompt_stroke: None,
+            builder_prompt_rect: Rect::new(0, 1480, 1860, 960),
             builder_pages: Vec::new(),
             builder_deployed: Vec::new(),
             builder_show_deployed: false,
@@ -1628,7 +1641,84 @@ impl App {
         self.canvas_rect = crect;
         let view = self.builder_view;
         self.paint_builder_canvas(canvas, crect, view);
-        self.draw_zoom_pill(canvas, crect, view);
+        if self.builder_prompt_pad_open {
+            self.draw_builder_prompt_pad(canvas, w, h);
+        } else {
+            self.draw_zoom_pill(canvas, crect, view);
+        }
+    }
+
+    fn draw_builder_prompt_pad(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        // Clear underlying canvas buttons so taps target the Prompt Pad cleanly
+        self.buttons.clear();
+        let pad_h = 980;
+        let pad_y = h - pad_h;
+        let header_h = 112;
+        let panel = Rect::new(0, pad_y, w, pad_h);
+
+        // Crisp dark top divider & header bar
+        canvas.fill_rect(panel, WHITE);
+        canvas.fill_rect(Rect::new(0, pad_y, w, 6), BLACK);
+        canvas.fill_rect(Rect::new(0, pad_y + 6, w, header_h), LIGHT_BG);
+        canvas.fill_rect(Rect::new(0, pad_y + 6 + header_h, w, 3), BLACK);
+
+        self.fonts.draw_text(
+            canvas,
+            32,
+            pad_y + 24,
+            "Write Prompt for Hermes",
+            34.0,
+            true,
+            BLACK,
+            Some(520),
+        );
+        self.fonts.draw_text(
+            canvas,
+            32,
+            pad_y + 68,
+            "Handwrite layout, design, or live data instructions below",
+            22.0,
+            false,
+            DARK_GRAY,
+            Some(640),
+        );
+
+        let btn_y = pad_y + 20;
+        let btn_h = 80;
+        self.draw_button(canvas, Rect::new(w - 1012, btn_y, 198, btn_h), "Type (KB)", false, BtnAction::BuilderPromptKeyboard);
+        self.draw_button(canvas, Rect::new(w - 798, btn_y, 148, btn_h), "Undo", false, BtnAction::BuilderPromptUndo);
+        self.draw_button(canvas, Rect::new(w - 634, btn_y, 154, btn_h), "Clear", false, BtnAction::BuilderPromptClear);
+        self.draw_button(canvas, Rect::new(w - 464, btn_y, 174, btn_h), "Cancel", false, BtnAction::BuilderPromptCancel);
+        self.draw_button(canvas, Rect::new(w - 274, btn_y, 246, btn_h), "Send", true, BtnAction::BuilderPromptSend);
+
+        let write_rect = Rect::new(0, pad_y + 6 + header_h + 3, w, pad_h - header_h - 9);
+        self.builder_prompt_rect = write_rect;
+        canvas.fill_rect(write_rect, WHITE);
+
+        // Crisp ruled lines inside the handwriting prompt pad
+        let mut ly = write_rect.y + 92;
+        while ly < write_rect.y + write_rect.h - 28 {
+            canvas.fill_rect(Rect::new(48, ly, w - 96, 2), RULE_GRAY);
+            ly += 86;
+        }
+        if self.builder_prompt_strokes.is_empty() && self.active_builder_prompt_stroke.is_none() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                write_rect.y + 52,
+                "Write with your pen here (e.g. 'Add 5-day Dalton forecast & Bloomberg stock sparklines')…",
+                25.0,
+                false,
+                MID_GRAY,
+                Some(w - 120),
+            );
+        }
+        for s in &self.builder_prompt_strokes {
+            draw_stroke_on(canvas, write_rect, s, None);
+        }
+        if let Some(ref s) = self.active_builder_prompt_stroke {
+            draw_stroke_on(canvas, write_rect, s, None);
+        }
     }
 
     fn paint_builder_canvas(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
@@ -2702,6 +2792,16 @@ impl App {
                     self.handle_tap(x, y, display);
                     return;
                 }
+                if self.screen == Screen::Builder && self.builder_prompt_pad_open {
+                    if self.buttons.iter().any(|b| b.rect.contains(x, y)) {
+                        self.handle_tap(x, y, display);
+                        return;
+                    }
+                    if self.builder_prompt_rect.contains(x, y) {
+                        self.on_prompt_pad_pen_down(x, y, pressure, tool, display);
+                    }
+                    return;
+                }
                 // On Sheets, allow pen to draw markups directly on the grid (finger taps select cells!)
                 let on_button = if matches!(self.screen, Screen::Sheets) {
                     !self.canvas_rect.contains(x, y)
@@ -2721,6 +2821,12 @@ impl App {
                 self.on_pen_down(x, y, pressure, tool, display);
             }
             InputEvent::PenMove { x, y, pressure, tool } => {
+                if self.screen == Screen::Builder && self.builder_prompt_pad_open {
+                    if self.builder_prompt_rect.contains(x, y) {
+                        self.on_prompt_pad_pen_move(x, y, pressure, tool, display);
+                    }
+                    return;
+                }
                 if !self.host_dropdown_open
                     && matches!(
                         self.screen,
@@ -2732,12 +2838,87 @@ impl App {
                 }
             }
             InputEvent::PenUp => {
+                if self.screen == Screen::Builder && self.builder_prompt_pad_open {
+                    self.flush_pending_pen(display);
+                    if let Some(s) = self.active_builder_prompt_stroke.take() {
+                        self.builder_prompt_strokes.push(s);
+                    }
+                    return;
+                }
                 self.on_pen_up(display);
             }
             InputEvent::PowerButton => {
                 self.enter_sleep(display);
             }
         }
+    }
+
+    fn on_prompt_pad_pen_down(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
+        let pr = self.builder_prompt_rect;
+        let cx = sx - pr.x;
+        let cy = sy - pr.y;
+        if matches!(tool, PenTool::Eraser) {
+            let r2 = 34 * 34;
+            let before = self.builder_prompt_strokes.len();
+            self.builder_prompt_strokes.retain(|s| {
+                !s.points.iter().any(|&(px, py, _)| (px - cx).pow(2) + (py - cy).pow(2) <= r2)
+            });
+            if self.builder_prompt_strokes.len() != before {
+                self.render(display, Waveform::Gl16);
+            }
+            return;
+        }
+        let st = (5.0 + 6.5 * pressure).round() as i32;
+        let was_empty = self.builder_prompt_strokes.is_empty();
+        self.active_builder_prompt_stroke = Some(Stroke {
+            points: vec![(cx, cy, st.max(4))],
+            color: BLACK,
+        });
+        if was_empty {
+            let hint_strip = Rect::new(pr.x + 80, pr.y + 18, pr.w - 160, 68);
+            display.canvas.fill_rect(hint_strip, WHITE);
+            display.flush(hint_strip, Waveform::Du);
+        }
+        display.canvas.fill_circle(sx, sy, (st / 2).max(2), BLACK);
+        let pad = st + 6;
+        display.flush(Rect::new(sx - pad, sy - pad, pad * 2, pad * 2), Waveform::A2);
+    }
+
+    fn on_prompt_pad_pen_move(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
+        if matches!(tool, PenTool::Eraser) {
+            self.on_prompt_pad_pen_down(sx, sy, pressure, tool, display);
+            return;
+        }
+        let pr = self.builder_prompt_rect;
+        let cx = sx - pr.x;
+        let cy = sy - pr.y;
+        let Some(ref mut stroke) = self.active_builder_prompt_stroke else { return };
+        let Some(&(lx, ly, _)) = stroke.points.last() else { return };
+        let x0 = pr.x + lx;
+        let y0 = pr.y + ly;
+        if (sx - x0).abs() < 2 && (sy - y0).abs() < 2 {
+            return;
+        }
+        let st = (5.0 + 6.5 * pressure).round() as i32;
+        stroke.points.push((cx, cy, st.max(4)));
+        display.canvas.draw_thick_line(x0, y0, sx, sy, st.max(4), BLACK);
+        let pad = st + 6;
+        let dirty = Rect::new(
+            x0.min(sx) - pad,
+            y0.min(sy) - pad,
+            (x0.max(sx) - x0.min(sx)) + pad * 2,
+            (y0.max(sy) - y0.min(sy)) + pad * 2,
+        );
+        self.pending_pen_dirty = Some(match self.pending_pen_dirty {
+            Some(prev) => {
+                let x1 = prev.x.min(dirty.x);
+                let y1 = prev.y.min(dirty.y);
+                let x2 = (prev.x + prev.w).max(dirty.x + dirty.w);
+                let y2 = (prev.y + prev.h).max(dirty.y + dirty.h);
+                Rect::new(x1, y1, x2 - x1, y2 - y1)
+            }
+            None => dirty,
+        });
     }
 
     fn active_canvas_view(&self) -> CanvasView {
@@ -3279,6 +3460,12 @@ impl App {
             BtnAction::BuilderOpenCode => self.open_builder_code(display),
             BtnAction::BuilderDeployCurrent => self.deploy_builder_current(display),
             BtnAction::BuilderPrompt => {
+                // Pen-first: open the slide-up Handwritten Prompt Pad (with 1-tap Type (KB) fallback inside!)
+                self.builder_prompt_pad_open = true;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::BuilderPromptKeyboard => {
+                self.builder_prompt_pad_open = false;
                 let (title, placeholder, submit) = if self.live_image.is_some() {
                     (
                         "Edit Artifact with Hermes",
@@ -3297,6 +3484,43 @@ impl App {
                     KeyboardTarget::BuilderPrompt,
                 ));
                 self.render(display, Waveform::Du);
+            }
+            BtnAction::BuilderPromptUndo => {
+                if self.builder_prompt_strokes.pop().is_some() {
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::BuilderPromptClear => {
+                self.builder_prompt_strokes.clear();
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::BuilderPromptCancel => {
+                self.builder_prompt_pad_open = false;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::BuilderPromptSend => {
+                if self.builder_prompt_strokes.is_empty() {
+                    self.set_toast("Write a prompt with your pen first, or tap Type (KB).");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                match export_cropped_strokes_png(&self.builder_prompt_strokes) {
+                    Ok(bytes) => {
+                        self.builder_prompt_pad_open = false;
+                        self.builder_prompt_strokes.clear();
+                        self.render(display, Waveform::Gl16);
+                        self.submit_builder_request(
+                            Some("Read my handwritten prompt instructions in the attached image and build or update the Builder HTML page with high-craft editorial e-ink design and live looked-up data."),
+                            Some(&bytes),
+                            false,
+                            display,
+                        );
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("Prompt export failed: {e}"));
+                        self.render(display, Waveform::Du);
+                    }
+                }
             }
             BtnAction::BuilderApply => self.send_builder_ink(display),
             BtnAction::BuilderOpenPages => self.open_builder_pages(display),

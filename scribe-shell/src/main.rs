@@ -238,7 +238,21 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("14_sheets.png"))?;
 
-    println!("Rendered 14 simulator screenshots into {}", dir.display());
+    // 15. Builder with slide-up Handwritten Prompt Pad open
+    app.screen = Screen::Builder;
+    app.builder_prompt_pad_open = true;
+    app.builder_prompt_strokes.push(Stroke {
+        color: BLACK,
+        points: vec![
+            (180, 140, 7), (260, 105, 8), (340, 145, 7), (430, 110, 8),
+            (540, 142, 7), (650, 118, 8), (780, 138, 7),
+        ],
+    });
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("15_builder_handwrite_prompt.png"))?;
+    app.builder_prompt_pad_open = false;
+
+    println!("Rendered 15 simulator screenshots into {}", dir.display());
     Ok(())
 }
 

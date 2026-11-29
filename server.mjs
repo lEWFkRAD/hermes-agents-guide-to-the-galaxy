@@ -671,6 +671,16 @@ async function verifyKindleAdapterIdentity() {
 }
 
 const KINDLE_CHANNEL_MAX_CHARS = 8000;
+const BUILDER_DESIGN_SYSTEM_PROMPT = [
+  "[Kindle Scribe High-Craft Editorial HTML Builder]",
+  "You are designing a museum-grade, publication-quality 300-PPI e-ink page (3:4 portrait aspect ratio, ~930x1240 logical px) — NEVER produce low-effort plain boxes or half-empty wireframes.",
+  "Design & craft requirements:",
+  "1. FILL THE PAGE WITH PURPOSE: Use a balanced multi-band editorial grid (masthead/header with date & location, primary hero/metric row, structured multi-column data panels, and a generous lined ink-capture zone at the bottom so there is no dead whitespace).",
+  "2. RICH VISUAL ELEMENTS (PURE INLINE SVG + CSS): Include crisp monochrome inline SVGs where relevant — weather icons (sun/cloud/rain/storm), 5-day or hourly forecast strip, stock mini-sparkline SVGs with ▲/▼ delta badges and day-range bars, checkable ☐ task rows with ruled write-in lines, hairline & double borders, tabular-nums for all numbers, and classical serif + tracked uppercase sans-serif typography.",
+  "3. REAL DATA FIRST: Always use your real tools (web search, terminal, files, APIs) to fetch real live data (current temp + conditions + hourly/multi-day forecast + precip/wind, live stock prices + daily % change + range + context, real news/tasks) BEFORE writing HTML. Never leave lazy '(empty)' text — turn open slots like Grocery List or Work for the Week into crisp printable write-in checklists with square ☐ boxes and ruled lines ready for a stylus.",
+  "4. E-INK EXCELLENCE: Pure high-contrast monochrome/grayscale palette (#ffffff canvas, #f3f3f3 subtle tint, #111111 sharp ink, #444444 secondary text, crisp 1.5px-2.5px black rules). Avoid muddy beige backgrounds or low-contrast gray-on-gray.",
+  "5. Return the COMPLETE standalone HTML document inside a single ```html ... ``` code block (no truncation)."
+].join("\n");
 const KINDLE_ENVIRONMENT_BLOCK = [
     "[Kindle Scribe environment]",
     "You are Hermes, the same agent and personality used in the user's other channels.",
@@ -1321,9 +1331,9 @@ async function handleSend(req, res) {
           && !curSnap.page.title.toLowerCase().includes("blank page")
           && String(curSnap.html || "").trim().length > 80;
         const existingBlock = hasExistingHtml
-          ? `\n\n[Current Builder HTML (${curSnap.page.title})]\n${String(curSnap.html).slice(0, 6500)}\n[/Current Builder HTML]`
+          ? `\n\n[Current Builder HTML (${curSnap.page.title})]\n${String(curSnap.html).slice(0, 8000)}\n[/Current Builder HTML]`
           : "";
-        promptText = `[Kindle Scribe HTML Builder]\n${promptText}${existingBlock}\nUse your real tools (web search, terminal, files, etc.) to look up any requested live data (weather, stocks, news, schedules, etc.) BEFORE building the HTML — never leave placeholders when you can fetch real data. Return the complete standalone e-ink-friendly HTML document inside a single \`\`\`html ... \`\`\` code block.`;
+        promptText = `${BUILDER_DESIGN_SYSTEM_PROMPT}\n\nUser request / handwritten instructions:\n${promptText}${existingBlock}`;
       } else if (isMeetingReq) {
         promptText = `[Kindle Scribe Meeting Mode]\n${promptText}\nTurn these handwritten meeting notes into: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a concise Ready-to-Send Follow-Up Email Draft.`;
       }
@@ -1343,7 +1353,7 @@ async function handleSend(req, res) {
           history: session.messages.slice(-8),
           mode: hasInk ? "vision" : "text",
           intent: body.intent || "",
-          maxTokens: isBuilderReq ? 4096 : 900
+          maxTokens: isBuilderReq ? 8192 : 1200
         });
         let replyText = (directRes.text || "").trim();
         if (!replyText) {
@@ -1570,8 +1580,8 @@ async function handleSend(req, res) {
       let result;
       // Only treat non-redline Live Page / Builder requests as HTML build/update actions
       const isBuilderChannelReq = body.intent === "build" || (isLivePageSource && !liveInkClaimId && body.intent !== "redline");
-      if (isBuilderChannelReq && noteText.trim() && !noteText.includes("[Kindle Scribe HTML Builder]")) {
-        noteText = `[Kindle Scribe HTML Builder]\n${noteText}\nPublish the resulting e-ink-friendly HTML page to the Live Page, OR include the complete standalone HTML document inside a \`\`\`html ... \`\`\` code block so the Kindle Builder displays it immediately.`;
+      if (isBuilderChannelReq && noteText.trim() && !noteText.includes("[Kindle Scribe High-Craft")) {
+        noteText = `${BUILDER_DESIGN_SYSTEM_PROMPT}\n\n${noteText}\nPublish the resulting high-craft e-ink HTML page to the Live Page, OR return it inside a single \`\`\`html ... \`\`\` code block.`;
       }
 
       // Snapshot every Kindle request, including older notebook clients. Tools
