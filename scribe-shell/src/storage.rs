@@ -16,7 +16,7 @@ pub struct PaperReply {
     pub text: String,
     pub start_y: i32,
     #[serde(default)]
-    pub scroll: usize,
+    pub host: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,22 +83,32 @@ impl LocalStore {
             .unwrap_or_default()
     }
 
-    pub fn save_paper_reply(&self, reply: Option<&PaperReply>) {
-        let path = self.drafts_dir().join("paper_reply.json");
-        if let Some(r) = reply {
-            if let Ok(raw) = serde_json::to_string(r) {
-                let _ = fs::write(path, raw);
-            }
-        } else {
+    pub fn save_paper_replies(&self, replies: &[PaperReply]) {
+        let path = self.drafts_dir().join("paper_replies.json");
+        let legacy = self.drafts_dir().join("paper_reply.json");
+        let _ = fs::remove_file(legacy);
+        if replies.is_empty() {
             let _ = fs::remove_file(path);
+        } else if let Ok(raw) = serde_json::to_string(replies) {
+            let _ = fs::write(path, raw);
         }
     }
 
-    pub fn load_paper_reply(&self) -> Option<PaperReply> {
-        let path = self.drafts_dir().join("paper_reply.json");
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<PaperReply>(&s).ok())
+    pub fn load_paper_replies(&self) -> Vec<PaperReply> {
+        let path = self.drafts_dir().join("paper_replies.json");
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<PaperReply>>(&raw) {
+                return list;
+            }
+        }
+        // Gracefully migrate legacy single paper_reply.json if present
+        let legacy = self.drafts_dir().join("paper_reply.json");
+        if let Ok(raw) = fs::read_to_string(&legacy) {
+            if let Ok(one) = serde_json::from_str::<PaperReply>(&raw) {
+                return vec![one];
+            }
+        }
+        Vec::new()
     }
 
     // ---- Cached Live HTML Page & Art Studio image -------------------------

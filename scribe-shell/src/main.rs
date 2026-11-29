@@ -34,19 +34,30 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("01_home.png"))?;
 
-    // 2. Paper screen with sample handwritten stroke + inline cursive Hermes reply on the ruled lines
+    // 2. Paper screen with two stacked handwritten exchanges (old reply stays intact!)
     app.screen = Screen::Paper;
     app.paper_strokes.push(Stroke {
         color: BLACK,
         points: vec![
-            (220, 260, 5), (270, 220, 6), (320, 265, 5), (380, 225, 6),
-            (450, 255, 5), (520, 240, 5), (600, 250, 5),
+            (220, 260, 7), (270, 220, 8), (320, 265, 7), (380, 225, 8),
+            (450, 255, 7), (520, 240, 7), (600, 250, 7),
         ],
     });
-    app.paper_reply = Some(storage::PaperReply {
-        text: "Hi Jeff — I'm right here on the page with you. Sketch a quick idea below or switch to Onyx-Hermes anytime from the top bar.".to_string(),
-        start_y: 420,
-        scroll: 0,
+    app.paper_replies.push(storage::PaperReply {
+        text: "Hi Jeff — I'm right here on the page with you. Onyx Linux tools are enabled too.".to_string(),
+        start_y: 360,
+        host: "Shatner".to_string(),
+    });
+    app.paper_strokes.push(Stroke {
+        color: BLACK,
+        points: vec![
+            (220, 700, 7), (310, 665, 8), (410, 705, 7), (520, 675, 8), (640, 695, 7),
+        ],
+    });
+    app.paper_replies.push(storage::PaperReply {
+        text: "Got it — previous replies stay right above as we keep writing down the sheet!".to_string(),
+        start_y: 790,
+        host: "Shatner".to_string(),
     });
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("02_paper.png"))?;

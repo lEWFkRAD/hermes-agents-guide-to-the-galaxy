@@ -144,7 +144,6 @@ enum BtnAction {
     PaperChat,
     PaperType,
     PaperSend,
-    PaperReplyMore,
     PaperReplyExpand,
     // Builder (dedicated HTML studio)
     BuilderNewPage,
@@ -227,10 +226,10 @@ pub struct App {
     // Offline outbox
     pub outbox_items: Vec<OutboxItem>,
 
-    // Paper (pure writing & inline handwritten Hermes replies)
+    // Paper (pure writing & persistent stacked cursive Hermes replies)
     pub paper_strokes: Vec<Stroke>,
     pub paper_sent_count: usize,
-    pub paper_reply: Option<PaperReply>,
+    pub paper_replies: Vec<PaperReply>,
     pub paper_view: CanvasView,
     active_paper_stroke: Option<Stroke>,
     pending_pen_dirty: Option<Rect>,
@@ -279,7 +278,7 @@ impl App {
             .to_path_buf();
         let store = LocalStore::new(store_root);
         let paper_strokes = store.load_strokes("paper");
-        let paper_reply = store.load_paper_reply();
+        let paper_replies = store.load_paper_replies();
         let builder_strokes = store.load_strokes("builder");
         let art_strokes = store.load_strokes("art");
         let (live_title, live_revision, live_image) = store.load_cached_live();
@@ -305,9 +304,9 @@ impl App {
             sleeping: false,
             saved_frontlight: (0, 0),
             outbox_items,
-            paper_sent_count: if paper_reply.is_some() { paper_strokes.len() } else { 0 },
+            paper_sent_count: if !paper_replies.is_empty() { paper_strokes.len() } else { 0 },
             paper_strokes,
-            paper_reply,
+            paper_replies,
             paper_view: CanvasView::default(),
             active_paper_stroke: None,
             pending_pen_dirty: None,
@@ -358,7 +357,7 @@ impl App {
             "outbox_count": self.outbox_items.len(),
             "frontlight_pct": frontlight_percent(),
             "paper_strokes": self.paper_strokes.len(),
-            "has_paper_reply": self.paper_reply.is_some(),
+            "paper_replies": self.paper_replies.len(),
             "builder_strokes": self.builder_strokes.len(),
             "builder_pages": self.builder_pages.len(),
             "art_strokes": self.art_strokes.len(),
@@ -791,7 +790,7 @@ impl App {
         self.canvas_rect = crect;
         let view = self.paper_view;
         self.paint_paper_canvas(canvas, crect, view);
-        self.draw_paper_inline_reply(canvas, crect);
+        self.draw_paper_inline_replies(canvas, crect);
         self.draw_zoom_pill(canvas, crect, view);
     }
 
@@ -823,7 +822,7 @@ impl App {
                 }
             }
         }
-        if self.paper_strokes.is_empty() && self.active_paper_stroke.is_none() && self.paper_reply.is_none() {
+        if self.paper_strokes.is_empty() && self.active_paper_stroke.is_none() && self.paper_replies.is_empty() {
             self.fonts.draw_centered(
                 canvas,
                 crect.x + crect.w / 2,
@@ -843,72 +842,87 @@ impl App {
         }
     }
 
-    /// Renders Hermes's reply right onto the ruled paper in cursive fountain-pen handwriting,
-    /// positioned cleanly in world coordinates below your strokes so it pans & zooms with the page.
-    fn draw_paper_inline_reply(&mut self, canvas: &mut Canvas, crect: Rect) {
-        let Some(ref reply) = self.paper_reply.clone() else {
-            return;
-        };
-        if reply.text.trim().is_empty() {
-            return;
-        }
-        let view = self.paper_view;
+    fn reply_snapped_start_y(desired_wy: i32) -> i32 {
         let line_step = 84;
         let first_rule_wy = 110;
-        let desired_wy = reply.start_y.max(first_rule_wy);
-        let offset_rules = ((desired_wy - first_rule_wy).max(0) + line_step - 1) / line_step;
-        let mut rule_wy = first_rule_wy + offset_rules * line_step;
+        let desired = desired_wy.max(first_rule_wy);
+        let offset_rules = ((desired - first_rule_wy).max(0) + line_step - 1) / line_step;
+        first_rule_wy + offset_rules * line_step
+    }
 
+    fn reply_bottom_world_y(&self, reply: &PaperReply, crect: Rect) -> i32 {
+        let line_step = 84;
+        let start_rule = Self::reply_snapped_start_y(reply.start_y);
+        let text_w_world = (crect.w - 152).max(200);
+        let wrapped = self.fonts.wrap_script_lines(&reply.text, 48.0, text_w_world);
+        // 1 line for "— Hermes" signature + wrapped lines
+        start_rule + (1 + wrapped.len().max(1) as i32) * line_step
+    }
+
+    /// Renders ALL stacked Hermes replies onto the ruled paper in cursive fountain-pen handwriting,
+    /// keeping every previous answer intact as you converse down the page.
+    fn draw_paper_inline_replies(&mut self, canvas: &mut Canvas, crect: Rect) {
+        if self.paper_replies.is_empty() {
+            return;
+        }
+        let replies = self.paper_replies.clone();
+        let view = self.paper_view;
+        let line_step = 84;
         let font_sz = (48.0 * view.zoom).clamp(24.0, 96.0);
         let sig_sz = (38.0 * view.zoom).clamp(20.0, 76.0);
-        let text_w_world = crect.w - 152;
-        let wrapped = self.fonts.wrap_script_lines(&reply.text, 48.0, text_w_world);
-
-        // Subtle handwritten signature on the first line ("— Hermes")
-        let (sig_sx, sig_sy) = view.world_to_screen(crect, 72, rule_wy - 54);
-        if sig_sy >= crect.y - 10 && sig_sy < crect.y + crect.h - 40 {
-            let sig_label = format!("— Hermes ({})", self.cfg.active_host_label());
-            self.fonts.draw_script_text(
-                canvas,
-                sig_sx,
-                sig_sy,
-                &sig_label,
-                sig_sz,
-                DARK_GRAY,
-                Some((crect.w - sig_sx - 32).max(120)),
-            );
-        }
-        rule_wy += line_step;
-
+        let text_w_world = (crect.w - 152).max(200);
         let ink_color: u8 = 0x26;
-        let scroll = reply.scroll.min(wrapped.len().saturating_sub(1));
-        for (i, line) in wrapped.iter().skip(scroll).enumerate() {
-            let wy = rule_wy + i as i32 * line_step;
-            let (sx, sy) = view.world_to_screen(crect, 76, wy - 58);
-            if sy < crect.y - 16 {
+
+        for reply in &replies {
+            if reply.text.trim().is_empty() {
                 continue;
             }
-            if sy > crect.y + crect.h - 108 {
-                break;
+            let mut rule_wy = Self::reply_snapped_start_y(reply.start_y);
+            let wrapped = self.fonts.wrap_script_lines(&reply.text, 48.0, text_w_world);
+
+            let (sig_sx, sig_sy) = view.world_to_screen(crect, 72, rule_wy - 54);
+            if sig_sy >= crect.y - 10 && sig_sy < crect.y + crect.h - 40 {
+                let host = if reply.host.is_empty() {
+                    self.cfg.active_host_label()
+                } else {
+                    reply.host.as_str()
+                };
+                let sig_label = format!("— Hermes ({host})");
+                self.fonts.draw_script_text(
+                    canvas,
+                    sig_sx,
+                    sig_sy,
+                    &sig_label,
+                    sig_sz,
+                    DARK_GRAY,
+                    Some((crect.w - sig_sx - 32).max(120)),
+                );
             }
-            self.fonts.draw_script_text(
-                canvas,
-                sx,
-                sy,
-                line,
-                font_sz,
-                ink_color,
-                Some((crect.w - sx - 32).max(120)),
-            );
+            rule_wy += line_step;
+
+            for (i, line) in wrapped.iter().enumerate() {
+                let wy = rule_wy + i as i32 * line_step;
+                let (sx, sy) = view.world_to_screen(crect, 76, wy - 58);
+                if sy < crect.y - 16 {
+                    continue;
+                }
+                if sy > crect.y + crect.h - 104 {
+                    break;
+                }
+                self.fonts.draw_script_text(
+                    canvas,
+                    sx,
+                    sy,
+                    line,
+                    font_sz,
+                    ink_color,
+                    Some((crect.w - sx - 32).max(120)),
+                );
+            }
         }
 
-        // Subtle bottom-right controls ("More v" if long, "Full" to expand)
+        // Subtle bottom-right "Full" pill to open the complete scrollable thread view
         let btn_y = crect.y + crect.h - 92;
-        if wrapped.len() > 6 {
-            let more_lbl = if scroll + 4 < wrapped.len() { "More v" } else { "Top ^" };
-            let mr = Rect::new(crect.w - 392, btn_y, 168, 68);
-            self.draw_button(canvas, mr, more_lbl, false, BtnAction::PaperReplyMore);
-        }
         let fr = Rect::new(crect.w - 206, btn_y, 164, 68);
         self.draw_button(canvas, fr, "Full", false, BtnAction::PaperReplyExpand);
     }
@@ -1709,7 +1723,7 @@ impl App {
 
         let stroke = Stroke { points: vec![(cx, cy, world_thickness)], color };
         let was_empty = match self.screen {
-            Screen::Paper => self.paper_strokes.is_empty() && self.paper_reply.is_none(),
+            Screen::Paper => self.paper_strokes.is_empty() && self.paper_replies.is_empty(),
             Screen::Builder => self.builder_strokes.is_empty() && self.live_image.is_none(),
             Screen::Art => self.art_strokes.is_empty() && self.art_image.is_none(),
             _ => false,
@@ -2013,9 +2027,9 @@ impl App {
             BtnAction::PaperClear => {
                 self.paper_strokes.clear();
                 self.paper_sent_count = 0;
-                self.paper_reply = None;
+                self.paper_replies.clear();
                 self.store.save_strokes("paper", &self.paper_strokes);
-                self.store.save_paper_reply(None);
+                self.store.save_paper_replies(&self.paper_replies);
                 self.render(display, Waveform::Gl16);
             }
             BtnAction::PaperChat => {
@@ -2039,23 +2053,23 @@ impl App {
                 self.render(display, Waveform::Du);
             }
             BtnAction::PaperSend => self.send_paper_ink(display),
-            BtnAction::PaperReplyMore => {
-                if let Some(ref mut rep) = self.paper_reply {
-                    let wrapped = self.fonts.wrap_script_lines(&rep.text, 48.0, self.canvas_rect.w - 152);
-                    if rep.scroll + 4 < wrapped.len() {
-                        rep.scroll += 4;
-                    } else {
-                        rep.scroll = 0;
-                    }
-                    let copy = rep.clone();
-                    self.store.save_paper_reply(Some(&copy));
-                    self.render(display, Waveform::Gl16);
-                }
-            }
             BtnAction::PaperReplyExpand => {
-                if let Some(ref rep) = self.paper_reply {
+                if !self.paper_replies.is_empty() {
+                    let stitched = self
+                        .paper_replies
+                        .iter()
+                        .map(|r| {
+                            let h = if r.host.is_empty() {
+                                self.cfg.active_host_label()
+                            } else {
+                                r.host.as_str()
+                            };
+                            format!("HERMES ({h}):\n{}", r.text)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n────────────────────────\n\n");
                     self.viewer_title = format!("Hermes ({})", self.cfg.active_host_label());
-                    self.viewer_text = rep.text.clone();
+                    self.viewer_text = stitched;
                     self.viewer_scroll = 0;
                     self.viewer_session_id = self.cfg.active_notebook_session().to_string();
                     self.reply_page_updated = false;
@@ -2501,11 +2515,11 @@ impl App {
         self.save_cfg();
         self.paper_strokes.clear();
         self.paper_sent_count = 0;
-        self.paper_reply = None;
+        self.paper_replies.clear();
         self.paper_view.reset();
         self.drafts_dirty_at = None;
         self.store.save_strokes("paper", &self.paper_strokes);
-        self.store.save_paper_reply(None);
+        self.store.save_paper_replies(&self.paper_replies);
         self.screen = Screen::Paper;
         self.render(display, Waveform::Gl16);
     }
@@ -2573,8 +2587,9 @@ impl App {
                 if from_ink {
                     self.paper_sent_count = self.paper_strokes.len();
                 }
-                // Place Hermes's cursive handwritten response cleanly below the user's strokes
-                // (never clearing or covering the user's handwriting!).
+                // Append Hermes's cursive reply cleanly below BOTH all user strokes AND all previous replies
+                // so earlier answers NEVER disappear as the conversation continues down the page!
+                let crect = self.canvas_rect;
                 let max_stroke_y = self
                     .paper_strokes
                     .iter()
@@ -2582,14 +2597,31 @@ impl App {
                     .map(|&(_, y, _)| y)
                     .max()
                     .unwrap_or(110);
-                let reply_start_y = (max_stroke_y + 110).max(260);
+                let max_reply_y = self
+                    .paper_replies
+                    .iter()
+                    .map(|r| self.reply_bottom_world_y(r, crect))
+                    .max()
+                    .unwrap_or(110);
+                let reply_start_y = max_stroke_y.max(max_reply_y) + 84;
+                let cleaned = clean_reply_for_paper(&reply.text);
                 let inline = PaperReply {
-                    text: reply.text.trim().to_string(),
+                    text: cleaned,
                     start_y: reply_start_y,
-                    scroll: 0,
+                    host: self.cfg.active_host_label().to_string(),
                 };
-                self.store.save_paper_reply(Some(&inline));
-                self.paper_reply = Some(inline);
+                let new_bottom_y = self.reply_bottom_world_y(&inline, crect);
+                self.paper_replies.push(inline);
+                self.store.save_paper_replies(&self.paper_replies);
+
+                // Smoothly auto-pan down if the new reply extends past the visible bottom of the page
+                let vis_h_world = crect.h as f32 / self.paper_view.zoom;
+                let vis_bottom = self.paper_view.pan_y + vis_h_world - 130.0;
+                if new_bottom_y as f32 > vis_bottom {
+                    let target_pan = (reply_start_y as f32 - vis_h_world * 0.35).max(0.0);
+                    self.paper_view.pan_y = target_pan.clamp(0.0, 9000.0);
+                }
+
                 self.screen = Screen::Paper;
                 self.render(display, Waveform::Gl16);
             }
@@ -3217,6 +3249,31 @@ impl App {
         self.set_toast(format!("Synced all {synced} queued item(s) to Hermes!"));
         self.render(display, Waveform::Gc16Full);
     }
+}
+
+/// Strips leading markdown `> ... Reasoning:` blockquote preambles so only Hermes's
+/// actual answer gets written onto the ruled paper in cursive ink.
+fn clean_reply_for_paper(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('>') && trimmed.contains("Reasoning:") {
+        let mut out = Vec::new();
+        let mut in_quote = true;
+        for line in trimmed.lines() {
+            let l = line.trim_start();
+            if in_quote {
+                if l.starts_with('>') || l.is_empty() {
+                    continue;
+                }
+                in_quote = false;
+            }
+            out.push(line);
+        }
+        let joined = out.join("\n").trim().to_string();
+        if !joined.is_empty() {
+            return joined;
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Tight-crops strokes to their bounding box (+ margin) and downscales cleanly if wide,
