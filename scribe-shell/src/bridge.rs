@@ -122,10 +122,10 @@ impl BridgeClient {
         if cfg.air_gap {
             return Err("Air-Gap mode is enabled".to_string());
         }
-        let primary = cfg.bridge_url.trim().trim_end_matches('/').to_string();
-        let lan = cfg.lan_url.trim().trim_end_matches('/').to_string();
+        let primary = cfg.effective_primary_url().trim().trim_end_matches('/').to_string();
+        let lan = cfg.effective_lan_url().trim().trim_end_matches('/').to_string();
         if primary.is_empty() && lan.is_empty() {
-            return Err("Bridge URL not configured".to_string());
+            return Err(format!("{} Bridge URL not configured", cfg.active_host_label()));
         }
         if let Some(ref cached) = self.active_base {
             if cached == &primary || cached == &lan {
@@ -137,8 +137,8 @@ impl BridgeClient {
                 continue;
             }
             let url = format!("{candidate}/api/config");
-            let hdrs = [("x-diary-remote-key", cfg.remote_key.as_str())];
-            if let Ok(resp) = http::request("GET", &url, &hdrs, None, 3) {
+            let hdrs = [("x-diary-remote-key", cfg.effective_remote_key())];
+            if let Ok(resp) = http::request("GET", &url, &hdrs, None, 2) {
                 if resp.status > 0 {
                     self.active_base = Some(candidate.clone());
                     return Ok(candidate.clone());
@@ -152,8 +152,8 @@ impl BridgeClient {
         self.active_base = None;
         let base = self.resolve_base(cfg)?;
         let url = format!("{base}/api/config");
-        let hdrs = [("x-diary-remote-key", cfg.remote_key.as_str())];
-        let resp = http::request("GET", &url, &hdrs, None, 4)?;
+        let hdrs = [("x-diary-remote-key", cfg.effective_remote_key())];
+        let resp = http::request("GET", &url, &hdrs, None, 3)?;
         if resp.status == 200 {
             Ok(base)
         } else {
@@ -174,7 +174,7 @@ impl BridgeClient {
         let body_bytes = payload.map(|v| v.to_string().into_bytes());
         let mut hdrs = vec![
             ("accept", "application/json"),
-            ("x-diary-remote-key", cfg.remote_key.as_str()),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
         ];
         if body_bytes.is_some() {
             hdrs.push(("content-type", "application/json"));
@@ -200,7 +200,7 @@ impl BridgeClient {
         let url = format!("{base}/api/live-page/render.png?w={w}&h={h}");
         let hdrs = [
             ("accept", "image/png"),
-            ("x-diary-remote-key", cfg.remote_key.as_str()),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
         ];
         let resp = http::request("GET", &url, &hdrs, None, 30)?;
         if resp.status != 200 || resp.body.is_empty() {
@@ -348,7 +348,7 @@ impl BridgeClient {
         let url = format!("{base}{path}");
         let hdrs = [
             ("accept", "image/*"),
-            ("x-diary-remote-key", cfg.remote_key.as_str()),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
         ];
         let resp = http::request("GET", &url, &hdrs, None, 30)?;
         if resp.status != 200 || resp.body.is_empty() {
@@ -376,8 +376,9 @@ impl BridgeClient {
         strokes_png: Option<&[u8]>,
     ) -> Result<ArtSendResp, String> {
         let mut body = json!({ "mode": mode });
-        if !cfg.art_session_id.is_empty() {
-            body["sessionId"] = json!(cfg.art_session_id);
+        let art_sid = cfg.active_art_session();
+        if !art_sid.is_empty() {
+            body["sessionId"] = json!(art_sid);
         }
         if !prompt.trim().is_empty() {
             body["prompt"] = json!(prompt.trim());

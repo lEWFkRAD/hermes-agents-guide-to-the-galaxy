@@ -12,6 +12,14 @@ pub struct CachedLiveMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperReply {
+    pub text: String,
+    pub start_y: i32,
+    #[serde(default)]
+    pub scroll: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum OutboxKind {
     Paper {
@@ -73,6 +81,24 @@ impl LocalStore {
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<Stroke>>(&s).ok())
             .unwrap_or_default()
+    }
+
+    pub fn save_paper_reply(&self, reply: Option<&PaperReply>) {
+        let path = self.drafts_dir().join("paper_reply.json");
+        if let Some(r) = reply {
+            if let Ok(raw) = serde_json::to_string(r) {
+                let _ = fs::write(path, raw);
+            }
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn load_paper_reply(&self) -> Option<PaperReply> {
+        let path = self.drafts_dir().join("paper_reply.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PaperReply>(&s).ok())
     }
 
     // ---- Cached Live HTML Page & Art Studio image -------------------------

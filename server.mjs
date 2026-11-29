@@ -214,6 +214,8 @@ const visionSessionKey = process.env.DIARY_VISION_SESSION_KEY || "kindle-scribe-
 const ocrCleanupEndpoint = process.env.DIARY_OCR_CLEANUP_ENDPOINT || "http://127.0.0.1:8020/v1/chat/completions";
 const ocrCleanupModel = process.env.DIARY_OCR_CLEANUP_MODEL || "qwen3.6-27b-nvfp4";
 const hermesEndpoint = process.env.HERMES_ENDPOINT || "http://127.0.0.1:8642/v1/chat/completions";
+const useDirectHermesApi = process.env.DIARY_USE_DIRECT_HERMES === "1";
+let visionEndpointDownUntil = 0;
 let hermesToken = "";
 
 // Firm-agent CHANNEL: the "Hermes firm agent" target routes here — to the Kindle
@@ -544,14 +546,14 @@ function chatHeaders(token, sessionKey) {
   };
 }
 
-async function callChat({ endpoint, model, token, text, imageDataUrl, mode, history = [], sessionKey = "kindle-scribe-diary", intent = "" }) {
+async function callChat({ endpoint, model, token, text, imageDataUrl, mode, history = [], sessionKey = "kindle-scribe-diary", intent = "", maxTokens = 900, temperature = 0.35 }) {
   const response = await fetchWithTimeout(endpoint, {
     method: "POST",
     headers: chatHeaders(token, sessionKey),
     body: JSON.stringify({
       model,
-      temperature: 0.35,
-      max_tokens: 900,
+      temperature,
+      max_tokens: maxTokens,
       messages: buildMessages({ text, imageDataUrl, history, intent })
     })
   }, OUTBOUND_TIMEOUTS.chat, "model request");
@@ -1287,6 +1289,61 @@ async function handleSend(req, res) {
       });
     }
 
+    // ---- Direct Hermes API mode (e.g. onyx-hermes on Linux :8642 without Windows channel adapter) --
+    if (target === "hermes" && useDirectHermesApi) {
+      const startedDirect = Date.now();
+      const promptText = body.text || (hasInk
+        ? (isLivePageSource
+          ? "Read the user's handwritten notes/markups in the image and respond concisely."
+          : "Read the user's handwriting in this image and reply naturally and concisely as Hermes.")
+        : "");
+      if (!promptText && !hasInk) {
+        send(res, 400, JSON.stringify({ ok: false, error: "Nothing to send" }));
+        return;
+      }
+      try {
+        const directRes = await callChat({
+          endpoint: hermesEndpoint,
+          model: defaultTextModel,
+          token: hermesToken,
+          sessionKey: `kindle-direct-${session.id}`,
+          text: promptText,
+          imageDataUrl: hasInk ? body.imageDataUrl : "",
+          history: session.messages.slice(-8),
+          mode: hasInk ? "vision" : "text",
+          intent: body.intent || ""
+        });
+        const replyText = (directRes.text || "").trim();
+        if (!replyText) {
+          send(res, 502, JSON.stringify({ ok: false, error: "Hermes returned an empty reply" }));
+          return;
+        }
+        if (!session.title) {
+          session.title = (body.text || "Handwritten note").slice(0, 60);
+        }
+        await commitSession(replyText, body.text || "[handwritten note]");
+        logSend({
+          kind: "send",
+          target: "hermes-direct",
+          sessionId: session.id,
+          imageBytes,
+          responseChars: replyText.length,
+          durationMs: Date.now() - startedDirect
+        });
+        send(res, 200, JSON.stringify({
+          ok: true,
+          text: replyText,
+          sessionId: session.id,
+          title: session.title,
+          pageChanged: false
+        }));
+      } catch (error) {
+        logSend({ kind: "error", target: "hermes-direct", error: error.message });
+        send(res, 502, JSON.stringify({ ok: false, error: error.message }));
+      }
+      return;
+    }
+
     // ---- Firm-agent CHANNEL: route to the real Hermes agent via the adapter --
     if (target === "hermes") {
       const startedCh = Date.now();
@@ -1297,7 +1354,11 @@ async function handleSend(req, res) {
       let ocrAlternatives = [];
       let ocrConfidence = 1;
       if (hasInk) {
+        const skipPrimaryVision = Date.now() < visionEndpointDownUntil && hermesEndpoint && hermesEndpoint !== defaultVisionEndpoint;
         try {
+          if (skipPrimaryVision) {
+            throw new Error("vision circuit open");
+          }
           const vis = await callChat({
             endpoint: defaultVisionEndpoint,
             model: defaultVisionModel,
@@ -1307,8 +1368,11 @@ async function handleSend(req, res) {
               ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
               : "Transcribe the handwriting exactly. Output only the transcription. Preserve proper names; Bearden is a likely firm surname and must not be split into 'Bear den'.",
             imageDataUrl: body.imageDataUrl,
-            mode: "vision"
+            mode: "vision",
+            maxTokens: 256,
+            temperature: 0.1
           });
+          visionEndpointDownUntil = 0;
           const visionOutput = (vis.text || "").trim();
           const quotedTranscription = visionOutput.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
           rawTranscription = (quotedTranscription?.[1] || visionOutput).trim();
@@ -1339,13 +1403,17 @@ async function handleSend(req, res) {
           noteText = (noteText ? noteText + "\n\n" : "") + cleanedTranscription;
           logSend({ kind: "ocr_result", readings, cleanedTranscription, ocrAlternatives, ocrConfidence, imageBytes });
         } catch (error) {
-          logSend({
-            kind: "ocr_error",
-            target: "hermes",
-            endpoint: defaultVisionEndpoint,
-            model: defaultVisionModel,
-            error: error instanceof Error ? error.message : String(error)
-          });
+          const msg = error instanceof Error ? error.message : String(error);
+          if (msg !== "vision circuit open") {
+            visionEndpointDownUntil = Date.now() + 60_000;
+            logSend({
+              kind: "ocr_error",
+              target: "hermes",
+              endpoint: defaultVisionEndpoint,
+              model: defaultVisionModel,
+              error: msg
+            });
+          }
           // Fallback: if dedicated local vision OCR is down (e.g., GPU training),
           // transcribe directly through the Hermes API server (which has cloud fallback).
           if (hermesEndpoint && hermesEndpoint !== defaultVisionEndpoint) {
@@ -1359,7 +1427,9 @@ async function handleSend(req, res) {
                   ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output ONLY the transcription and mark descriptions. Do not answer the note."
                   : "Transcribe the handwriting in this image verbatim. Output ONLY the exact transcribed text with no commentary or reply.",
                 imageDataUrl: body.imageDataUrl,
-                mode: "vision"
+                mode: "vision",
+                maxTokens: 256,
+                temperature: 0.1
               });
               const fbRaw = (fb.text || "").trim();
               const fbQuoted = fbRaw.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
@@ -1752,12 +1822,25 @@ async function handleArtStudioApi(req, res) {
         "[/Kindle Scribe Art Studio]"
       );
 
-      const verifiedOwner = await verifyKindleAdapterIdentity();
-      const result = await callKindleChannel({
-        text: lines.join("\n"),
-        chatId: session.channelThreadId,
-        verifiedOwner
-      });
+      let result;
+      if (useDirectHermesApi) {
+        result = await callChat({
+          endpoint: hermesEndpoint,
+          model: defaultTextModel,
+          token: hermesToken,
+          sessionKey: `kindle-art-${session.id}`,
+          text: lines.join("\n"),
+          imageDataUrl: hasSketch ? body.sketchDataUrl : "",
+          mode: hasSketch ? "vision" : "text"
+        });
+      } else {
+        const verifiedOwner = await verifyKindleAdapterIdentity();
+        result = await callKindleChannel({
+          text: lines.join("\n"),
+          chatId: session.channelThreadId,
+          verifiedOwner
+        });
+      }
 
       const { paths: mediaPaths, cleanText } = extractMediaPaths(result.text || "");
       let imageChanged = false;

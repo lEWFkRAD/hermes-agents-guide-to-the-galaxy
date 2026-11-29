@@ -34,7 +34,7 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("01_home.png"))?;
 
-    // 2. Paper screen with sample handwritten stroke
+    // 2. Paper screen with sample handwritten stroke + inline cursive Hermes reply on the ruled lines
     app.screen = Screen::Paper;
     app.paper_strokes.push(Stroke {
         color: BLACK,
@@ -42,6 +42,11 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
             (220, 260, 5), (270, 220, 6), (320, 265, 5), (380, 225, 6),
             (450, 255, 5), (520, 240, 5), (600, 250, 5),
         ],
+    });
+    app.paper_reply = Some(storage::PaperReply {
+        text: "Hi Jeff — I'm right here on the page with you. Sketch a quick idea below or switch to Onyx-Hermes anytime from the top bar.".to_string(),
+        start_y: 420,
+        scroll: 0,
     });
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("02_paper.png"))?;
@@ -147,13 +152,14 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
 }
 
 fn sync_remote_snapshot(app: &App, display: &Display, shared: &Arc<Mutex<RemoteState>>) {
-    if let Ok(png) = display.canvas.encode_png() {
-        if let Ok(mut s) = shared.lock() {
-            s.last_png = png;
-            s.status_json = app.status_json();
-            s.air_gap = app.cfg.air_gap;
-            s.auth_key = app.cfg.remote_key.clone();
-        }
+    if let Ok(mut s) = shared.lock() {
+        s.width = display.canvas.width;
+        s.height = display.canvas.height;
+        s.last_pixels.clear();
+        s.last_pixels.extend_from_slice(&display.canvas.pixels);
+        s.status_json = app.status_json();
+        s.air_gap = app.cfg.air_gap;
+        s.auth_key = app.cfg.remote_key.clone();
     }
 }
 
@@ -200,7 +206,7 @@ fn main() {
     sync_remote_snapshot(&app, &display, &remote_shared);
 
     loop {
-        let events = input.poll_events(80);
+        let events = input.poll_events(20);
         let mut needs_snapshot = false;
         for ev in events {
             let is_move = matches!(ev, InputEvent::PenMove { .. });
@@ -209,6 +215,7 @@ fn main() {
                 needs_snapshot = true;
             }
         }
+        app.flush_pending_pen(&mut display);
 
         // Drain remote control commands (Tailscale debug/QA)
         let remote_cmds: Vec<RemoteCmd> = remote_shared

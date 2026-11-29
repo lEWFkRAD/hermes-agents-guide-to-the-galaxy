@@ -1,3 +1,4 @@
+use crate::fb::Canvas;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,9 @@ pub enum RemoteCmd {
 }
 
 pub struct RemoteState {
-    pub last_png: Vec<u8>,
+    pub last_pixels: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
     pub status_json: String,
     pub auth_key: String,
     pub air_gap: bool,
@@ -20,7 +23,9 @@ pub struct RemoteState {
 impl RemoteState {
     pub fn new(auth_key: String, air_gap: bool) -> Self {
         Self {
-            last_png: Vec::new(),
+            last_pixels: Vec::new(),
+            width: 0,
+            height: 0,
             status_json: r#"{"ok":true,"screen":"starting"}"#.to_string(),
             auth_key,
             air_gap,
@@ -109,7 +114,17 @@ pub fn spawn_remote_server(port: u16, shared: Arc<Mutex<RemoteState>>) {
                 }
 
                 if method == "GET" && target.starts_with("/screenshot.png") {
-                    let png = shared.lock().map(|s| s.last_png.clone()).unwrap_or_default();
+                    // Encode PNG lazily ONLY on HTTP request (keeps main UI thread 100% lag-free!)
+                    let snap = shared
+                        .lock()
+                        .ok()
+                        .filter(|s| s.width > 0 && s.height > 0 && s.last_pixels.len() == s.width * s.height)
+                        .map(|s| Canvas {
+                            width: s.width,
+                            height: s.height,
+                            pixels: s.last_pixels.clone(),
+                        });
+                    let png = snap.and_then(|c| c.encode_png().ok()).unwrap_or_default();
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         png.len()

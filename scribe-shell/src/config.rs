@@ -11,12 +11,24 @@ pub struct ShellConfig {
     pub lan_url: String,
     #[serde(default)]
     pub remote_key: String,
+    #[serde(default = "default_host")]
+    pub active_host: String,
+    #[serde(default)]
+    pub onyx_bridge_url: String,
+    #[serde(default)]
+    pub onyx_remote_key: String,
     #[serde(default)]
     pub notebook_session_id: String,
     #[serde(default)]
     pub builder_session_id: String,
     #[serde(default)]
     pub art_session_id: String,
+    #[serde(default)]
+    pub onyx_notebook_session_id: String,
+    #[serde(default)]
+    pub onyx_builder_session_id: String,
+    #[serde(default)]
+    pub onyx_art_session_id: String,
     #[serde(default = "default_true")]
     pub ruled_paper: bool,
     #[serde(default = "default_brush")]
@@ -27,6 +39,9 @@ pub struct ShellConfig {
     pub air_gap: bool,
 }
 
+fn default_host() -> String {
+    "shatner".to_string()
+}
 fn default_true() -> bool {
     true
 }
@@ -43,9 +58,15 @@ impl Default for ShellConfig {
             bridge_url: String::new(),
             lan_url: String::new(),
             remote_key: String::new(),
+            active_host: default_host(),
+            onyx_bridge_url: String::new(),
+            onyx_remote_key: String::new(),
             notebook_session_id: String::new(),
             builder_session_id: String::new(),
             art_session_id: String::new(),
+            onyx_notebook_session_id: String::new(),
+            onyx_builder_session_id: String::new(),
+            onyx_art_session_id: String::new(),
             ruled_paper: true,
             art_brush: 1,
             remote_port: 8799,
@@ -55,6 +76,73 @@ impl Default for ShellConfig {
 }
 
 impl ShellConfig {
+    pub fn is_onyx(&self) -> bool {
+        self.active_host.eq_ignore_ascii_case("onyx")
+    }
+
+    pub fn active_host_label(&self) -> &'static str {
+        if self.is_onyx() { "Onyx" } else { "Shatner" }
+    }
+
+    pub fn effective_primary_url(&self) -> &str {
+        if self.is_onyx() {
+            &self.onyx_bridge_url
+        } else {
+            &self.bridge_url
+        }
+    }
+
+    pub fn effective_lan_url(&self) -> &str {
+        if self.is_onyx() {
+            ""
+        } else {
+            &self.lan_url
+        }
+    }
+
+    pub fn effective_remote_key(&self) -> &str {
+        if self.is_onyx() && !self.onyx_remote_key.trim().is_empty() {
+            &self.onyx_remote_key
+        } else {
+            &self.remote_key
+        }
+    }
+
+    pub fn active_notebook_session(&self) -> &str {
+        if self.is_onyx() { &self.onyx_notebook_session_id } else { &self.notebook_session_id }
+    }
+
+    pub fn set_active_notebook_session(&mut self, id: String) {
+        if self.is_onyx() {
+            self.onyx_notebook_session_id = id;
+        } else {
+            self.notebook_session_id = id;
+        }
+    }
+
+    pub fn active_builder_session(&self) -> &str {
+        if self.is_onyx() { &self.onyx_builder_session_id } else { &self.builder_session_id }
+    }
+
+    pub fn set_active_builder_session(&mut self, id: String) {
+        if self.is_onyx() {
+            self.onyx_builder_session_id = id;
+        } else {
+            self.builder_session_id = id;
+        }
+    }
+
+    pub fn active_art_session(&self) -> &str {
+        if self.is_onyx() { &self.onyx_art_session_id } else { &self.art_session_id }
+    }
+
+    pub fn set_active_art_session(&mut self, id: String) {
+        if self.is_onyx() {
+            self.onyx_art_session_id = id;
+        } else {
+            self.art_session_id = id;
+        }
+    }
     pub fn load_or_import(path: &Path) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(cfg) = serde_json::from_str::<ShellConfig>(&raw) {
