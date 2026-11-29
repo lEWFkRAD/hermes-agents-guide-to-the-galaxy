@@ -1362,7 +1362,7 @@ async function handleSend(req, res) {
         }
         let afterPage = await withLiveState(() => livePageStore.metadata());
         let pageChanged = Boolean(beforeRev && afterPage?.revision && beforeRev !== afterPage.revision);
-        if (isBuilderReq && !pageChanged) {
+        if (isBuilderReq) {
           const extracted = extractHtmlFromReply(replyText);
           if (extracted.html) {
             afterPage = await publishLivePage({ html: extracted.html }, { sourceHtml: extracted.html });
@@ -1637,13 +1637,13 @@ async function handleSend(req, res) {
       let pageChanged = !!beforeLiveRevision && !!afterLiveRevision && beforeLiveRevision !== afterLiveRevision;
       // Auto-publish fallback: if Hermes returned standalone HTML in its reply for Builder
       // without invoking live_page_publish, publish it automatically so Builder displays it immediately!
-      if (!pageChanged && isBuilderChannelReq && result.text) {
+      if (isBuilderChannelReq && result.text) {
         const extracted = extractHtmlFromReply(result.text);
         if (extracted.html) {
           try {
             afterLivePage = await publishLivePage({ html: extracted.html }, { sourceHtml: extracted.html });
             afterLiveRevision = afterLivePage.revision;
-            await builderPagesStore.syncFromLivePage({ title: afterLivePage.title, html: extracted.html });
+            await builderPagesStore.syncFromLivePage({ title: afterLivePage.title, html: extracted.html, sessionId: session.id });
             pageChanged = true;
             result.text = extracted.cleanReply || `Built "${afterLivePage.title}" on your Builder canvas.`;
             logSend({ kind: "builder-auto-publish", title: afterLivePage.title, revision: afterLiveRevision });
