@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
+const NOUS_SLEEP_SEAL_PNG: &[u8] = include_bytes!("../assets/nous-sleep-seal.png");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Home,
@@ -717,86 +719,64 @@ impl App {
             self.bridge_status.as_str()
         };
 
-        if let Some(ref art) = self.art_image {
-            let art_rect = Rect::new(0, 0, w, h - 200);
-            display.canvas.blit_fit_gray(art, art_rect, true);
-            display.canvas.fill_rect(Rect::new(0, h - 200, w, 200), WHITE);
-            display.canvas.fill_rect(Rect::new(0, h - 200, w, 4), BLACK);
-            let title = self
-                .art_meta
-                .as_ref()
-                .filter(|m| !m.title.is_empty())
-                .map(|m| m.title.as_str())
-                .unwrap_or("Hermes Art Studio");
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h - 134,
-                title,
-                38.0,
-                true,
-                BLACK,
-                Some(w - 120),
-            );
-            let sub = format!("{clock}  ·  {batt}  ·  {mode_note}  ·  Press power button to wake");
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h - 68,
-                &sub,
-                26.0,
-                false,
-                DARK_GRAY,
-                Some(w - 120),
-            );
-        } else {
-            // Calm Swiss minimalist typographic sleep cover
-            display.canvas.fill_rounded_rect(
-                Rect::new(72, 72, w - 144, h - 144),
-                24,
-                WHITE,
-                Some((4, BLACK)),
-            );
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h / 2 - 140,
-                "HERMES",
-                96.0,
-                true,
-                BLACK,
-                Some(w - 240),
-            );
-            display.canvas.fill_rect(Rect::new(w / 2 - 120, h / 2 - 44, 240, 4), BLACK);
-            let status_line = if self.outbox_items.is_empty() {
-                format!("{clock}  ·  {batt}  ·  {mode_note}")
-            } else {
-                format!(
-                    "{clock}  ·  {batt}  ·  {mode_note}  ·  {} queued offline",
-                    self.outbox_items.len()
-                )
-            };
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h / 2 + 28,
-                &status_line,
-                32.0,
-                false,
-                DARK_GRAY,
-                Some(w - 240),
-            );
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h - 180,
-                "Sleeping  ·  Press power button to wake",
-                28.0,
-                false,
-                MID_GRAY,
-                Some(w - 240),
-            );
+        // Museum-grade 300-PPI e-ink Hermes sleep cover with the official Nous Girl Seal
+        display.canvas.fill_rounded_rect(
+            Rect::new(64, 64, w - 128, h - 128),
+            20,
+            WHITE,
+            Some((4, BLACK)),
+        );
+        display.canvas.stroke_rect(Rect::new(80, 80, w - 160, h - 160), 2, BLACK);
+
+        self.fonts.draw_centered(
+            &mut display.canvas,
+            w / 2,
+            210,
+            "H E R M E S",
+            82.0,
+            true,
+            BLACK,
+            Some(w - 240),
+        );
+        display.canvas.fill_rect(Rect::new(w / 2 - 120, 278, 240, 4), BLACK);
+
+        let seal_max_h = (h - 700).max(600);
+        let seal_side = (w - 320).min(seal_max_h).min(1440);
+        let seal_y = 320 + ((h - 680 - seal_side).max(0)) / 2;
+        let seal_rect = Rect::new((w - seal_side) / 2, seal_y, seal_side, seal_side);
+        if let Ok(seal) = Canvas::decode_image(NOUS_SLEEP_SEAL_PNG) {
+            display.canvas.blit_fit_gray(&seal, seal_rect, false);
         }
+
+        let status_line = if self.outbox_items.is_empty() {
+            format!("{clock}  ·  {batt}  ·  {mode_note}")
+        } else {
+            format!(
+                "{clock}  ·  {batt}  ·  {mode_note}  ·  {} queued offline",
+                self.outbox_items.len()
+            )
+        };
+        display.canvas.fill_rect(Rect::new(w / 2 - 140, h - 322, 280, 3), BLACK);
+        self.fonts.draw_centered(
+            &mut display.canvas,
+            w / 2,
+            h - 252,
+            &status_line,
+            32.0,
+            false,
+            BLACK,
+            Some(w - 240),
+        );
+        self.fonts.draw_centered(
+            &mut display.canvas,
+            w / 2,
+            h - 178,
+            "Tap screen or press power to wake",
+            26.0,
+            false,
+            DARK_GRAY,
+            Some(w - 240),
+        );
 
         display.flush_full(Waveform::Gc16Full);
     }
