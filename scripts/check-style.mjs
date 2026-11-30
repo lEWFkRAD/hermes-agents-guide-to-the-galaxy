@@ -5,7 +5,7 @@ import path from "node:path";
 const ROOT = process.cwd();
 const IGNORE_DIRS = new Set([
   ".git", ".hermes-agent", ".pytest_cache", ".venv", "backups", "data",
-  "dist", "node_modules", "venv"
+  "dist", "node_modules", "target", "venv"
 ]);
 const TEXT_EXTENSIONS = new Set([
   ".cmd", ".css", ".html", ".js", ".json", ".md", ".mjs", ".ps1",
