@@ -235,6 +235,26 @@ impl InputManager {
         }
     }
 
+    pub fn reset_after_resume(&mut self) {
+        // Re-open all evdev nodes fresh in case kernel suspend reset touch/stylus drivers,
+        // then drain any stale pre-suspend bytes.
+        let fresh = Self::open(self.screen_w, self.screen_h);
+        if !fresh.devices.is_empty() {
+            self.devices = fresh.devices;
+        }
+        for dev in &mut self.devices {
+            dev.touching = false;
+            dev.was_touching = false;
+            dev.mt_active = false;
+            dev.hovering = false;
+            dev.touch_start = None;
+            dev.touch_last = None;
+            let mut drain = [0u8; 512];
+            while dev.file.read(&mut drain).map(|n| n > 0).unwrap_or(false) {}
+        }
+        self.last_pen_activity = None;
+    }
+
     pub fn poll_events(&mut self, timeout_ms: i32) -> Vec<InputEvent> {
         let mut out = Vec::new();
         if self.devices.is_empty() {

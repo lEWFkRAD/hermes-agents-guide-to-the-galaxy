@@ -168,7 +168,12 @@ test("SheetsStore evaluates formulas, persists citations, applies AI ops, and ex
 
     const exported = await store.exportXlsx(wb.id);
     const stat = await fs.stat(exported.path);
-    assert.ok(stat.size > 1000);
+    assert.ok(stat.size > 500);
+
+    const opened = await store.openLocalExcelFile(exported.path);
+    assert.ok(opened.sheets.length >= 1);
+    assert.equal(opened.sheets[0].cells.C2.value, "100000");
+    assert.equal(opened.sheets[0].cells.D2.raw, "=C2-B2");
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
