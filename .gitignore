@@ -9,6 +9,7 @@ backups/
 # Dev/test artifacts
 test-*.png
 node_modules/
+scribe-shell/target/
 dist/
 .venv/
 venv/

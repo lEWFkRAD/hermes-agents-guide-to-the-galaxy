@@ -1,0 +1,1 @@
+UnifrakturMaguntia: SIL Open Font License 1.1, from github.com/google/fonts ofl/unifrakturmaguntia. Subset to masthead glyphs.

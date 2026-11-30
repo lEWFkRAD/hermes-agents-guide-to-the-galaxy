@@ -1,0 +1,20 @@
+[package]
+name = "hermes-shell"
+version = "0.1.0"
+edition = "2021"
+description = "Native static ARMv7 e-ink shell for Hermes on Kindle Scribe"
+
+[dependencies]
+base64 = "0.22"
+fontdue = "0.9"
+jpeg-decoder = { version = "0.3", default-features = false }
+libc = "0.2"
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
