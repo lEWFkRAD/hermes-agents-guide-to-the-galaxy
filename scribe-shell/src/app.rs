@@ -1010,7 +1010,7 @@ impl App {
                         self.paper_sent_count = self.paper_strokes.len();
                     }
                     let crect = self.canvas_rect;
-                    let mut next_y = self.paper_content_bottom_world_y(crect) + 84;
+                    let mut next_y = self.paper_content_bottom_world_y(crect) + 52;
                     let first_new_y = next_y;
                     let cleaned = clean_reply_for_paper(&reply.text);
                     if !cleaned.is_empty() {
@@ -1019,7 +1019,7 @@ impl App {
                             start_y: next_y,
                             host: job.host_label.clone(),
                         };
-                        next_y = self.reply_bottom_world_y(&inline, crect) + 84;
+                        next_y = self.reply_bottom_world_y(&inline, crect) + 36;
                         self.paper_replies.push(inline);
                     }
                     for (meta, png_bytes) in outcome.downloaded_attachments {
@@ -1030,16 +1030,17 @@ impl App {
                             &job.host_label,
                             crect,
                         ) {
-                            next_y = att.start_y + att.world_h + 84;
+                            next_y = att.start_y + att.world_h + 44;
                             self.paper_attachments.push(att);
                         }
                     }
                     self.sync_current_paper_page();
 
                     let vis_h_world = crect.h as f32 / self.paper_view.zoom;
-                    let vis_bottom = self.paper_view.pan_y + vis_h_world - 130.0;
+                    let vis_bottom = self.paper_view.pan_y + vis_h_world - 140.0;
                     if next_y as f32 > vis_bottom {
-                        let target_pan = (first_new_y as f32 - vis_h_world * 0.25).max(0.0);
+                        // Keep a comfortable glimpse of the user's handwriting right above Hermes's flowing reply
+                        let target_pan = (first_new_y as f32 - 220.0).max(0.0);
                         self.paper_view.pan_y = target_pan.clamp(0.0, 9000.0);
                     }
                     self.screen = Screen::Paper;
@@ -1569,13 +1570,11 @@ impl App {
         let img_w = (decoded.width as f32).max(1.0);
         let img_h = (decoded.height as f32).max(1.0);
         let card_w = (crect.w - 152).max(600) as f32;
-        let inner_w = (card_w - 24.0).max(400.0);
-        let header_h = 68.0;
-        let raw_img_h = (inner_w * (img_h / img_w)).clamp(260.0, 1680.0);
-        let raw_total_h = (header_h + raw_img_h + 24.0).round() as i32;
-        // Snap height cleanly to ruled line spacing (84px)
-        let snapped_h = ((raw_total_h + 83) / 84) * 84;
-        let start_y = Self::reply_snapped_start_y(desired_y);
+        let inner_w = (card_w - 16.0).max(400.0);
+        let footer_h = 52.0;
+        let raw_img_h = (inner_w * (img_h / img_w)).clamp(240.0, 1620.0);
+        let total_h = (raw_img_h + footer_h + 16.0).round() as i32;
+        let start_y = desired_y.max(80);
         self.paper_media_cache.insert(cache_file.clone(), decoded);
         Some(PaperAttachment {
             id: meta.id.clone(),
@@ -1592,7 +1591,7 @@ impl App {
             page: meta.page.max(1),
             page_count: meta.page_count.max(1),
             start_y,
-            world_h: snapped_h.max(336),
+            world_h: total_h.max(280),
             cache_file,
             host: host_label.to_string(),
         })
@@ -1634,79 +1633,38 @@ impl App {
             if vis_bot <= vis_top {
                 continue;
             }
-            let vis_card = Rect::new(clipped.x.max(crect.x), vis_top, (clipped.x + clipped.w).min(crect.x + crect.w) - clipped.x.max(crect.x), vis_bot - vis_top);
+            let vis_left = clipped.x.max(crect.x);
+            let vis_right = (clipped.x + clipped.w).min(crect.x + crect.w);
+            let vis_card = Rect::new(vis_left, vis_top, vis_right - vis_left, vis_bot - vis_top);
             if vis_card.w <= 2 || vis_card.h <= 2 {
                 continue;
             }
 
-            // Crisp card background & border
-            canvas.fill_rect(vis_card, WHITE);
-            canvas.stroke_rect(vis_card, 3, BLACK);
+            // Soft white breathing wash behind visual so ruled lines never cut through artwork/HTML/PDFs
+            let wash_top = (vis_top - 12).max(crect.y);
+            let wash_bot = (vis_bot + 12).min(crect.y + crect.h);
+            canvas.fill_rect(
+                Rect::new((vis_left - 12).max(crect.x), wash_top, (vis_card.w + 24).min(crect.w), (wash_bot - wash_top).max(1)),
+                WHITE,
+            );
 
-            // Header bar inside attachment card
-            let hdr_h = ((68.0 * view.zoom).round() as i32).clamp(44, 96);
-            if sy0 >= crect.y - hdr_h / 2 && sy0 + hdr_h <= crect.y + crect.h {
-                let hdr_rect = Rect::new(vis_card.x + 3, sy0.max(crect.y) + 3, (vis_card.w - 6).max(1), (hdr_h - 3).max(1));
-                canvas.fill_rect(hdr_rect, LIGHT_BG);
-                canvas.fill_rect(Rect::new(vis_card.x, sy0 + hdr_h, vis_card.w, 2), BLACK);
-
-                let tag = match att.format.as_str() {
-                    "pdf" => "PDF",
-                    "docx" => "DOCX",
-                    "xlsx" => "XLSX",
-                    "html" => "HTML",
-                    _ => "IMG",
-                };
-                let caption = if att.page_count > 1 {
-                    format!("[{tag}] {}  ·  Page {}/{}", att.title, att.page, att.page_count)
-                } else {
-                    format!("[{tag}] {}", att.title)
-                };
-                let right_ctrl_w = if att.page_count > 1 { 250 } else { 88 };
-                self.fonts.draw_text(
-                    canvas,
-                    hdr_rect.x + 16,
-                    hdr_rect.y + ((hdr_rect.h - 28) / 2).max(6),
-                    &caption,
-                    (25.0 * view.zoom).clamp(18.0, 34.0),
-                    true,
-                    BLACK,
-                    Some((hdr_rect.w - right_ctrl_w - 24).max(120)),
-                );
-
-                // Inline controls (multi-page < / > + remove X)
-                let btn_h = (hdr_rect.h - 10).clamp(34, 62);
-                let btn_y = hdr_rect.y + (hdr_rect.h - btn_h) / 2;
-                let mut rx = hdr_rect.x + hdr_rect.w - 10;
-                let rm_r = Rect::new(rx - 62, btn_y, 62, btn_h);
-                self.draw_button(canvas, rm_r, "X", false, BtnAction::PaperAttachmentRemove(idx));
-                rx -= 72;
-                if att.page_count > 1 {
-                    let next_r = Rect::new(rx - 74, btn_y, 74, btn_h);
-                    self.draw_button(canvas, next_r, ">", att.page < att.page_count, BtnAction::PaperAttachmentNextPage(idx));
-                    rx -= 82;
-                    let prev_r = Rect::new(rx - 74, btn_y, 74, btn_h);
-                    self.draw_button(canvas, prev_r, "<", att.page > 1, BtnAction::PaperAttachmentPrevPage(idx));
-                }
-            }
-
-            // Blit the cached grayscale PNG inside the card body
-            let pad = ((12.0 * view.zoom).round() as i32).max(4);
+            // Clean gallery hairline frame (replaces chunky wireframe box)
+            let footer_h = ((52.0 * view.zoom).round() as i32).clamp(34, 72);
+            let pad = ((8.0 * view.zoom).round() as i32).max(3);
             let body_dest = Rect::new(
                 sx0 + pad,
-                sy0 + hdr_h + pad,
+                sy0 + pad,
                 (sw - pad * 2).max(1),
-                (sh - hdr_h - pad * 2).max(1),
+                (sh - footer_h - pad * 2).max(1),
             );
             let clip_body = Rect::new(
                 crect.x + 2,
-                (crect.y + 2).max(sy0 + hdr_h + 2),
+                crect.y + 2,
                 (crect.w - 4).max(1),
-                (crect.y + crect.h - 2 - (crect.y + 2).max(sy0 + hdr_h + 2)).max(1),
+                (crect.h - 4).max(1),
             );
             if self.ensure_paper_attachment_canvas(&att.cache_file) {
                 if let Some(img) = self.paper_media_cache.get(&att.cache_file) {
-                    // Aspect-fit cleanly inside body_dest
                     let scale = (body_dest.w as f32 / img.width as f32).min(body_dest.h as f32 / img.height as f32);
                     let fit_w = ((img.width as f32 * scale).round() as i32).max(1);
                     let fit_h = ((img.height as f32 * scale).round() as i32).max(1);
@@ -1717,18 +1675,64 @@ impl App {
                         fit_h,
                     );
                     canvas.blit_scaled_clipped_gray(img, fit_rect, clip_body);
+                    // Subtle 2px hairline border around the actual visual
+                    let frame_top = fit_rect.y.max(crect.y);
+                    let frame_bot = (fit_rect.y + fit_rect.h).min(crect.y + crect.h);
+                    let frame_left = fit_rect.x.max(crect.x);
+                    let frame_right = (fit_rect.x + fit_rect.w).min(crect.x + crect.w);
+                    if frame_bot > frame_top + 4 && frame_right > frame_left + 4 {
+                        canvas.stroke_rect(
+                            Rect::new(frame_left, frame_top, frame_right - frame_left, frame_bot - frame_top),
+                            2,
+                            MID_GRAY,
+                        );
+                    }
                 }
             } else {
                 self.fonts.draw_centered(
                     canvas,
                     vis_card.x + vis_card.w / 2,
                     vis_card.y + vis_card.h / 2,
-                    "Preview loading…",
-                    28.0,
+                    "Rendering preview…",
+                    26.0,
                     false,
                     MID_GRAY,
                     Some(vis_card.w - 40),
                 );
+            }
+
+            // Quiet caption footer strip below visual (title + discreet controls)
+            let foot_y = sy1 - footer_h;
+            if foot_y >= crect.y && foot_y + footer_h <= crect.y + crect.h - 104 {
+                let caption = if att.page_count > 1 {
+                    format!("{}  ·  Page {}/{}", att.title, att.page, att.page_count)
+                } else {
+                    att.title.clone()
+                };
+                let right_ctrl_w = if att.page_count > 1 { 216 } else { 64 };
+                self.fonts.draw_text(
+                    canvas,
+                    vis_left + 8,
+                    foot_y + ((footer_h - 24) / 2).max(4),
+                    &caption,
+                    (22.0 * view.zoom).clamp(16.0, 30.0),
+                    false,
+                    DARK_GRAY,
+                    Some((vis_card.w - right_ctrl_w - 20).max(120)),
+                );
+                let btn_h = (footer_h - 8).clamp(30, 52);
+                let btn_y = foot_y + (footer_h - btn_h) / 2;
+                let mut rx = vis_right - 4;
+                let rm_r = Rect::new(rx - 52, btn_y, 52, btn_h);
+                self.draw_button(canvas, rm_r, "×", false, BtnAction::PaperAttachmentRemove(idx));
+                rx -= 60;
+                if att.page_count > 1 {
+                    let next_r = Rect::new(rx - 64, btn_y, 64, btn_h);
+                    self.draw_button(canvas, next_r, ">", att.page < att.page_count, BtnAction::PaperAttachmentNextPage(idx));
+                    rx -= 72;
+                    let prev_r = Rect::new(rx - 64, btn_y, 64, btn_h);
+                    self.draw_button(canvas, prev_r, "<", att.page > 1, BtnAction::PaperAttachmentPrevPage(idx));
+                }
             }
         }
     }
@@ -1802,34 +1806,28 @@ impl App {
         }
     }
 
-    fn reply_snapped_start_y(desired_wy: i32) -> i32 {
-        let line_step = 84;
-        let first_rule_wy = 110;
-        let desired = desired_wy.max(first_rule_wy);
-        let offset_rules = ((desired - first_rule_wy).max(0) + line_step - 1) / line_step;
-        first_rule_wy + offset_rules * line_step
-    }
-
     fn reply_bottom_world_y(&self, reply: &PaperReply, crect: Rect) -> i32 {
-        let line_step = 84;
-        let start_rule = Self::reply_snapped_start_y(reply.start_y);
-        let text_w_world = (crect.w - 168).max(200);
+        let mut wy = reply.start_y.max(80);
+        let text_w_world = (crect.w - 196).max(200);
         let blocks = parse_rich_paper_blocks(&reply.text);
-        let mut total_lines: i32 = 0;
         for blk in blocks {
             match blk {
-                RichPaperBlock::Rule => total_lines += 1,
+                RichPaperBlock::Rule => wy += 32,
                 RichPaperBlock::H1(t) => {
-                    total_lines += self.fonts.wrap_lines(&t, 44.0, true, text_w_world).len().max(1) as i32;
+                    let n = self.fonts.wrap_lines(&t, 44.0, true, text_w_world).len().max(1) as i32;
+                    wy += n * 56 + 22;
                 }
                 RichPaperBlock::H2(t) => {
-                    total_lines += self.fonts.wrap_lines(&t, 36.0, true, text_w_world).len().max(1) as i32;
+                    let n = self.fonts.wrap_lines(&t, 35.0, true, text_w_world).len().max(1) as i32;
+                    wy += 12 + n * 48 + 10;
                 }
                 RichPaperBlock::Code(t) => {
-                    total_lines += self.fonts.wrap_lines(&t, 28.0, false, text_w_world - 56).len().max(1) as i32;
+                    let n = self.fonts.wrap_lines(&t, 26.0, false, text_w_world - 52).len().max(1) as i32;
+                    wy += n * 42 + 24;
                 }
                 RichPaperBlock::Quote(t) => {
-                    total_lines += self.fonts.wrap_script_lines(&t, 44.0, text_w_world - 48).len().max(1) as i32;
+                    let n = self.fonts.wrap_script_lines(&t, 42.0, text_w_world - 52).len().max(1) as i32;
+                    wy += n * 54 + 26;
                 }
                 RichPaperBlock::Bullet(_, bold_lead, body) => {
                     let combined = if bold_lead.is_empty() {
@@ -1837,60 +1835,91 @@ impl App {
                     } else {
                         format!("{bold_lead}: {body}")
                     };
-                    total_lines += self.fonts.wrap_lines(&combined, 32.0, false, text_w_world - 52).len().max(1) as i32;
+                    let n = self.fonts.wrap_lines(&combined, 33.0, false, text_w_world - 48).len().max(1) as i32;
+                    wy += n * 48 + 12;
                 }
                 RichPaperBlock::Paragraph(bold_lead, body) => {
                     if !bold_lead.is_empty() {
                         let combined = format!("{bold_lead}: {body}");
-                        total_lines += self.fonts.wrap_lines(&combined, 33.0, false, text_w_world).len().max(1) as i32;
+                        let n = self.fonts.wrap_lines(&combined, 34.0, false, text_w_world).len().max(1) as i32;
+                        wy += n * 50 + 16;
                     } else {
-                        total_lines += self.fonts.wrap_script_lines(&body, 48.0, text_w_world).len().max(1) as i32;
+                        let n = self.fonts.wrap_script_lines(&body, 46.0, text_w_world).len().max(1) as i32;
+                        wy += n * 58 + 18;
                     }
                 }
             }
         }
-        start_rule + total_lines.max(1) * line_step
+        wy.max(reply.start_y.max(80) + 58)
     }
 
-    /// Renders ALL stacked Hermes replies onto the ruled paper with full Rich Text formatting:
-    /// # Headings, ## Subheadings, **bold labels**, - bullets, 1. numbered items, > quotes,
-    /// `code` blocks, --- rules, and cursive fountain-pen body text.
+    /// Renders ALL stacked Hermes replies as smooth, flowing editorial passages:
+    /// ruled lines softly clear behind Hermes's words with a delicate left marginalia thread,
+    /// natural typographic line heights (instead of rigid 84px line-locking), and cohesive flow.
     fn draw_paper_inline_replies(&mut self, canvas: &mut Canvas, crect: Rect) {
         if self.paper_replies.is_empty() {
             return;
         }
         let replies = self.paper_replies.clone();
         let view = self.paper_view;
-        let line_step = 84;
-        let script_sz = (48.0 * view.zoom).clamp(24.0, 96.0);
-        let h1_sz = (42.0 * view.zoom).clamp(22.0, 84.0);
-        let h2_sz = (34.0 * view.zoom).clamp(18.0, 68.0);
-        let body_sans_sz = (31.0 * view.zoom).clamp(17.0, 62.0);
+        let script_sz = (46.0 * view.zoom).clamp(22.0, 92.0);
+        let h1_sz = (44.0 * view.zoom).clamp(22.0, 88.0);
+        let h2_sz = (35.0 * view.zoom).clamp(18.0, 70.0);
+        let body_sans_sz = (33.0 * view.zoom).clamp(17.0, 66.0);
+        let quote_sz = (42.0 * view.zoom).clamp(20.0, 84.0);
         let code_sz = (26.0 * view.zoom).clamp(15.0, 52.0);
-        let text_w_world = (crect.w - 168).max(200);
-        let ink_color: u8 = 0x22;
+        let text_w_world = (crect.w - 196).max(200);
+        let text_x_world = 104;
+        let ink_color: u8 = 0x1A;
 
         for reply in &replies {
             if reply.text.trim().is_empty() {
                 continue;
             }
-            let mut rule_wy = Self::reply_snapped_start_y(reply.start_y);
+            let top_wy = reply.start_y.max(80);
+            let bot_wy = self.reply_bottom_world_y(reply, crect);
 
+            // Soft white editorial wash over ruled lines + delicate vertical marginalia thread on left
+            let (wx0, wy0) = view.world_to_screen(crect, 52, top_wy - 18);
+            let (wx1, wy1) = view.world_to_screen(crect, crect.w - 52, bot_wy + 12);
+            if wy1 >= crect.y && wy0 < crect.y + crect.h {
+                let wash_top = wy0.max(crect.y);
+                let wash_bot = wy1.min(crect.y + crect.h - 104);
+                let wash_left = wx0.max(crect.x);
+                let wash_right = wx1.min(crect.x + crect.w);
+                if wash_bot > wash_top && wash_right > wash_left {
+                    canvas.fill_rect(
+                        Rect::new(wash_left, wash_top, wash_right - wash_left, wash_bot - wash_top),
+                        WHITE,
+                    );
+                }
+                // Delicate 3px silver-gray marginalia line anchoring Hermes's flowing passage
+                let (tx, ty0) = view.world_to_screen(crect, 74, top_wy + 2);
+                let (_, ty1) = view.world_to_screen(crect, 74, bot_wy - 12);
+                let bar_top = ty0.max(crect.y + 4);
+                let bar_bot = ty1.min(crect.y + crect.h - 110);
+                if bar_bot > bar_top + 6 && tx >= crect.x && tx < crect.x + crect.w {
+                    let bw = (3.0 * view.zoom).round().clamp(2.0, 6.0) as i32;
+                    canvas.fill_rect(Rect::new(tx, bar_top, bw, bar_bot - bar_top), MID_GRAY);
+                }
+            }
+
+            let mut wy = top_wy;
             for blk in parse_rich_paper_blocks(&reply.text) {
                 match blk {
                     RichPaperBlock::Rule => {
-                        let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 28);
-                        if sy >= crect.y && sy < crect.y + crect.h - 120 {
-                            let rw = ((text_w_world as f32) * view.zoom).round() as i32;
-                            canvas.fill_rect(Rect::new(sx, sy, rw.min(crect.w - sx - 48), 3), BLACK);
+                        let (sx, sy) = view.world_to_screen(crect, text_x_world, wy + 14);
+                        if sy >= crect.y && sy < crect.y + crect.h - 114 {
+                            let rw = ((text_w_world as f32 * 0.65) * view.zoom).round() as i32;
+                            canvas.fill_rect(Rect::new(sx, sy, rw.min(crect.w - sx - 64).max(40), 2), MID_GRAY);
                         }
-                        rule_wy += line_step;
+                        wy += 32;
                     }
                     RichPaperBlock::H1(title) => {
                         let wrapped = self.fonts.wrap_lines(&title, 44.0, true, text_w_world);
                         for (i, line) in wrapped.iter().enumerate() {
-                            let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 56);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 self.fonts.draw_text(
                                     canvas,
                                     sx,
@@ -1899,20 +1928,22 @@ impl App {
                                     h1_sz,
                                     true,
                                     BLACK,
-                                    Some((crect.w - sx - 48).max(120)),
+                                    Some((crect.w - sx - 64).max(120)),
                                 );
                                 if i + 1 == wrapped.len() {
-                                    let uw = ((text_w_world as f32 * 0.45) * view.zoom).round() as i32;
-                                    canvas.fill_rect(Rect::new(sx, sy + (h1_sz as i32) + 8, uw.min(crect.w - sx - 48), 4), BLACK);
+                                    let uw = ((text_w_world as f32 * 0.34) * view.zoom).round() as i32;
+                                    canvas.fill_rect(Rect::new(sx, sy + (h1_sz as i32) + 8, uw.min(crect.w - sx - 64), 2), DARK_GRAY);
                                 }
                             }
-                            rule_wy += line_step;
+                            wy += 56;
                         }
+                        wy += 22;
                     }
                     RichPaperBlock::H2(title) => {
-                        for line in self.fonts.wrap_lines(&title, 36.0, true, text_w_world) {
-                            let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 50);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                        wy += 12;
+                        for line in self.fonts.wrap_lines(&title, 35.0, true, text_w_world) {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 self.fonts.draw_text(
                                     canvas,
                                     sx,
@@ -1921,42 +1952,62 @@ impl App {
                                     h2_sz,
                                     true,
                                     BLACK,
-                                    Some((crect.w - sx - 48).max(120)),
+                                    Some((crect.w - sx - 64).max(120)),
                                 );
                             }
-                            rule_wy += line_step;
+                            wy += 48;
                         }
+                        wy += 10;
                     }
                     RichPaperBlock::Quote(text) => {
-                        for line in self.fonts.wrap_script_lines(&text, 44.0, text_w_world - 48) {
-                            let (sx, sy) = view.world_to_screen(crect, 114, rule_wy - 56);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
-                                let (bx, by) = view.world_to_screen(crect, 86, rule_wy - 66);
-                                let bh = (64.0 * view.zoom).round() as i32;
-                                canvas.fill_rect(Rect::new(bx, by, 6, bh), DARK_GRAY);
+                        let wrapped = self.fonts.wrap_script_lines(&text, 42.0, text_w_world - 52);
+                        let q_h = wrapped.len().max(1) as i32 * 54 + 14;
+                        let (bx, by0) = view.world_to_screen(crect, text_x_world, wy - 4);
+                        let (_, by1) = view.world_to_screen(crect, text_x_world, wy + q_h);
+                        let vis_t = by0.max(crect.y);
+                        let vis_b = by1.min(crect.y + crect.h - 114);
+                        if vis_b > vis_t + 4 {
+                            let bw = ((text_w_world as f32) * view.zoom).round().min((crect.w - bx - 64) as f32) as i32;
+                            if bw > 80 {
+                                canvas.fill_rounded_rect(Rect::new(bx, vis_t, bw, vis_b - vis_t), 10, LIGHT_BG, None);
+                                canvas.fill_rect(Rect::new(bx, vis_t, 5, vis_b - vis_t), DARK_GRAY);
+                            }
+                        }
+                        let mut qy = wy + 6;
+                        for line in wrapped {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world + 26, qy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 self.fonts.draw_script_text(
                                     canvas,
                                     sx,
                                     sy,
                                     &line,
-                                    (44.0 * view.zoom).clamp(22.0, 88.0),
+                                    quote_sz,
                                     DARK_GRAY,
-                                    Some((crect.w - sx - 48).max(120)),
+                                    Some((crect.w - sx - 72).max(120)),
                                 );
                             }
-                            rule_wy += line_step;
+                            qy += 54;
                         }
+                        wy += q_h + 12;
                     }
                     RichPaperBlock::Code(text) => {
-                        for line in self.fonts.wrap_lines(&text, 28.0, false, text_w_world - 56) {
-                            let (sx, sy) = view.world_to_screen(crect, 98, rule_wy - 52);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
-                                let (bx, by) = view.world_to_screen(crect, 76, rule_wy - 64);
-                                let bw = ((text_w_world as f32) * view.zoom).round().min((crect.w - bx - 48) as f32) as i32;
-                                let bh = (58.0 * view.zoom).round() as i32;
-                                if bw > 80 {
-                                    canvas.fill_rounded_rect(Rect::new(bx, by, bw, bh), 8, LIGHT_BG, Some((2, RULE_GRAY)));
-                                }
+                        let wrapped = self.fonts.wrap_lines(&text, 26.0, false, text_w_world - 52);
+                        let c_h = wrapped.len().max(1) as i32 * 42 + 14;
+                        let (bx, by0) = view.world_to_screen(crect, text_x_world, wy - 4);
+                        let (_, by1) = view.world_to_screen(crect, text_x_world, wy + c_h);
+                        let vis_t = by0.max(crect.y);
+                        let vis_b = by1.min(crect.y + crect.h - 114);
+                        if vis_b > vis_t + 4 {
+                            let bw = ((text_w_world as f32) * view.zoom).round().min((crect.w - bx - 64) as f32) as i32;
+                            if bw > 80 {
+                                canvas.fill_rounded_rect(Rect::new(bx, vis_t, bw, vis_b - vis_t), 10, LIGHT_BG, Some((1, RULE_GRAY)));
+                            }
+                        }
+                        let mut cy = wy + 6;
+                        for line in wrapped {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world + 22, cy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 self.fonts.draw_text(
                                     canvas,
                                     sx,
@@ -1965,11 +2016,12 @@ impl App {
                                     code_sz,
                                     false,
                                     BLACK,
-                                    Some((crect.w - sx - 56).max(120)),
+                                    Some((crect.w - sx - 72).max(120)),
                                 );
                             }
-                            rule_wy += line_step;
+                            cy += 42;
                         }
+                        wy += c_h + 10;
                     }
                     RichPaperBlock::Bullet(marker, bold_lead, body) => {
                         let combined = if bold_lead.is_empty() {
@@ -1977,16 +2029,21 @@ impl App {
                         } else {
                             format!("{bold_lead}: {body}")
                         };
-                        let wrapped = self.fonts.wrap_lines(&combined, 32.0, false, text_w_world - 52);
+                        let wrapped = self.fonts.wrap_lines(&combined, 33.0, false, text_w_world - 48);
                         for (i, line) in wrapped.iter().enumerate() {
-                            let (sx, sy) = view.world_to_screen(crect, 128, rule_wy - 48);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world + 44, wy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 if i == 0 {
-                                    let (mx, my) = view.world_to_screen(crect, 86, rule_wy - 48);
+                                    let (mx, my) = view.world_to_screen(crect, text_x_world + 8, wy);
                                     if marker == "•" {
-                                        canvas.fill_circle(mx + 10, my + (body_sans_sz * 0.55) as i32, (6.0 * view.zoom).round().max(3.0) as i32, BLACK);
+                                        canvas.fill_circle(
+                                            mx + 8,
+                                            my + (body_sans_sz * 0.52) as i32,
+                                            (4.5 * view.zoom).round().max(2.0) as i32,
+                                            DARK_GRAY,
+                                        );
                                     } else {
-                                        self.fonts.draw_text(canvas, mx, my, &marker, body_sans_sz, true, BLACK, Some(48));
+                                        self.fonts.draw_text(canvas, mx, my, &marker, body_sans_sz, true, DARK_GRAY, Some(44));
                                     }
                                 }
                                 let is_lead_bold = i == 0 && !bold_lead.is_empty();
@@ -1998,35 +2055,37 @@ impl App {
                                     body_sans_sz,
                                     is_lead_bold,
                                     ink_color,
-                                    Some((crect.w - sx - 48).max(120)),
+                                    Some((crect.w - sx - 64).max(120)),
                                 );
                             }
-                            rule_wy += line_step;
+                            wy += 48;
                         }
+                        wy += 12;
                     }
                     RichPaperBlock::Paragraph(bold_lead, body) => {
                         if !bold_lead.is_empty() {
                             let combined = format!("{bold_lead}: {body}");
-                            for (i, line) in self.fonts.wrap_lines(&combined, 33.0, false, text_w_world).iter().enumerate() {
-                                let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 50);
-                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                            for (i, line) in self.fonts.wrap_lines(&combined, 34.0, false, text_w_world).iter().enumerate() {
+                                let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                     self.fonts.draw_text(
                                         canvas,
                                         sx,
                                         sy,
                                         line,
-                                        body_sans_sz,
+                                        (34.0 * view.zoom).clamp(17.0, 68.0),
                                         i == 0,
                                         ink_color,
-                                        Some((crect.w - sx - 48).max(120)),
+                                        Some((crect.w - sx - 64).max(120)),
                                     );
                                 }
-                                rule_wy += line_step;
+                                wy += 50;
                             }
+                            wy += 16;
                         } else {
-                            for line in self.fonts.wrap_script_lines(&body, 48.0, text_w_world) {
-                                let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 58);
-                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                            for line in self.fonts.wrap_script_lines(&body, 46.0, text_w_world) {
+                                let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                     self.fonts.draw_script_text(
                                         canvas,
                                         sx,
@@ -2034,11 +2093,12 @@ impl App {
                                         &line,
                                         script_sz,
                                         ink_color,
-                                        Some((crect.w - sx - 48).max(120)),
+                                        Some((crect.w - sx - 64).max(120)),
                                     );
                                 }
-                                rule_wy += line_step;
+                                wy += 58;
                             }
+                            wy += 18;
                         }
                     }
                 }
@@ -6717,12 +6777,12 @@ fn export_paper_markup_composite_png(
     let ox = min_x - pad;
     let oy = min_y - pad;
 
-    // Blit the document/image inside its body region (below the 68px card header)
-    let hdr_h = 68;
-    let body_x = card_world.x + 12;
-    let body_y = card_world.y + hdr_h + 12;
-    let body_w = (card_world.w - 24).max(1);
-    let body_h = (card_world.h - hdr_h - 24).max(1);
+    // Blit the document/image inside its gallery region (above the 52px quiet caption footer)
+    let footer_h = 52;
+    let body_x = card_world.x + 8;
+    let body_y = card_world.y + 8;
+    let body_w = (card_world.w - 16).max(1);
+    let body_h = (card_world.h - footer_h - 16).max(1);
     let fit = (body_w as f32 / img.width.max(1) as f32).min(body_h as f32 / img.height.max(1) as f32);
     let fit_w = (img.width as f32 * fit).round() as i32;
     let fit_h = (img.height as f32 * fit).round() as i32;
