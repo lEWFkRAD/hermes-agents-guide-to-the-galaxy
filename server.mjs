@@ -641,9 +641,8 @@ async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "")
     body: JSON.stringify({
       model: directOcrModel,
       temperature: 0.0,
-      max_tokens: 180,
+      max_tokens: 220,
       thinking: { type: "disabled" },
-      chat_template_kwargs: { enable_thinking: false },
       messages: [
         { role: "system", content: systemPrompt },
         {
@@ -658,11 +657,15 @@ async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "")
   }, 15_000, "direct OCR request");
   if (!resp.ok) throw new Error(`Direct OCR HTTP ${resp.status}`);
   const data = await resp.json();
-  const raw = String(choiceText(data) || "").trim();
+  const msgContent = data?.choices?.[0]?.message?.content;
+  const raw = Array.isArray(msgContent)
+    ? msgContent.map(p => p?.text || p?.content || "").join("\n").trim()
+    : String(msgContent || "").trim();
   const jsonMatch = raw.match(/\{[\s\S]*\}/);
   if (!jsonMatch) return null;
   const parsed = JSON.parse(jsonMatch[0]);
-  const kind = parsed.kind === "drawing" ? "drawing" : "text";
+  if (parsed.kind !== "text" && parsed.kind !== "drawing") return null;
+  const kind = parsed.kind;
   const text = normalizeKindleTranscription(String(parsed.text || "").trim());
   return { kind, text, durationMs: Date.now() - started };
 }
