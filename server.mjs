@@ -514,12 +514,27 @@ function formatLivePageSnapshot(page, html, maxChars = Infinity) {
   return head + readable + tail;
 }
 
+function normalizeChatHistory(history = []) {
+  return (Array.isArray(history) ? history : [])
+    .filter(m => m && (m.role === "user" || m.role === "assistant"))
+    .map(m => {
+      const content = String(
+        typeof m.content === "string"
+          ? m.content
+          : (m.text || m.transcription || "")
+      ).trim();
+      return content ? { role: m.role, content } : null;
+    })
+    .filter(Boolean);
+}
+
 function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
   const system = [
     "You are Hermes, the user's real tool-enabled agent running on this machine with full access to your normal tools, files, terminal, web search, MCP servers, databases, and connected fleet systems.",
     "The Kindle Scribe is only the user's pen-and-paper input and display surface — never claim you lack tools, file access, web search, or machine capabilities unless a specific tool call actually fails.",
     "Use your tools freely whenever asked to look up data, run commands, read/write files, search the web, check email/calendar, or do real work.",
     "Answer the user directly as Hermes. Never mention 'reference responses', other models, drafts, or your internal process.",
+    "Maintain continuous conversation memory across all previous messages in this thread. When the user writes a new handwritten follow-up, build directly on what you and the user discussed earlier on this page.",
     "Format responses cleanly for e-ink using rich Markdown when helpful (# Headings, ## Subheadings, **bold labels**, - bullet points, > callouts, and short `code` snippets).",
     "Use a short-first structure: direct answer first, details second. If handwriting is ambiguous around a name, date, dollar amount, or instruction, note the uncertainty and likely alternatives.",
     intent && KINDLE_INTENTS.has(intent) ? KINDLE_INTENTS.get(intent) : "",
@@ -528,9 +543,12 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
     "then respond on the following lines."
   ].filter(Boolean).join(" ");
 
+  const cleanHistory = normalizeChatHistory(history);
   const prompt = text?.trim()
     ? text.trim()
-    : "Read the handwriting in this image and respond to it as Hermes, using your tools whenever helpful.";
+    : (cleanHistory.length > 0
+      ? "Read the user's new handwritten follow-up in this image and continue our ongoing conversation naturally as Hermes, using our prior context above."
+      : "Read the handwriting in this image and respond to it as Hermes, using your tools whenever helpful.");
 
   const userContent = imageDataUrl
     ? [
@@ -541,7 +559,7 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
 
   return [
     { role: "system", content: system },
-    ...history,
+    ...cleanHistory,
     { role: "user", content: userContent }
   ];
 }
@@ -1320,10 +1338,13 @@ async function handleSend(req, res) {
       const activeAgentLabel = useFleetRemote ? resolvedFleetHost.label : (fleetRegistry?.localId || "hermes");
       const isBuilderReq = body.intent === "build" || (isLivePageSource && body.intent !== "redline");
       const isMeetingReq = body.intent === "meeting-actions";
+      const priorHistory = normalizeChatHistory(session.messages.slice(-16));
       let promptText = body.text || (hasInk
         ? (isBuilderReq
           ? "Read the user's handwritten wireframe/markups in the image and build or update the e-ink HTML page."
-          : "Read the user's handwriting in this image and reply naturally and concisely as Hermes.")
+          : (priorHistory.length > 0
+            ? "Read the user's new handwritten follow-up in this image and continue our ongoing conversation naturally as Hermes, keeping full context from the prior turns above."
+            : "Read the user's handwriting in this image and reply naturally and concisely as Hermes."))
         : "");
       if (isBuilderReq) {
         const curSnap = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
@@ -1350,7 +1371,7 @@ async function handleSend(req, res) {
           sessionKey: `kindle-direct-${session.id}`,
           text: promptText,
           imageDataUrl: hasInk ? body.imageDataUrl : "",
-          history: session.messages.slice(-8),
+          history: priorHistory,
           mode: hasInk ? "vision" : "text",
           intent: body.intent || "",
           maxTokens: isBuilderReq ? 8192 : 1200
@@ -1371,10 +1392,12 @@ async function handleSend(req, res) {
             replyText = extracted.cleanReply || `Built "${afterPage.title}" in Builder.`;
           }
         }
+        const wroteMatch = replyText.match(/^You wrote:\s*["“]([^"”\n]{1,400})["”]/im);
+        const extractedHandwriting = (wroteMatch && wroteMatch[1] ? wroteMatch[1].trim() : "");
         if (!session.title) {
-          session.title = (body.text || "Handwritten note").slice(0, 60);
+          session.title = (body.text || extractedHandwriting || "Handwritten note").slice(0, 60);
         }
-        await commitSession(replyText, body.text || "[handwritten note]");
+        await commitSession(replyText, body.text || extractedHandwriting || "[handwritten note]");
         logSend({
           kind: "send",
           target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct",
