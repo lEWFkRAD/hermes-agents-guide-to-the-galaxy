@@ -1390,7 +1390,7 @@ async function handleSend(req, res) {
           history: priorHistory,
           mode: hasInk ? "vision" : "text",
           intent: body.intent || "",
-          maxTokens: isBuilderReq ? 8192 : 1200
+          maxTokens: isBuilderReq ? 8192 : 900
         });
         let replyText = (directRes.text || "").trim();
         if (!replyText) {
@@ -1455,44 +1455,55 @@ async function handleSend(req, res) {
           if (skipPrimaryVision) {
             throw new Error("vision circuit open");
           }
-          const vis = await callChat({
-            endpoint: defaultVisionEndpoint,
-            model: defaultVisionModel,
-            token: visionToken,
-            sessionKey: visionSessionKey,
-            text: isLivePageSource
-              ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
-              : "Transcribe the handwriting exactly. Output only the transcription. Preserve proper names; Bearden is a likely firm surname and must not be split into 'Bear den'.",
-            imageDataUrl: body.imageDataUrl,
-            mode: "vision",
-            maxTokens: 256,
-            temperature: 0.1
-          });
+          // Run both independent vision OCR passes in PARALLEL (~2x faster than sequential!)
+          const [vis, secondVision] = await Promise.all([
+            callChat({
+              endpoint: defaultVisionEndpoint,
+              model: defaultVisionModel,
+              token: visionToken,
+              sessionKey: visionSessionKey,
+              text: isLivePageSource
+                ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
+                : "Transcribe the handwriting exactly. Output only the transcription. Preserve proper names; Bearden is a likely firm surname and must not be split into 'Bear den'.",
+              imageDataUrl: body.imageDataUrl,
+              mode: "vision",
+              maxTokens: 256,
+              temperature: 0.1
+            }),
+            callChat({
+              endpoint: defaultVisionEndpoint,
+              model: defaultVisionModel,
+              token: visionToken,
+              sessionKey: visionSessionKey,
+              text: "Independently transcribe this handwriting as ordinary conversational language. Pay special attention to short words, acronyms, ampersands, names, punctuation, and spaces between words. Output only your best complete reading. Do not answer the note.",
+              imageDataUrl: body.imageDataUrl,
+              mode: "vision",
+              maxTokens: 256,
+              temperature: 0.1
+            }).catch(() => ({ text: "" }))
+          ]);
           visionEndpointDownUntil = 0;
           const visionOutput = (vis.text || "").trim();
           const quotedTranscription = visionOutput.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
-          rawTranscription = (quotedTranscription?.[1] || visionOutput).trim();
-          let cleaned = rawTranscription;
-          if (rawTranscription) {
-            try { cleaned = await cleanHandwritingTranscription(rawTranscription); } catch {}
-          }
-          cleaned = normalizeKindleTranscription(cleaned);
-          const secondVision = await callChat({
-            endpoint: defaultVisionEndpoint,
-            model: defaultVisionModel,
-            token: visionToken,
-            sessionKey: visionSessionKey,
-            text: "Independently transcribe this handwriting as ordinary conversational language. Pay special attention to short words, acronyms, ampersands, names, punctuation, and spaces between words. Output only your best complete reading. Do not answer the note.",
-            imageDataUrl: body.imageDataUrl,
-            mode: "vision"
-          });
+          const primaryReading = (quotedTranscription?.[1] || visionOutput).trim();
           const secondOutput = (secondVision.text || "").trim();
           const secondQuoted = secondOutput.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
           const secondReading = (secondQuoted?.[1] || secondOutput).trim();
-          const readings = [rawTranscription, secondReading].filter(Boolean);
-          let reconciled;
-          try { reconciled = await reconcileHandwritingReadings(readings); }
-          catch { reconciled = calibrateHandwritingResult({ text: cleaned, alternatives: secondReading && secondReading !== cleaned ? [secondReading] : [], confidence: secondReading === rawTranscription ? 0.82 : 0.55 }, readings); }
+          rawTranscription = primaryReading || secondReading;
+          const normKey = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          const readings = [primaryReading, secondReading].filter(Boolean);
+          let reconciled = { text: "", alternatives: [], confidence: 0 };
+          if (rawTranscription) {
+            const cleaned = rawTranscription;
+            // Fast path: when both parallel vision passes agree (or only one returned), skip extra LLM cleanup/reconcile round-trips!
+            if (!secondReading || !primaryReading || normKey(primaryReading) === normKey(secondReading)) {
+              reconciled = { text: normalizeKindleTranscription(cleaned), alternatives: [], confidence: (primaryReading && secondReading) ? 0.92 : 0.85 };
+            } else {
+              const normalized = normalizeKindleTranscription(cleaned);
+              try { reconciled = await reconcileHandwritingReadings(readings); }
+              catch { reconciled = calibrateHandwritingResult({ text: normalized, alternatives: secondReading && secondReading !== normalized ? [secondReading] : [], confidence: 0.55 }, readings); }
+            }
+          }
           cleanedTranscription = reconciled.text;
           ocrAlternatives = reconciled.alternatives;
           ocrConfidence = reconciled.confidence;

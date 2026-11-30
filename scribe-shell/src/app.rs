@@ -906,7 +906,7 @@ impl App {
                     finished = Some((Err("Worker disconnected".to_string()), taken));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    if job.last_anim.elapsed().as_millis() >= 480 {
+                    if job.last_anim.elapsed().as_millis() >= 680 {
                         job.last_anim = Instant::now();
                         job.anim_frame = (job.anim_frame + 1) % 4;
                         let spinner = match job.anim_frame {
@@ -1018,8 +1018,6 @@ impl App {
                     let new_bottom_y = self.reply_bottom_world_y(&inline, crect);
                     self.paper_replies.push(inline);
                     self.sync_current_paper_page();
-                    self.store.save_paper_pages(&self.paper_pages);
-                    self.store.save_paper_replies(&self.paper_replies);
 
                     let vis_h_world = crect.h as f32 / self.paper_view.zoom;
                     let vis_bottom = self.paper_view.pan_y + vis_h_world - 130.0;
@@ -1028,7 +1026,9 @@ impl App {
                         self.paper_view.pan_y = target_pan.clamp(0.0, 9000.0);
                     }
                     self.screen = Screen::Paper;
+                    // Paint reply to e-ink immediately, then defer FAT32 JSON persistence to idle flush!
                     self.render(display, Waveform::Gl16);
+                    self.drafts_dirty_at = Some(Instant::now());
                 }
                 Err(e) => {
                     if self.should_queue_offline(&e) {
@@ -1513,7 +1513,7 @@ impl App {
         let start_rule = Self::reply_snapped_start_y(reply.start_y);
         let text_w_world = (crect.w - 168).max(200);
         let blocks = parse_rich_paper_blocks(&reply.text);
-        let mut total_lines: i32 = 1; // Signature line
+        let mut total_lines: i32 = 0;
         for blk in blocks {
             match blk {
                 RichPaperBlock::Rule => total_lines += 1,
@@ -1547,7 +1547,7 @@ impl App {
                 }
             }
         }
-        start_rule + total_lines.max(2) * line_step
+        start_rule + total_lines.max(1) * line_step
     }
 
     /// Renders ALL stacked Hermes replies onto the ruled paper with full Rich Text formatting:
@@ -1561,7 +1561,6 @@ impl App {
         let view = self.paper_view;
         let line_step = 84;
         let script_sz = (48.0 * view.zoom).clamp(24.0, 96.0);
-        let sig_sz = (36.0 * view.zoom).clamp(18.0, 72.0);
         let h1_sz = (42.0 * view.zoom).clamp(22.0, 84.0);
         let h2_sz = (34.0 * view.zoom).clamp(18.0, 68.0);
         let body_sans_sz = (31.0 * view.zoom).clamp(17.0, 62.0);
@@ -1574,26 +1573,6 @@ impl App {
                 continue;
             }
             let mut rule_wy = Self::reply_snapped_start_y(reply.start_y);
-
-            let (sig_sx, sig_sy) = view.world_to_screen(crect, 72, rule_wy - 54);
-            if sig_sy >= crect.y - 10 && sig_sy < crect.y + crect.h - 118 {
-                let host = if reply.host.is_empty() {
-                    self.cfg.active_host_label()
-                } else {
-                    reply.host.clone()
-                };
-                let sig_label = format!("— Hermes ({host})");
-                self.fonts.draw_script_text(
-                    canvas,
-                    sig_sx,
-                    sig_sy,
-                    &sig_label,
-                    sig_sz,
-                    DARK_GRAY,
-                    Some((crect.w - sig_sx - 32).max(120)),
-                );
-            }
-            rule_wy += line_step;
 
             for blk in parse_rich_paper_blocks(&reply.text) {
                 match blk {
@@ -3555,6 +3534,7 @@ impl App {
         if self.drafts_dirty_at.take().is_some() {
             self.sync_current_paper_page();
             self.store.save_paper_pages(&self.paper_pages);
+            self.store.save_paper_replies(&self.paper_replies);
             self.store.save_strokes("paper", &self.paper_strokes);
             self.store.save_strokes("builder", &self.builder_strokes);
             self.store.save_strokes("art", &self.art_strokes);
@@ -3922,14 +3902,7 @@ impl App {
                     let stitched = self
                         .paper_replies
                         .iter()
-                        .map(|r| {
-                            let h = if r.host.is_empty() {
-                                self.cfg.active_host_label()
-                            } else {
-                                r.host.clone()
-                            };
-                            format!("HERMES ({h}):\n{}", r.text)
-                        })
+                        .map(|r| r.text.clone())
                         .collect::<Vec<_>>()
                         .join("\n\n────────────────────────\n\n");
                     self.viewer_title = format!("Hermes ({})", self.cfg.active_host_label());
@@ -5032,9 +5005,10 @@ impl App {
         let fallback_png = png_owned.clone();
         let fallback_intent = intent_owned.clone();
 
+        let cached_base = self.bridge.cached_base();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut client = BridgeClient::new();
+            let mut client = BridgeClient::with_cached_base(cached_base);
             let res = client.send_note(
                 &cfg_clone,
                 &sess_id,
@@ -6134,10 +6108,10 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
     if min_x > max_x || min_y > max_y {
         return Err("No ink points to export".to_string());
     }
-    let pad = 64;
-    let raw_w = ((max_x - min_x) + pad * 2).max(240);
-    let raw_h = ((max_y - min_y) + pad * 2).max(160);
-    let max_dim = 1100.0f32;
+    let pad = 36;
+    let raw_w = ((max_x - min_x) + pad * 2).max(200);
+    let raw_h = ((max_y - min_y) + pad * 2).max(120);
+    let max_dim = 840.0f32;
     let scale = if raw_w as f32 > max_dim || raw_h as f32 > max_dim {
         (max_dim / raw_w as f32).min(max_dim / raw_h as f32)
     } else {

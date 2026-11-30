@@ -376,6 +376,8 @@ impl Canvas {
             let mut enc = png::Encoder::new(&mut out, self.width as u32, self.height as u32);
             enc.set_color(png::ColorType::Grayscale);
             enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.set_filter(png::FilterType::NoFilter);
             let mut writer = enc.write_header().map_err(|e| e.to_string())?;
             writer.write_image_data(&self.pixels).map_err(|e| e.to_string())?;
         }

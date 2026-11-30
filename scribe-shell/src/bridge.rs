@@ -303,6 +303,14 @@ impl BridgeClient {
         Self { active_base: None }
     }
 
+    pub fn with_cached_base(base: Option<String>) -> Self {
+        Self { active_base: base }
+    }
+
+    pub fn cached_base(&self) -> Option<String> {
+        self.active_base.clone()
+    }
+
     pub fn reset(&mut self) {
         self.active_base = None;
     }
