@@ -741,14 +741,12 @@ impl App {
             Screen::PinLock => self.draw_pin_lock(&mut display.canvas, w, h),
         }
 
-        if !self.status_log.is_empty() && !self.host_dropdown_open && self.keyboard.is_none() {
-            self.paint_terminal_status_strip(&mut display.canvas, w, h);
-        }
-
         if self.host_dropdown_open {
             self.draw_host_dropdown(&mut display.canvas, w, h);
         } else if let Some((ref mut kb, _)) = self.keyboard {
             kb.draw(&mut display.canvas, &self.fonts);
+        } else if !self.status_log.is_empty() {
+            self.paint_terminal_status_strip(&mut display.canvas, w, h);
         } else if self.toast.is_some() {
             self.paint_toast_box(&mut display.canvas, w, h);
         }
@@ -756,9 +754,11 @@ impl App {
         display.flush_full(waveform);
     }
 
+    /// Single unified sleek black bottom status/response bar (never overlaps zoom pills or draws a second box!).
     fn toast_box_rect(w: i32, h: i32) -> Rect {
-        let tw = (w - 160).min(1260);
-        Rect::new((w - tw) / 2, h - 148, tw, 84)
+        let x = 366;
+        let bw = (w - 366 - 230).max(520);
+        Rect::new(x, h - 96, bw, 76)
     }
 
     fn paint_toast_box(&self, canvas: &mut Canvas, w: i32, h: i32) {
@@ -786,38 +786,53 @@ impl App {
             tr.x + tr.w / 2,
             tr.y + tr.h / 2,
             &slice_str,
-            28.0,
+            27.0,
             true,
             WHITE,
-            Some(tr.w - 44),
+            Some(tr.w - 40),
         );
     }
 
     fn terminal_strip_rect(w: i32, h: i32) -> Rect {
-        // Sits cleanly at the bottom center of Paper/Builder/Newspaper (between zoom pills on left and Full pill on right)
-        Rect::new(368, h - 114, (w - 596).max(400), 92)
+        Self::toast_box_rect(w, h)
     }
 
     fn paint_terminal_status_strip(&self, canvas: &mut Canvas, w: i32, h: i32) {
-        let r = Self::terminal_strip_rect(w, h);
-        canvas.fill_rect(r, WHITE);
-        let lines: Vec<&String> = self.status_log.iter().rev().take(2).collect();
-        if let Some(prev) = lines.get(1) {
-            self.fonts.draw_text(canvas, r.x + 8, r.y + 8, prev, 22.0, false, MID_GRAY, Some(r.w - 16));
-        }
-        if let Some(curr) = lines.first() {
-            self.fonts.draw_text(canvas, r.x + 8, r.y + 44, curr, 24.0, false, DARK_GRAY, Some(r.w - 16));
+        let r = Self::toast_box_rect(w, h);
+        canvas.fill_rounded_rect(r, 16, BLACK, None);
+        if let Some(curr) = self.status_log.last() {
+            let clean = curr.trim_start_matches("> ").trim();
+            self.fonts.draw_centered(
+                canvas,
+                r.x + r.w / 2,
+                r.y + r.h / 2,
+                clean,
+                26.0,
+                true,
+                WHITE,
+                Some(r.w - 40),
+            );
         }
     }
 
-    /// Light-gray terminal-style status update at the bottom of the page (never a blocking popup!)
-    fn draw_busy_banner(&self, display: &mut Display, text: &str) {
+    /// Single unified black bottom bar for live Hermes progress (never draws a white box over the black bar!)
+    fn draw_busy_banner(&mut self, display: &mut Display, text: &str) {
+        self.toast = None;
         let w = display.width();
         let h = display.height();
-        let r = Self::terminal_strip_rect(w, h);
-        display.canvas.fill_rect(r, WHITE);
-        let line = format!("> [ ● ○ ○ ]  {text}");
-        self.fonts.draw_text(&mut display.canvas, r.x + 8, r.y + 44, &line, 24.0, false, DARK_GRAY, Some(r.w - 16));
+        let r = Self::toast_box_rect(w, h);
+        display.canvas.fill_rounded_rect(r, 16, BLACK, None);
+        let line = format!("[ ● ○ ○ ]  {text}");
+        self.fonts.draw_centered(
+            &mut display.canvas,
+            r.x + r.w / 2,
+            r.y + r.h / 2,
+            &line,
+            26.0,
+            true,
+            WHITE,
+            Some(r.w - 40),
+        );
         display.flush(r, Waveform::Du);
     }
 
@@ -873,7 +888,7 @@ impl App {
         // Smoothly scroll long responses inside the black bottom toast box instead of truncating statically!
         let mut toast_needs_redraw = false;
         let mut toast_expired = false;
-        if self.keyboard.is_none() && !self.host_dropdown_open {
+        if self.keyboard.is_none() && !self.host_dropdown_open && self.status_log.is_empty() {
             if let Some(ref mut t) = self.toast {
                 let total_chars = t.full_text.chars().count();
                 let window_chars = 66usize;
