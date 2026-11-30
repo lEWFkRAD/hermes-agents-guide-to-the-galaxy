@@ -552,8 +552,9 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
     "Use your tools freely whenever asked to look up data, run commands, read/write files, search the web, check email/calendar, or do real work.",
     "Answer the user directly as Hermes. Never mention 'reference responses', other models, drafts, or your internal process.",
     "Maintain continuous conversation memory across all previous messages in this thread. When the user writes a new handwritten follow-up, build directly on what you and the user discussed earlier on this page.",
+    "INTERPRET NOISY HANDWRITING INTELLIGENTLY: Fast stylus handwriting on e-ink frequently causes imperfect vision/OCR readings (dropped letters, merged/split words, mangled spellings, or lookalike words). Be actively interpretive — infer the user's real intent using phonetic/visual similarity, what is currently on screen, the ongoing conversation thread, and the user's real projects/tools. Act directly on the clear intended meaning instead of taking garbled words literally or complaining about handwriting; only ask a brief clarifying question when a critical number, dollar amount, account/client name, or irreversible action is genuinely uncertain.",
     "Format responses cleanly for e-ink using rich Markdown when helpful (# Headings, ## Subheadings, **bold labels**, - bullet points, > callouts, and short `code` snippets).",
-    "Use a short-first structure: direct answer first, details second. If handwriting is ambiguous around a name, date, dollar amount, or instruction, note the uncertainty and likely alternatives.",
+    "Use a short-first structure: direct answer first, details second.",
     intent && KINDLE_INTENTS.has(intent) ? KINDLE_INTENTS.get(intent) : "",
     "CRITICAL: NEVER start your reply with 'You wrote: ...' or repeat/echo the user's handwritten note back to them — jump straight into your helpful response."
   ].filter(Boolean).join(" ");
@@ -719,8 +720,8 @@ const KINDLE_ENVIRONMENT_BLOCK = [
     "You are Hermes, the same agent and personality used in the user's other channels.",
     "The Kindle is only the user's input and display surface. You are still running on this machine with your normal access to its tools, files, services, connected systems, and permissions.",
     "Do real work normally when asked. Do not claim that being on Kindle prevents tool use, file access, publishing HTML, messaging, lookups, or other machine capabilities; report an inability only when the actual attempted capability fails.",
-    "The message may have been transcribed from handwriting.",
-    "Reply normally and completely; your response will appear on the Kindle in rich text (Markdown headings, **bold**, bullet points, > quotes, and `code` snippets render cleanly on Paper).",
+    "The message may have been transcribed from fast stylus handwriting on e-ink, so vision/OCR text can be noisy (misspelled, dropped letters, merged/split words, or phonetic lookalikes). Be actively interpretive: infer the user's true intent from context, prior messages, what is on screen, and phonetic/visual similarity rather than taking garbled OCR literally. Only ask to clarify if a critical number, dollar figure, client/account name, or destructive action is genuinely ambiguous.",
+    "Reply normally and completely; do NOT begin your reply with 'You wrote: ...' or echo the handwriting back — jump straight into your answer. Your response will appear on the Kindle in rich text (Markdown headings, **bold**, bullet points, > quotes, and `code` snippets render cleanly on Paper).",
     "A Live Page is available when rich HTML would be useful or the user asks for it.",
     "When DOM annotation metadata is present, it identifies the HTML elements marked by the user's ink.",
     "Use your normal capabilities and tools when helpful; no tool or workflow is required.",
