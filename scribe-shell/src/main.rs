@@ -147,24 +147,22 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
         },
     ];
     app.builder_active_page_id = Some("pg-demo-1".to_string());
-    app.builder_strokes.push(Stroke {
-        color: BLACK,
-        points: vec![
-            (180, 260, 5), (1680, 260, 5), (1680, 440, 5), (180, 440, 5), (180, 260, 5),
-        ],
-    });
-    app.builder_strokes.push(Stroke {
-        color: BLACK,
-        points: vec![
-            (180, 520, 5), (900, 520, 5), (900, 1180, 5), (180, 1180, 5), (180, 520, 5),
-        ],
-    });
-    app.builder_strokes.push(Stroke {
-        color: BLACK,
-        points: vec![
-            (960, 520, 5), (1680, 520, 5), (1680, 1180, 5), (960, 1180, 5), (960, 520, 5),
-        ],
-    });
+    app.builder_tool = app::BuilderTool::Box;
+    if let Some(hdr) = app::build_shape_stroke(app::BuilderTool::Box, 140, 210, 1720, 410) {
+        app.builder_strokes.push(hdr);
+    }
+    if let Some(cols) = app::build_shape_stroke(app::BuilderTool::Split2, 140, 470, 1720, 1180) {
+        app.builder_strokes.push(cols);
+    }
+    if let Some(div) = app::build_shape_stroke(app::BuilderTool::Line, 140, 1260, 1720, 1265) {
+        app.builder_strokes.push(div);
+    }
+    if let Some(circ) = app::build_shape_stroke(app::BuilderTool::Circle, 1430, 520, 1650, 740) {
+        app.builder_strokes.push(circ);
+    }
+    app.builder_labels.push(app::BuilderLabel { x: 180, y: 310, text: "DALTON DAILY BRIEF".into() });
+    app.builder_labels.push(app::BuilderLabel { x: 180, y: 540, text: "STOCKS & METRICS".into() });
+    app.builder_labels.push(app::BuilderLabel { x: 970, y: 540, text: "WEATHER".into() });
     app.screen = Screen::Builder;
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("08_builder_blank.png"))?;
@@ -492,5 +490,35 @@ mod tests {
         reopened.remove_outbox_item(&listed[0]);
         assert_eq!(reopened.outbox_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_public_host_info_hides_ips_and_urls() {
+        assert_eq!(app::sanitize_public_host_info("100.64.0.21"), None);
+        assert_eq!(app::sanitize_public_host_info("http://100.64.0.21:8642"), None);
+        assert_eq!(app::sanitize_public_host_info("127.0.0.1:8791"), None);
+        assert_eq!(app::sanitize_public_host_info("host.example.ts.net"), None);
+        assert_eq!(app::sanitize_public_host_info("localhost"), None);
+        assert_eq!(
+            app::sanitize_public_host_info("onyx-linux"),
+            Some("onyx-linux".to_string())
+        );
+    }
+
+    #[test]
+    fn builder_shape_tools_generate_clean_geometry() {
+        let bx = app::build_shape_stroke(app::BuilderTool::Box, 100, 100, 400, 300).unwrap();
+        assert_eq!(bx.points.len(), 5);
+        assert_eq!(bx.points.first().unwrap().0, bx.points.last().unwrap().0);
+
+        let split = app::build_shape_stroke(app::BuilderTool::Split2, 100, 100, 500, 300).unwrap();
+        assert_eq!(split.points.len(), 7);
+        assert_eq!(split.points[5].0, 300);
+
+        let hline = app::build_shape_stroke(app::BuilderTool::Line, 100, 200, 500, 215).unwrap();
+        assert_eq!(hline.points[0].1, hline.points[1].1);
+
+        let circ = app::build_shape_stroke(app::BuilderTool::Circle, 100, 100, 300, 300).unwrap();
+        assert_eq!(circ.points.len(), 37);
     }
 }

@@ -118,10 +118,29 @@ pub const ART_BRUSHES: [BrushSpec; 5] = [
     BrushSpec { label: "White", base_size: 18, color: WHITE },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuilderTool {
+    Pen,
+    Box,
+    Split2,
+    Line,
+    Circle,
+    Label,
+    Erase,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuilderLabel {
+    pub x: i32,
+    pub y: i32,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum KeyboardTarget {
     PaperType,
     BuilderPrompt,
+    BuilderLabel,
     BuilderSaveName,
     NewspaperTopics,
     NewspaperPrompt,
@@ -179,6 +198,7 @@ enum BtnAction {
     NewsApply,
     // Builder (Multi-Format Build & Deployed Artifacts)
     BuilderNewPage,
+    BuilderSelectTool(BuilderTool),
     BuilderUndo,
     BuilderClear,
     BuilderOpenCode,
@@ -336,6 +356,11 @@ pub struct App {
     pub live_image: Option<Canvas>,
     pub live_html_source: String,
     pub builder_strokes: Vec<Stroke>,
+    pub builder_labels: Vec<BuilderLabel>,
+    pub builder_tool: BuilderTool,
+    builder_shape_anchor: Option<(i32, i32)>,
+    builder_shape_end: Option<(i32, i32)>,
+    builder_label_pos: Option<(i32, i32)>,
     pub builder_view: CanvasView,
     active_builder_stroke: Option<Stroke>,
     pub builder_prompt_pad_open: bool,
@@ -462,6 +487,11 @@ impl App {
             live_image,
             live_html_source,
             builder_strokes,
+            builder_labels: Vec::new(),
+            builder_tool: BuilderTool::Pen,
+            builder_shape_anchor: None,
+            builder_shape_end: None,
+            builder_label_pos: None,
             builder_view: CanvasView::default(),
             active_builder_stroke: None,
             builder_prompt_pad_open: false,
@@ -991,10 +1021,12 @@ impl App {
             let bullet = if is_sel { "●" } else { "○" };
             let title = format!("{bullet}  {}", host.label);
             self.fonts.draw_text(canvas, rr.x + 26, rr.y + 16, &title, 31.0, is_sel, BLACK, Some(rr.w - 280));
-            let sub = if host.is_local {
-                format!("Direct bridge · {}", host.machine)
-            } else {
-                format!("Fleet host · {}", host.machine)
+            let clean_machine = sanitize_public_host_info(&host.machine);
+            let sub = match (host.is_local, clean_machine.as_deref()) {
+                (true, Some(m)) => format!("Direct bridge · {m}"),
+                (true, None) => "Direct bridge · Local".to_string(),
+                (false, Some(m)) => format!("Hermes fleet · {m}"),
+                (false, None) => "Hermes fleet · Connected".to_string(),
             };
             self.fonts.draw_text(canvas, rr.x + 62, rr.y + 52, &sub, 22.0, false, DARK_GRAY, Some(rr.w - 280));
             let badge = if is_sel { "Active" } else { "Use" };
@@ -1704,8 +1736,8 @@ impl App {
             Some((pages_lbl.as_str(), BtnAction::BuilderOpenPages)),
         );
 
-        let bar_h = 112;
-        let bar_y = top + 8;
+        let bar_h = 104;
+        let bar_y = top + 6;
         let action_lbl = if self.live_image.is_some() { "Apply" } else { "Build" };
         let specs: [(&str, bool, BtnAction); 7] = [
             ("New", false, BtnAction::BuilderNewPage),
@@ -1720,11 +1752,45 @@ impl App {
         let gap = 12;
         let btn_w = (w - pad_x * 2 - gap * 6) / 7;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
-            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 14);
             self.draw_button(canvas, r, lbl, prim, act);
         }
 
-        let div_y = bar_y + bar_h - 4;
+        // Compact Wireframe Drawing Tool Strip (makes sketching clean layouts effortless on e-ink!)
+        let tool_y = bar_y + bar_h - 2;
+        let tool_h = 74;
+        canvas.fill_rect(Rect::new(0, tool_y - 4, w, tool_h + 6), LIGHT_BG);
+        let tools: [(&str, BuilderTool); 7] = [
+            ("Pen", BuilderTool::Pen),
+            ("Box", BuilderTool::Box),
+            ("2-Col", BuilderTool::Split2),
+            ("Line", BuilderTool::Line),
+            ("Circle", BuilderTool::Circle),
+            ("+ Label", BuilderTool::Label),
+            ("Erase", BuilderTool::Erase),
+        ];
+        for (i, (lbl, tool)) in tools.into_iter().enumerate() {
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), tool_y + 2, btn_w, tool_h - 10);
+            let active = self.builder_tool == tool;
+            let (fill, fg) = if active { (BLACK, WHITE) } else { (WHITE, BLACK) };
+            canvas.fill_rounded_rect(r, 10, fill, Some((if active { 4 } else { 2 }, BLACK)));
+            self.fonts.draw_centered(
+                canvas,
+                r.x + r.w / 2,
+                r.y + r.h / 2,
+                lbl,
+                26.0,
+                true,
+                fg,
+                Some(r.w - 12),
+            );
+            self.buttons.push(HitButton {
+                rect: r,
+                action: BtnAction::BuilderSelectTool(tool),
+            });
+        }
+
+        let div_y = tool_y + tool_h + 2;
         canvas.fill_rect(Rect::new(0, div_y, w, 4), BLACK);
 
         let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
@@ -1839,18 +1905,21 @@ impl App {
                     }
                 }
             }
-            if self.builder_strokes.is_empty() && self.active_builder_stroke.is_none() {
-                let box_r = Rect::new(crect.x + crect.w / 2 - 520, crect.y + 56, 1040, 86);
+            if self.builder_strokes.is_empty()
+                && self.builder_labels.is_empty()
+                && self.active_builder_stroke.is_none()
+            {
+                let box_r = Rect::new(crect.x + crect.w / 2 - 580, crect.y + 56, 1160, 86);
                 canvas.fill_rounded_rect(box_r, 14, WHITE, Some((2, RULE_GRAY)));
                 self.fonts.draw_centered(
                     canvas,
                     box_r.x + box_r.w / 2,
                     box_r.y + box_r.h / 2,
-                    "Sketch a wireframe, drag to pan, or tap Prompt -> Build.",
-                    27.0,
+                    "Use Box, 2-Col, Line, Circle, + Label, or Pen to wireframe -> tap Build.",
+                    26.0,
                     false,
                     DARK_GRAY,
-                    Some(box_r.w - 40),
+                    Some(box_r.w - 36),
                 );
             }
         }
@@ -1859,6 +1928,28 @@ impl App {
         }
         if let Some(ref s) = self.active_builder_stroke {
             draw_stroke_view(canvas, crect, s, view, None);
+        }
+        for lbl in &self.builder_labels {
+            let (sx, sy) = view.world_to_screen(crect, lbl.x, lbl.y);
+            if sx < crect.x - 400 || sx > crect.x + crect.w + 20 || sy < crect.y - 60 || sy > crect.y + crect.h + 20 {
+                continue;
+            }
+            let font_sz = (32.0 * view.zoom).clamp(18.0, 56.0);
+            let measured = self.fonts.measure_width(&lbl.text, font_sz, true);
+            let pill_w = (measured + 36).clamp(96, crect.w - 40);
+            let pill_h = (font_sz * 1.65).round() as i32;
+            let pr = Rect::new(sx.max(crect.x + 6), (sy - pill_h / 2).max(crect.y + 6), pill_w, pill_h);
+            canvas.fill_rounded_rect(pr, 8, WHITE, Some((3, BLACK)));
+            self.fonts.draw_text(
+                canvas,
+                pr.x + 18,
+                pr.y + (pill_h as f32 * 0.20) as i32,
+                &lbl.text,
+                font_sz,
+                true,
+                BLACK,
+                Some(pr.w - 24),
+            );
         }
     }
 
@@ -2684,11 +2775,19 @@ impl App {
         } else {
             format!("•••••• ({} chars)", self.cfg.remote_key.len())
         };
+        let mask_endpoint = |raw: &str| -> String {
+            let s = raw.trim();
+            if s.is_empty() {
+                "(not set)".to_string()
+            } else {
+                "Configured (private)".to_string()
+            }
+        };
 
         let rows: [(String, &str, BtnAction); 6] = [
-            (format!("Shatner Bridge URL:  {}", self.cfg.bridge_url), "Edit", BtnAction::EditBridgeUrl),
-            (format!("Onyx-Hermes URL:  {}", self.cfg.onyx_bridge_url), "Edit", BtnAction::EditOnyxUrl),
-            (format!("Fallback LAN URL:  {}", self.cfg.lan_url), "Edit", BtnAction::EditLanUrl),
+            (format!("Shatner Bridge:  {}", mask_endpoint(&self.cfg.bridge_url)), "Edit", BtnAction::EditBridgeUrl),
+            (format!("Onyx-Hermes Bridge:  {}", mask_endpoint(&self.cfg.onyx_bridge_url)), "Edit", BtnAction::EditOnyxUrl),
+            (format!("Fallback LAN Bridge:  {}", mask_endpoint(&self.cfg.lan_url)), "Edit", BtnAction::EditLanUrl),
             (format!("Remote Key:  {key_masked}"), "Edit", BtnAction::EditRemoteKey),
             (format!("Paper Style:  {}", if self.cfg.ruled_paper { "Ruled Lines" } else { "Blank White" }), "Toggle", BtnAction::ToggleRuled),
             (format!("Bridge Status ({}):  {}", self.cfg.active_host_label(), self.bridge_status), "Test Now", BtnAction::TestBridge),
@@ -3025,9 +3124,40 @@ impl App {
         let view = self.active_canvas_view();
         let (cx, cy) = view.screen_to_world(crect, sx, sy);
 
-        if matches!(tool, PenTool::Eraser) {
+        if matches!(tool, PenTool::Eraser)
+            || (self.screen == Screen::Builder && self.builder_tool == BuilderTool::Erase)
+        {
             self.erase_at(cx, cy, display);
             return;
+        }
+
+        if self.screen == Screen::Builder {
+            match self.builder_tool {
+                BuilderTool::Label => {
+                    self.builder_label_pos = Some((cx, cy));
+                    self.keyboard = Some((
+                        OnScreenKeyboard::new(
+                            "Place Wireframe Label",
+                            "e.g. HEADER, WEATHER, STOCKS, TASKS, FOOTER…",
+                            "Place Label",
+                            "",
+                        ),
+                        KeyboardTarget::BuilderLabel,
+                    ));
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                BuilderTool::Box | BuilderTool::Split2 | BuilderTool::Line | BuilderTool::Circle => {
+                    self.builder_shape_anchor = Some((cx, cy));
+                    self.builder_shape_end = Some((cx, cy));
+                    // Draw a crisp '+' anchor crosshair at the starting corner (instant A2 feedback)
+                    display.canvas.draw_thick_line_clipped(sx - 16, sy, sx + 16, sy, 4, BLACK, crect);
+                    display.canvas.draw_thick_line_clipped(sx, sy - 16, sx, sy + 16, 4, BLACK, crect);
+                    display.flush(Rect::new(sx - 22, sy - 22, 44, 44), Waveform::A2);
+                    return;
+                }
+                BuilderTool::Pen | BuilderTool::Erase => {}
+            }
         }
 
         // Richer, slightly thicker rollerball ink (5..12px at 1.0x on 300 PPI Scribe)
@@ -3087,8 +3217,14 @@ impl App {
         let view = self.active_canvas_view();
         let (cx, cy) = view.screen_to_world(crect, sx, sy);
 
-        if matches!(tool, PenTool::Eraser) {
+        if matches!(tool, PenTool::Eraser)
+            || (self.screen == Screen::Builder && self.builder_tool == BuilderTool::Erase)
+        {
             self.erase_at(cx, cy, display);
+            return;
+        }
+        if self.screen == Screen::Builder && self.builder_shape_anchor.is_some() {
+            self.builder_shape_end = Some((cx, cy));
             return;
         }
 
@@ -3169,6 +3305,17 @@ impl App {
 
     fn on_pen_up(&mut self, display: &mut Display) {
         self.flush_pending_pen(display);
+        if self.screen == Screen::Builder {
+            if let Some((x0, y0)) = self.builder_shape_anchor.take() {
+                let (x1, y1) = self.builder_shape_end.take().unwrap_or((x0, y0));
+                if let Some(shape) = build_shape_stroke(self.builder_tool, x0, y0, x1, y1) {
+                    self.builder_strokes.push(shape);
+                    self.drafts_dirty_at = Some(Instant::now());
+                }
+                self.render(display, Waveform::Du);
+                return;
+            }
+        }
         let committed = match self.screen {
             Screen::Paper => self.active_paper_stroke.take().map(|s| {
                 self.paper_strokes.push(s);
@@ -3264,27 +3411,27 @@ impl App {
     }
 
     fn erase_at(&mut self, cx: i32, cy: i32, display: &mut Display) {
-        let r2 = 34 * 34;
+        let r2 = 36 * 36;
         let (changed, kind) = match self.screen {
             Screen::Paper => {
                 let before = self.paper_strokes.len();
-                self.paper_strokes.retain(|s| {
-                    !s.points.iter().any(|&(px, py, _)| (px - cx).pow(2) + (py - cy).pow(2) <= r2)
-                });
+                self.paper_strokes.retain(|s| !stroke_hits_point(s, cx, cy, r2));
                 (self.paper_strokes.len() != before, "paper")
             }
             Screen::Builder => {
-                let before = self.builder_strokes.len();
-                self.builder_strokes.retain(|s| {
-                    !s.points.iter().any(|&(px, py, _)| (px - cx).pow(2) + (py - cy).pow(2) <= r2)
+                let before_s = self.builder_strokes.len();
+                let before_l = self.builder_labels.len();
+                self.builder_strokes.retain(|s| !stroke_hits_point(s, cx, cy, r2));
+                self.builder_labels.retain(|l| {
+                    let dx = cx - l.x;
+                    let dy = cy - l.y;
+                    !(dx >= -24 && dx <= 280 && dy.abs() <= 42)
                 });
-                (self.builder_strokes.len() != before, "builder")
+                (self.builder_strokes.len() != before_s || self.builder_labels.len() != before_l, "builder")
             }
             Screen::Art => {
                 let before = self.art_strokes.len();
-                self.art_strokes.retain(|s| {
-                    !s.points.iter().any(|&(px, py, _)| (px - cx).pow(2) + (py - cy).pow(2) <= r2)
-                });
+                self.art_strokes.retain(|s| !stroke_hits_point(s, cx, cy, r2));
                 (self.art_strokes.len() != before, "art")
             }
             _ => return,
@@ -3319,7 +3466,28 @@ impl App {
         }
 
         let hit = self.buttons.iter().find(|b| b.rect.contains(x, y)).map(|b| b.action.clone());
-        let Some(action) = hit else { return };
+        let Some(action) = hit else {
+            // In Builder with +Label tool active, finger tapping anywhere on canvas places a printed label!
+            if self.screen == Screen::Builder
+                && self.builder_tool == BuilderTool::Label
+                && !self.builder_prompt_pad_open
+                && self.canvas_rect.contains(x, y)
+            {
+                let (wx, wy) = self.builder_view.screen_to_world(self.canvas_rect, x, y);
+                self.builder_label_pos = Some((wx, wy));
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Place Wireframe Label",
+                        "e.g. HEADER, WEATHER, STOCKS, TASKS, FOOTER…",
+                        "Place Label",
+                        "",
+                    ),
+                    KeyboardTarget::BuilderLabel,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            return;
+        };
 
         match action {
             BtnAction::GoHome => {
@@ -3554,14 +3722,33 @@ impl App {
             BtnAction::NewsApply => self.submit_newspaper_edit("", display),
             // Dedicated Multi-Format Builder actions (Build & Deployed Artifacts)
             BtnAction::BuilderNewPage => self.new_builder_page(display),
+            BtnAction::BuilderSelectTool(tool) => {
+                self.builder_tool = tool;
+                self.builder_shape_anchor = None;
+                self.builder_shape_end = None;
+                let tip = match tool {
+                    BuilderTool::Pen => "Pen · Freehand draw or write",
+                    BuilderTool::Box => "Box · Drag corner-to-corner for crisp rectangles",
+                    BuilderTool::Split2 => "2-Col · Drag to draw a 2-column card layout",
+                    BuilderTool::Line => "Line · Drag for straight dividers (auto-snaps H/V)",
+                    BuilderTool::Circle => "Circle · Drag for crisp badges, charts & icons",
+                    BuilderTool::Label => "+ Label · Tap anywhere on canvas to drop printed text",
+                    BuilderTool::Erase => "Erase · Drag pen over any shape or label to delete",
+                };
+                self.set_toast(tip);
+                self.render(display, Waveform::Du);
+            }
             BtnAction::BuilderUndo => {
                 if self.builder_strokes.pop().is_some() {
                     self.store.save_strokes("builder", &self.builder_strokes);
+                    self.render(display, Waveform::Gl16);
+                } else if self.builder_labels.pop().is_some() {
                     self.render(display, Waveform::Gl16);
                 }
             }
             BtnAction::BuilderClear => {
                 self.builder_strokes.clear();
+                self.builder_labels.clear();
                 self.store.save_strokes("builder", &self.builder_strokes);
                 self.render(display, Waveform::Gl16);
             }
@@ -4106,6 +4293,21 @@ impl App {
                     return;
                 }
                 self.send_builder_prompt(text.trim(), display);
+            }
+            KeyboardTarget::BuilderLabel => {
+                let clean = text.trim();
+                if !clean.is_empty() {
+                    if let Some((lx, ly)) = self.builder_label_pos.take() {
+                        self.builder_labels.push(BuilderLabel {
+                            x: lx,
+                            y: ly,
+                            text: clean.to_string(),
+                        });
+                    }
+                } else {
+                    self.builder_label_pos = None;
+                }
+                self.render(display, Waveform::Gl16);
             }
             KeyboardTarget::BuilderSaveName => {
                 self.save_builder_page(text.trim(), display);
@@ -4793,22 +4995,35 @@ impl App {
     }
 
     fn send_builder_ink(&mut self, display: &mut Display) {
-        if self.builder_strokes.is_empty() {
-            self.set_toast("Sketch on the canvas or tap Prompt first.");
+        if self.builder_strokes.is_empty() && self.builder_labels.is_empty() {
+            self.set_toast("Sketch on the canvas, add shapes/labels, or tap Prompt first.");
             self.render(display, Waveform::Du);
             return;
         }
         let crect = self.canvas_rect;
         let local = Rect::new(0, 0, crect.w, crect.h);
-        let png_bytes = if self.live_image.is_some() {
+        let png_bytes = if self.live_image.is_some() || !self.builder_labels.is_empty() {
             let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
             self.paint_builder_canvas(&mut composite, local, CanvasView::default());
             composite.encode_png()
         } else {
             export_cropped_strokes_png(&self.builder_strokes)
         };
+        let label_note = if self.builder_labels.is_empty() {
+            None
+        } else {
+            let summary = self
+                .builder_labels
+                .iter()
+                .map(|l| format!("'{}'", l.text))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "Build this exact wireframe layout with high-craft bold e-ink styling and real looked-up data for sections labeled: {summary}."
+            ))
+        };
         match png_bytes {
-            Ok(bytes) => self.submit_builder_request(None, Some(&bytes), true, display),
+            Ok(bytes) => self.submit_builder_request(label_note.as_deref(), Some(&bytes), true, display),
             Err(e) => {
                 self.set_toast(format!("Markup export failed: {e}"));
                 self.render(display, Waveform::Du);
@@ -4817,12 +5032,12 @@ impl App {
     }
 
     fn send_builder_prompt(&mut self, prompt: &str, display: &mut Display) {
-        // If user also sketched wireframes/markups on the canvas, include them along with the prompt!
-        let has_ink = !self.builder_strokes.is_empty();
+        // If user also sketched wireframes/markups or placed labels on the canvas, include them!
+        let has_ink = !self.builder_strokes.is_empty() || !self.builder_labels.is_empty();
         let png_bytes = if has_ink {
             let crect = self.canvas_rect;
             let local = Rect::new(0, 0, crect.w, crect.h);
-            if self.live_image.is_some() {
+            if self.live_image.is_some() || !self.builder_labels.is_empty() {
                 let mut composite = Canvas::new(crect.w as usize, crect.h as usize);
                 self.paint_builder_canvas(&mut composite, local, CanvasView::default());
                 composite.encode_png().ok()
@@ -4848,6 +5063,7 @@ impl App {
                 Ok(_) => {
                     if consume_ink {
                         self.builder_strokes.clear();
+                        self.builder_labels.clear();
                         self.store.save_strokes("builder", &self.builder_strokes);
                     }
                     self.outbox_items = self.store.list_outbox();
@@ -4881,6 +5097,7 @@ impl App {
                 }
                 if consume_ink {
                     self.builder_strokes.clear();
+                    self.builder_labels.clear();
                     self.store.save_strokes("builder", &self.builder_strokes);
                 }
                 // Stay right on the Builder canvas and live-update the rendered HTML!
@@ -4912,6 +5129,7 @@ impl App {
                         Ok(_) => {
                             if consume_ink {
                                 self.builder_strokes.clear();
+                                self.builder_labels.clear();
                                 self.store.save_strokes("builder", &self.builder_strokes);
                             }
                             self.outbox_items = self.store.list_outbox();
@@ -5001,6 +5219,7 @@ impl App {
         self.live_image = None;
         self.live_html_source.clear();
         self.builder_strokes.clear();
+        self.builder_labels.clear();
         self.builder_view.reset();
         self.drafts_dirty_at = None;
         self.store.save_cached_live("", &self.live_revision, None);
@@ -5025,6 +5244,7 @@ impl App {
                 self.builder_deployed = resp.deployed;
                 self.builder_active_page_id = resp.active_id;
                 self.builder_strokes.clear();
+                self.builder_labels.clear();
                 self.store.save_strokes("builder", &self.builder_strokes);
                 let is_non_html = self
                     .builder_pages
@@ -5581,5 +5801,122 @@ fn draw_stroke_on(canvas: &mut Canvas, crect: Rect, stroke: &Stroke, override_co
         let (x0, y0, _) = pair[0];
         let (x1, y1, t1) = pair[1];
         canvas.draw_thick_line(crect.x + x0, crect.y + y0, crect.x + x1, crect.y + y1, t1, color);
+    }
+}
+
+/// Never leak IPv4/IPv6 addresses, Tailscale .ts.net domains, URLs, ports, or tokens in the Host dropdown UI.
+pub fn sanitize_public_host_info(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.contains(':')
+        || lower.contains('/')
+        || lower.contains('.')
+        || lower == "localhost"
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn dist_sq_point_to_segment(px: i32, py: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> i32 {
+    let dx = (x1 - x0) as f32;
+    let dy = (y1 - y0) as f32;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1.0 {
+        return (px - x0).pow(2) + (py - y0).pow(2);
+    }
+    let t = ((((px - x0) as f32) * dx + ((py - y0) as f32) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = x0 as f32 + t * dx;
+    let proj_y = y0 as f32 + t * dy;
+    let ex = px as f32 - proj_x;
+    let ey = py as f32 - proj_y;
+    (ex * ex + ey * ey).round() as i32
+}
+
+fn stroke_hits_point(s: &Stroke, cx: i32, cy: i32, r2: i32) -> bool {
+    if s.points.is_empty() {
+        return false;
+    }
+    if s.points.len() == 1 {
+        let (px, py, _) = s.points[0];
+        return (px - cx).pow(2) + (py - cy).pow(2) <= r2;
+    }
+    s.points
+        .windows(2)
+        .any(|w| dist_sq_point_to_segment(cx, cy, w[0].0, w[0].1, w[1].0, w[1].1) <= r2)
+}
+
+/// Builds a razor-sharp geometric wireframe stroke for the Builder shape tools.
+pub fn build_shape_stroke(tool: BuilderTool, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<Stroke> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    if dx.abs() < 18 && dy.abs() < 18 {
+        return None;
+    }
+    let w = 6;
+    match tool {
+        BuilderTool::Box => {
+            let l = x0.min(x1);
+            let r = x0.max(x1);
+            let t = y0.min(y1);
+            let b = y0.max(y1);
+            Some(Stroke {
+                color: BLACK,
+                points: vec![(l, t, w), (r, t, w), (r, b, w), (l, b, w), (l, t, w)],
+            })
+        }
+        BuilderTool::Split2 => {
+            let l = x0.min(x1);
+            let r = x0.max(x1);
+            let t = y0.min(y1);
+            let b = y0.max(y1);
+            let mid = (l + r) / 2;
+            Some(Stroke {
+                color: BLACK,
+                points: vec![
+                    (l, t, w),
+                    (r, t, w),
+                    (r, b, w),
+                    (l, b, w),
+                    (l, t, w),
+                    (mid, t, w),
+                    (mid, b, w),
+                ],
+            })
+        }
+        BuilderTool::Line => {
+            // Auto-snap cleanly to exact horizontal or vertical within ~14 degrees
+            let (ex, ey) = if dy.abs() * 4 < dx.abs() {
+                (x1, y0)
+            } else if dx.abs() * 4 < dy.abs() {
+                (x0, y1)
+            } else {
+                (x1, y1)
+            };
+            Some(Stroke {
+                color: BLACK,
+                points: vec![(x0, y0, w), (ex, ey, w)],
+            })
+        }
+        BuilderTool::Circle => {
+            let cx = (x0 + x1) as f32 * 0.5;
+            let cy = (y0 + y1) as f32 * 0.5;
+            let rx = ((x1 - x0).abs() as f32 * 0.5).max(12.0);
+            let ry = ((y1 - y0).abs() as f32 * 0.5).max(12.0);
+            let steps = 36;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let ang = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                let px = (cx + rx * ang.cos()).round() as i32;
+                let py = (cy + ry * ang.sin()).round() as i32;
+                pts.push((px, py, w));
+            }
+            Some(Stroke { color: BLACK, points: pts })
+        }
+        BuilderTool::Pen | BuilderTool::Label | BuilderTool::Erase => None,
     }
 }

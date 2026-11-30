@@ -57,6 +57,9 @@ bot_peers:
     assert.equal(pub[0].id, "shatner");
     for (const h of pub) {
       assert.equal("token" in h, false);
+      assert.equal("baseUrl" in h, false);
+      assert.equal("endpoint" in h, false);
+      assert.equal(/\d{1,3}(?:\.\d{1,3}){3}/.test(JSON.stringify(h)), false, `host entry leaked IP: ${JSON.stringify(h)}`);
     }
     const resolved = reg.resolveHost("mini");
     assert.equal(resolved.token, "secret-mini-token");
