@@ -9,6 +9,10 @@ mkdir -p /mnt/us/hermes-shell
 {
     echo "=== Hermes OS launch $(date) ==="
 
+    # Stop any orphaned/background hermes-shell so this launch cleanly takes over the display
+    killall -9 hermes-shell 2>/dev/null || true
+    sleep 1
+
     # Clear stale tmp files so /var/tmp never fills up
     rm -f /var/tmp/hermes-shell /var/tmp/koreader-fb.dump /var/tmp/koreader.sh /var/tmp/fbink /tmp/rf.png
 
