@@ -237,6 +237,9 @@ const ocrCleanupEndpoint = process.env.DIARY_OCR_CLEANUP_ENDPOINT || "http://127
 const ocrCleanupModel = process.env.DIARY_OCR_CLEANUP_MODEL || "qwen3.6-27b-nvfp4";
 const hermesEndpoint = process.env.HERMES_ENDPOINT || "http://127.0.0.1:8642/v1/chat/completions";
 const useDirectHermesApi = process.env.DIARY_USE_DIRECT_HERMES === "1";
+const directOcrEndpoint = process.env.DIARY_DIRECT_OCR_ENDPOINT || "";
+const directOcrModel = process.env.DIARY_DIRECT_OCR_MODEL || defaultVisionModel;
+const directOcrToken = process.env.DIARY_DIRECT_OCR_TOKEN || visionToken || "none";
 let visionEndpointDownUntil = 0;
 let hermesToken = "";
 
@@ -614,6 +617,54 @@ async function callChat({ endpoint, model, token, text, imageDataUrl, mode, hist
     throw new Error(json?.error?.message || `Model returned ${response.status}: ${raw.slice(0, 600)}`);
   }
   return { text: choiceText(json), endpoint, model, mode };
+}
+
+async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "") {
+  if (!directOcrEndpoint || !imageDataUrl) return null;
+  const started = Date.now();
+  const ctxHint = lastAssistantSnippet
+    ? ` Previous assistant reply (for disambiguating short/messy words only): "${lastAssistantSnippet.slice(0, 220)}"`
+    : "";
+  const systemPrompt = [
+    "Read this Kindle Scribe e-ink stylus input.",
+    "If it is handwritten words/text (even messy, cursive, or a single short word like 'png' or 'yes'), output ONLY raw JSON: {\"kind\":\"text\",\"text\":\"<exact transcription>\"}.",
+    "If it is a sketch, drawing, picture, diagram, or visual markup over a document (not just handwritten words), output ONLY raw JSON: {\"kind\":\"drawing\",\"text\":\"<any handwritten words if present, else empty>\"}.",
+    "Never answer the note. Output ONLY valid JSON.",
+    ctxHint
+  ].filter(Boolean).join(" ");
+  const resp = await fetchWithTimeout(directOcrEndpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(directOcrToken ? { authorization: `Bearer ${directOcrToken}` } : {})
+    },
+    body: JSON.stringify({
+      model: directOcrModel,
+      temperature: 0.0,
+      max_tokens: 180,
+      thinking: { type: "disabled" },
+      chat_template_kwargs: { enable_thinking: false },
+      messages: [
+        { role: "system", content: systemPrompt },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Transcribe or classify:" },
+            { type: "image_url", image_url: { url: imageDataUrl } }
+          ]
+        }
+      ]
+    })
+  }, 15_000, "direct OCR request");
+  if (!resp.ok) throw new Error(`Direct OCR HTTP ${resp.status}`);
+  const data = await resp.json();
+  const raw = String(choiceText(data) || "").trim();
+  const jsonMatch = raw.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) return null;
+  const parsed = JSON.parse(jsonMatch[0]);
+  const kind = parsed.kind === "drawing" ? "drawing" : "text";
+  const text = normalizeKindleTranscription(String(parsed.text || "").trim());
+  return { kind, text, durationMs: Date.now() - started };
 }
 
 async function cleanHandwritingTranscription(rawText) {
@@ -1359,13 +1410,45 @@ async function handleSend(req, res) {
       const isBuilderReq = body.intent === "build" || (isLivePageSource && body.intent !== "redline");
       const isMeetingReq = body.intent === "meeting-actions";
       const priorHistory = normalizeChatHistory(session.messages.slice(-16));
-      let promptText = body.text || (hasInk
-        ? (isBuilderReq
-          ? "Read the user's handwritten wireframe/markups in the image and build or update the e-ink HTML page."
-          : (priorHistory.length > 0
-            ? "Read the user's new handwritten follow-up in this image and continue our ongoing conversation naturally as Hermes, keeping full context from the prior turns above."
-            : "Read the user's handwriting in this image and reply naturally and concisely as Hermes."))
-        : "");
+      let directImageUrl = hasInk ? body.imageDataUrl : "";
+      let directMode = hasInk ? "vision" : "text";
+      let directTranscribed = "";
+      let directOcrMs = 0;
+
+      // Fast local OCR-to-text pass for Paper handwriting:
+      // Turns handwritten words into pure conversational text (identical to typing!) so Hermes
+      // keeps smooth conversational flow & full text history, while still passing the raw image
+      // whenever the user drew a sketch, diagram, or marked up an attached document!
+      if (hasInk && !isBuilderReq && !isLivePageSource && !body.text && directOcrEndpoint) {
+        const lastAssistant = [...priorHistory].reverse().find(m => m.role === "assistant")?.content || "";
+        try {
+          const ocr = await transcribeDirectPaperInk(body.imageDataUrl, lastAssistant);
+          if (ocr) {
+            directOcrMs = ocr.durationMs;
+            if (ocr.kind === "text" && ocr.text) {
+              directTranscribed = ocr.text;
+              directImageUrl = "";
+              directMode = "text";
+            } else if (ocr.kind === "drawing") {
+              directTranscribed = ocr.text ? `${ocr.text} [sketch]` : "[hand-drawn sketch]";
+            }
+          }
+        } catch (ocrErr) {
+          logSend({ kind: "direct-ocr-fallback", error: ocrErr.message });
+        }
+      }
+
+      let promptText = body.text || (directMode === "text" && directTranscribed
+        ? directTranscribed
+        : (hasInk
+          ? (isBuilderReq
+            ? "Read the user's handwritten wireframe/markups in the image and build or update the e-ink HTML page."
+            : (directTranscribed && directTranscribed !== "[hand-drawn sketch]"
+              ? `${directTranscribed.replace(/\s*\[sketch\]$/, "")}\n(See attached hand-drawn sketch/diagram.)`
+              : (priorHistory.length > 0
+                ? "Respond naturally to the user's hand-drawn sketch or note in this image, keeping full context from our ongoing conversation above."
+                : "Respond naturally and concisely to the user's hand-drawn sketch or note in this image.")))
+          : ""));
       if (isBuilderReq) {
         const curSnap = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
         const hasExistingHtml = curSnap?.page?.title
@@ -1378,7 +1461,7 @@ async function handleSend(req, res) {
       } else if (isMeetingReq) {
         promptText = `[Kindle Scribe Meeting Mode]\n${promptText}\nTurn these handwritten meeting notes into: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a concise Ready-to-Send Follow-Up Email Draft.`;
       }
-      if (!promptText && !hasInk) {
+      if (!promptText && !directImageUrl) {
         send(res, 400, JSON.stringify({ ok: false, error: "Nothing to send" }));
         return;
       }
@@ -1390,9 +1473,9 @@ async function handleSend(req, res) {
           token: activeToken,
           sessionKey: `kindle-direct-${session.id}`,
           text: promptText,
-          imageDataUrl: hasInk ? body.imageDataUrl : "",
+          imageDataUrl: directImageUrl,
           history: priorHistory,
-          mode: hasInk ? "vision" : "text",
+          mode: directMode,
           intent: body.intent || "",
           maxTokens: isBuilderReq ? 8192 : 900
         });
@@ -1414,7 +1497,7 @@ async function handleSend(req, res) {
         }
         const echo = stripYouWroteEcho(replyText);
         replyText = echo.cleaned;
-        const extractedHandwriting = echo.extracted;
+        const extractedHandwriting = directTranscribed || echo.extracted;
         let paperAttachments = [];
         if (!isBuilderReq && !isLivePageSource) {
           try {
@@ -1436,6 +1519,9 @@ async function handleSend(req, res) {
           target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct",
           agent: activeAgentLabel,
           sessionId: session.id,
+          mode: directMode,
+          ocrMs: directOcrMs,
+          ocrText: directTranscribed ? directTranscribed.slice(0, 80) : "",
           imageBytes,
           responseChars: replyText.length,
           attachments: paperAttachments.length,
