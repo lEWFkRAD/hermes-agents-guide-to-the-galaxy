@@ -17,7 +17,13 @@ import {
   renderPdfPageToPng,
   renderSpreadsheetPreviewHtml
 } from "./lib/artifact-renderer.mjs";
-import { createNewspaperStore, injectBlackletterMasthead } from "./lib/newspaper.mjs";
+import {
+  createNewspaperStore,
+  fetchDaltonWeather,
+  injectBlackletterMasthead,
+  loadUpcomingDeadlines,
+  renderExecutiveDailyAgendaHtml
+} from "./lib/newspaper.mjs";
 import { createSheetsStore } from "./lib/sheets-store.mjs";
 import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
@@ -528,6 +534,17 @@ function normalizeChatHistory(history = []) {
     .filter(Boolean);
 }
 
+function stripYouWroteEcho(rawReply = "") {
+  const text = String(rawReply || "").trim();
+  const match = text.match(/^You wrote:\s*["“]?([^"”\n]{1,400})["”]?\s*(?:\r?\n|$)/i);
+  if (!match) return { extracted: "", cleaned: text };
+  const cleaned = text.slice(match[0].length).trim();
+  return {
+    extracted: (match[1] || "").trim(),
+    cleaned: cleaned || text
+  };
+}
+
 function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
   const system = [
     "You are Hermes, the user's real tool-enabled agent running on this machine with full access to your normal tools, files, terminal, web search, MCP servers, databases, and connected fleet systems.",
@@ -538,9 +555,7 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
     "Format responses cleanly for e-ink using rich Markdown when helpful (# Headings, ## Subheadings, **bold labels**, - bullet points, > callouts, and short `code` snippets).",
     "Use a short-first structure: direct answer first, details second. If handwriting is ambiguous around a name, date, dollar amount, or instruction, note the uncertainty and likely alternatives.",
     intent && KINDLE_INTENTS.has(intent) ? KINDLE_INTENTS.get(intent) : "",
-    "When the user sends a handwritten image, begin your reply with one line:",
-    "You wrote: \"<short transcription of the handwriting>\"",
-    "then respond on the following lines."
+    "CRITICAL: NEVER start your reply with 'You wrote: ...' or repeat/echo the user's handwritten note back to them — jump straight into your helpful response."
   ].filter(Boolean).join(" ");
 
   const cleanHistory = normalizeChatHistory(history);
@@ -1392,8 +1407,9 @@ async function handleSend(req, res) {
             replyText = extracted.cleanReply || `Built "${afterPage.title}" in Builder.`;
           }
         }
-        const wroteMatch = replyText.match(/^You wrote:\s*["“]([^"”\n]{1,400})["”]/im);
-        const extractedHandwriting = (wroteMatch && wroteMatch[1] ? wroteMatch[1].trim() : "");
+        const echo = stripYouWroteEcho(replyText);
+        replyText = echo.cleaned;
+        const extractedHandwriting = echo.extracted;
         if (!session.title) {
           session.title = (body.text || extractedHandwriting || "Handwritten note").slice(0, 60);
         }
@@ -1676,6 +1692,7 @@ async function handleSend(req, res) {
         }
       }
       result.text = reconcileLivePageReply(result.text, pageChanged, afterLivePage);
+      result.text = stripYouWroteEcho(result.text).cleaned;
 
       if (!result.text || !result.text.trim()) {
         if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
@@ -2083,47 +2100,63 @@ async function handleNewspaperApi(req, res) {
 
     if (pathname === "/api/newspaper/morning-brief" && req.method === "POST") {
       const body = JSON.parse(await readBody(req, 20_000) || "{}");
-      // 1. Prefer Jeff's authentic Shatner blackletter "The Hermes Morning Edition" script when installed!
-      const localRefreshed = await newspaperStore.refreshEdition({ useLocalScript: true });
-      if (localRefreshed?.edition?.source === "hermes-morning-edition") {
-        logSend({ kind: "newspaper-morning-brief", source: "hermes-morning-edition", title: localRefreshed.edition.title });
-        send(res, 200, JSON.stringify({ ok: true, edition: localRefreshed.edition, topics: localRefreshed.topics, editions: localRefreshed.editions }));
-        return;
-      }
-      const snap = newspaperStore.snapshot();
       const todayStr = new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+      const [weather, deadlines] = await Promise.all([
+        fetchDaltonWeather().catch(() => []),
+        loadUpcomingDeadlines(notebookRuntime.hermesHome || "").catch(() => [])
+      ]);
+      // Distinct Executive Daily Agenda (focused checkable action sheet, separate from the Blackletter Newspaper!)
+      const snap = newspaperStore.snapshot();
       const prompt = [
-        "[Kindle Scribe Hermes Morning Edition Broadsheet]",
+        "[Kindle Scribe Executive Daily Agenda]",
         `Date: ${todayStr}`,
-        `Curated beats: ${snap.topics.join(", ")}`,
-        "Use your tools (web, files, calendar, mail, or wire headlines below) to compose today's printed 'The Hermes Morning Edition' front-page HTML broadsheet.",
-        "Visual requirements: high-contrast black-and-white print newspaper (Georgia/Times New Roman serif), classic masthead <h1>The Hermes Morning Edition</h1> with bordered left & right ears, double rule edition bar, bold centered banner lead story + italic deck, 2-column justified articles with 1px solid #000 vertical rules and dotted story dividers, solid-black-header right rail boxes (Weather · Dalton, Executive Priorities, The Wire), and double-ruled footer.",
-        "Wire snapshot for context:",
-        (await newspaperStore.getCurrentHtml()).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 3500),
-        "Return the complete standalone HTML document inside a single ```html ... ``` code block."
-      ].join("\n\n");
+        deadlines.length ? `Upcoming deadlines: ${deadlines.map(d => `${d.what} (${d.days}d)`).join("; ")}` : "",
+        "Use your tools (calendar, recent email/tasks, firm status) to return a concise JSON object with today's action agenda:",
+        `{"summary":"1-2 sentence executive focus for today","priorities":["4-6 concrete action items for today"],"morning":["2-3 morning focus items"],"afternoon":["2-3 afternoon follow-up items"]}`,
+        "Return ONLY valid JSON."
+      ].filter(Boolean).join("\n");
+      let agendaData = null;
       try {
         const aiRes = await callActiveAgentPrompt({
           req,
           agentHost: body.agentHost,
           promptText: prompt,
-          sessionKey: snap.edition?.sessionId || "newspaper-morning-brief",
-          maxTokens: 4096
+          sessionKey: `daily-agenda-${new Date().toISOString().slice(0, 10)}`,
+          maxTokens: 1200
         });
-        const extracted = extractHtmlFromReply(aiRes.text || "");
-        if (extracted.html) {
-          const saved = await newspaperStore.saveEditionHtml({
-            title: `The Hermes Morning Edition (${new Date().toISOString().slice(0, 10)})`,
-            html: injectBlackletterMasthead(extracted.html, notebookRuntime.hermesHome || ""),
-            source: "hermes-morning-brief"
-          });
-          send(res, 200, JSON.stringify({ ok: true, edition: saved.edition, topics: saved.topics, editions: saved.editions }));
-          return;
-        }
+        const raw = String(aiRes.text || "");
+        const m = raw.match(/\{[\s\S]*\}/);
+        if (m) agendaData = JSON.parse(m[0]);
       } catch {
-        /* fallback cleanly to deterministic blackletter broadsheet already compiled above */
+        /* fallback cleanly to live weather + deadlines agenda */
       }
-      send(res, 200, JSON.stringify({ ok: true, edition: localRefreshed.edition, topics: localRefreshed.topics, editions: localRefreshed.editions }));
+      const focusBlocks = [];
+      if (Array.isArray(agendaData?.morning) && agendaData.morning.length) {
+        focusBlocks.push({ label: "MORNING FOCUS (8:00 – 12:00)", items: agendaData.morning.slice(0, 5) });
+      } else {
+        focusBlocks.push({ label: "MORNING FOCUS (8:00 – 12:00)", lines: 4 });
+      }
+      if (Array.isArray(agendaData?.afternoon) && agendaData.afternoon.length) {
+        focusBlocks.push({ label: "AFTERNOON & FOLLOW-UPS (1:00 – 5:00)", items: agendaData.afternoon.slice(0, 5) });
+      } else {
+        focusBlocks.push({ label: "AFTERNOON & FOLLOW-UPS (1:00 – 5:00)", lines: 4 });
+      }
+      const agendaHtml = renderExecutiveDailyAgendaHtml({
+        dateLabel: todayStr,
+        weather,
+        deadlines,
+        priorities: Array.isArray(agendaData?.priorities) ? agendaData.priorities.slice(0, 6) : [],
+        focusBlocks,
+        briefSummary: String(agendaData?.summary || "").trim()
+      });
+      const saved = await newspaperStore.saveEditionHtml({
+        title: `Executive Daily Agenda (${new Date().toISOString().slice(0, 10)})`,
+        html: agendaHtml,
+        source: "executive-daily-agenda",
+        sessionId: snap.edition?.sessionId || `agenda-${new Date().toISOString().slice(0, 10)}`
+      });
+      logSend({ kind: "morning-brief-agenda", title: saved.edition.title });
+      send(res, 200, JSON.stringify({ ok: true, edition: saved.edition, topics: saved.topics, editions: saved.editions }));
       return;
     }
 
@@ -2215,9 +2248,32 @@ async function handleSheetsApi(req, res) {
       return;
     }
 
+    if (pathname === "/api/sheets/files" && req.method === "GET") {
+      const q = url.searchParams.get("q") || "";
+      const files = await sheetsStore.listLocalExcelFiles({ query: q, limit: 40 });
+      send(res, 200, JSON.stringify({ ok: true, files }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/open-file" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const wb = await sheetsStore.openLocalExcelFile(body.path || body.filePath || "");
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: wb }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/select-sheet" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const wb = await sheetsStore.selectSheet(body.id || "", Number(body.sheetIndex) || 0);
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: wb }));
+      return;
+    }
+
     if (pathname === "/api/sheets/export" && req.method === "POST") {
       const body = JSON.parse(await readBody(req, 20_000) || "{}");
-      const exported = await sheetsStore.exportXlsx(body.id || "");
+      const exported = await sheetsStore.exportXlsx(body.id || "", { saveNearSource: body.saveNearSource !== false });
       send(res, 200, JSON.stringify({ ok: true, path: exported.path, title: exported.workbook.title }));
       return;
     }

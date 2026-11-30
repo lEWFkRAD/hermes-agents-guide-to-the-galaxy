@@ -201,6 +201,21 @@ pub struct WorkbookSummary {
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
+pub struct ExcelFileEntry {
+    pub name: String,
+    #[serde(default)]
+    pub folder: String,
+    pub path: String,
+    #[serde(default)]
+    pub size: usize,
+    #[serde(default)]
+    pub ext: String,
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct SheetsResp {
     #[serde(default)]
     pub ok: bool,
@@ -597,15 +612,46 @@ impl BridgeClient {
         serde_json::from_value(val).map_err(|e| e.to_string())
     }
 
+    pub fn sheets_list_files(&mut self, cfg: &ShellConfig, query: &str) -> Result<Vec<ExcelFileEntry>, String> {
+        let path = if query.trim().is_empty() {
+            "/api/sheets/files".to_string()
+        } else {
+            format!("/api/sheets/files?q={}", url_encode_simple(query.trim()))
+        };
+        let val = self.call_json(cfg, "GET", &path, None, 15)?;
+        let list = val.get("files").cloned().unwrap_or_else(|| json!([]));
+        serde_json::from_value(list).map_err(|e| e.to_string())
+    }
+
+    pub fn sheets_open_file(&mut self, cfg: &ShellConfig, file_path: &str) -> Result<SheetsResp, String> {
+        let val = self.call_json(cfg, "POST", "/api/sheets/open-file", Some(&json!({ "path": file_path })), 30)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Failed to open Excel file").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn sheets_select_sheet(&mut self, cfg: &ShellConfig, id: &str, sheet_index: usize) -> Result<SheetsResp, String> {
+        let val = self.call_json(
+            cfg,
+            "POST",
+            "/api/sheets/select-sheet",
+            Some(&json!({ "id": id, "sheetIndex": sheet_index })),
+            12,
+        )?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
     pub fn sheets_update_cell(
         &mut self,
         cfg: &ShellConfig,
         id: &str,
+        sheet_index: usize,
         cell_ref: &str,
         raw: Option<&str>,
         citation: Option<(&str, &str)>,
     ) -> Result<SheetsResp, String> {
-        let mut body = json!({ "id": id, "cellRef": cell_ref });
+        let mut body = json!({ "id": id, "sheetIndex": sheet_index, "cellRef": cell_ref });
         if let Some(r) = raw {
             body["raw"] = json!(r);
         }
@@ -769,4 +815,16 @@ impl BridgeClient {
         }
         Ok(resp)
     }
+}
+
+fn url_encode_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

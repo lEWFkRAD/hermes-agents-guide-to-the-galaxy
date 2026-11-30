@@ -229,12 +229,48 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
         title: "Executive Firm Forecast".into(),
         session_id: "sheet-demo".into(),
         active_sheet: 0,
-        sheets: vec![bridge::SheetTab { name: "Forecast".into(), cols: 5, rows: 16, cells }],
+        sheets: vec![
+            bridge::SheetTab { name: "Forecast".into(), cols: 6, rows: 16, cells },
+            bridge::SheetTab { name: "Q3 Trial Bal".into(), cols: 6, rows: 16, cells: std::collections::HashMap::new() },
+            bridge::SheetTab { name: "AJEs".into(), cols: 6, rows: 16, cells: std::collections::HashMap::new() },
+            bridge::SheetTab { name: "Citations".into(), cols: 6, rows: 16, cells: std::collections::HashMap::new() },
+        ],
     });
     app.sheet_selected_cell = "B2".into();
     app.screen = Screen::Sheets;
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("14_sheets.png"))?;
+
+    // 16. Sheets with Big Accounting Numpad open
+    app.sheet_selected_cell = "C4".into();
+    app.sheet_numpad_buf = "=SUM(C2:C3)".into();
+    app.sheet_numpad_open = true;
+    app.render(&mut display, Waveform::Du);
+    display.canvas.save_png(&dir.join("16_sheets_numpad.png"))?;
+    app.sheet_numpad_open = false;
+
+    // 17. Real Shatner Excel File Browser
+    app.sheet_files = vec![
+        bridge::ExcelFileEntry {
+            name: "workpaper.xlsx".into(),
+            folder: "Home".into(),
+            path: "/demo/workpaper.xlsx".into(),
+            size: 48200,
+            ext: "xlsx".into(),
+            updated_at: "2026-11-29T18:00:00Z".into(),
+        },
+        bridge::ExcelFileEntry {
+            name: "Q4_Firm_Trial_Balance.xlsx".into(),
+            folder: "Documents/BeardenVault".into(),
+            path: "/demo/Q4_Firm_Trial_Balance.xlsx".into(),
+            size: 134500,
+            ext: "xlsx".into(),
+            updated_at: "2026-11-28T15:30:00Z".into(),
+        },
+    ];
+    app.screen = Screen::SheetFiles;
+    app.render(&mut display, Waveform::Gl16);
+    display.canvas.save_png(&dir.join("17_sheets_files.png"))?;
 
     // 15. Builder with slide-up Handwritten Prompt Pad open
     app.screen = Screen::Builder;
@@ -520,5 +556,15 @@ mod tests {
 
         let circ = app::build_shape_stroke(app::BuilderTool::Circle, 100, 100, 300, 300).unwrap();
         assert_eq!(circ.points.len(), 37);
+    }
+
+    #[test]
+    fn sheets_accounting_formatting_and_col_letters() {
+        assert_eq!(app::col_index_to_letters(0), "A");
+        assert_eq!(app::col_index_to_letters(25), "Z");
+        assert_eq!(app::col_index_to_letters(26), "AA");
+        assert_eq!(app::format_accounting_cell("145500"), ("145,500".to_string(), true));
+        assert_eq!(app::format_accounting_cell("-12400.5"), ("(12,400.50)".to_string(), true));
+        assert_eq!(app::format_accounting_cell("Advisory"), ("Advisory".to_string(), false));
     }
 }

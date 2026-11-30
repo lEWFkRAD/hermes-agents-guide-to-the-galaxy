@@ -1,5 +1,5 @@
 use crate::bridge::{
-    ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, FleetHostMeta,
+    ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, ExcelFileEntry, FleetHostMeta,
     NewspaperEdition, SendReply, SessionSummary, Workbook, WorkbookSummary,
 };
 use crate::config::{
@@ -27,6 +27,7 @@ pub enum Screen {
     BuilderPages,
     BuilderCode,
     Sheets,
+    SheetFiles,
     Art,
     ChatList,
     ChatView,
@@ -148,6 +149,7 @@ pub enum KeyboardTarget {
     SheetEditCitation,
     SheetPrompt,
     SheetNewTitle,
+    SheetFileSearch,
     ArtPrompt,
     SettingBridgeUrl,
     SettingOnyxUrl,
@@ -221,10 +223,21 @@ enum BtnAction {
     BuilderBackToCanvas,
     CodeScrollUp,
     CodeScrollDown,
-    // Excel / Sheets App (Interactive Grid + Formulas + Citations + AI)
+    // Excel / Sheets App (Interactive Grid + Real Shatner .xlsx Browser + Formulas + Citations + Numpad)
     SheetNew,
+    SheetOpenFiles,
+    SheetSearchFiles,
+    SheetOpenFilePath(String),
+    SheetBackToGrid,
+    SheetSelectTab(usize),
     SheetSelectCell(String),
     SheetEditCell,
+    SheetNumpadKey(String),
+    SheetNumpadBackspace,
+    SheetNumpadClear,
+    SheetNumpadQwerty,
+    SheetNumpadCancel,
+    SheetNumpadSave,
     SheetEditCitation,
     SheetExportXlsx,
     SheetPrompt,
@@ -232,6 +245,8 @@ enum BtnAction {
     SheetClearInk,
     SheetScrollUp,
     SheetScrollDown,
+    SheetScrollLeft,
+    SheetScrollRight,
     // Art
     ArtNew,
     ArtCycleBrush,
@@ -373,11 +388,16 @@ pub struct App {
     pub builder_active_page_id: Option<String>,
     pub code_scroll: usize,
 
-    // Dedicated Excel / Sheets App (Interactive Grid + Formulas + Citations + AI)
+    // Dedicated Excel / Sheets App (Interactive Grid + Real .xlsx Browser + Numpad + Citations + AI)
     pub sheets_list: Vec<WorkbookSummary>,
+    pub sheet_files: Vec<ExcelFileEntry>,
+    pub sheet_file_query: String,
     pub workbook: Option<Workbook>,
     pub sheet_selected_cell: String,
     pub sheet_row_offset: usize,
+    pub sheet_col_offset: usize,
+    pub sheet_numpad_open: bool,
+    pub sheet_numpad_buf: String,
     pub sheet_strokes: Vec<Stroke>,
     active_sheet_stroke: Option<Stroke>,
 
@@ -504,9 +524,14 @@ impl App {
             builder_active_page_id: None,
             code_scroll: 0,
             sheets_list: Vec::new(),
+            sheet_files: Vec::new(),
+            sheet_file_query: String::new(),
             workbook: None,
             sheet_selected_cell: "A1".to_string(),
             sheet_row_offset: 0,
+            sheet_col_offset: 0,
+            sheet_numpad_open: false,
+            sheet_numpad_buf: String::new(),
             sheet_strokes: Vec::new(),
             active_sheet_stroke: None,
             art_meta,
@@ -731,6 +756,7 @@ impl App {
             Screen::BuilderPages => self.draw_builder_pages(&mut display.canvas, w, h),
             Screen::BuilderCode => self.draw_builder_code(&mut display.canvas, w, h),
             Screen::Sheets => self.draw_sheets(&mut display.canvas, w, h),
+            Screen::SheetFiles => self.draw_sheet_files(&mut display.canvas, w, h),
             Screen::Art => self.draw_art(&mut display.canvas, w, h),
             Screen::ChatList => self.draw_chat_list(&mut display.canvas, w, h),
             Screen::ChatView => self.draw_text_viewer(&mut display.canvas, w, h, false),
@@ -1138,10 +1164,10 @@ impl App {
 
         let apps: [(&str, &str, &str, bool, BtnAction); 8] = [
             ("paper", "Paper", "Ink & Rich AI", true, BtnAction::OpenNewPaper),
-            ("newspaper", "Newspaper", "Curated Print", false, BtnAction::OpenNewspaper),
+            ("newspaper", "Newspaper", "Hermes Edition", false, BtnAction::OpenNewspaper),
             ("builder", "Builder", "Build & Deploy", false, BtnAction::OpenCurrentPage),
             ("sheets", "Sheets", "Excel & Cites", false, BtnAction::OpenSheets),
-            ("brief", "Morning Brief", "NYT Front Page", false, BtnAction::OpenMorningBrief),
+            ("brief", "Morning Brief", "Daily Agenda", false, BtnAction::OpenMorningBrief),
             ("meeting", "Meeting Pad", "Notes -> Actions", false, BtnAction::OpenMeetingPad),
             ("art", "Art Studio", "Sketch & AI Art", false, BtnAction::OpenArtStudio),
             ("chats", "Chats", "Fleet Threads", false, BtnAction::OpenChatHistory),
@@ -2182,20 +2208,21 @@ impl App {
             .map(|wb| wb.title.clone())
             .unwrap_or_else(|| "Hermes Sheets".to_string());
         let host = self.cfg.active_host_label();
-        let sub = format!("Interactive Excel · Formulas & Citations · {host}");
+        let tab_count = self.workbook.as_ref().map(|wb| wb.sheets.len()).unwrap_or(0);
+        let sub = format!("Excel & Citations · {tab_count} tab(s) · {host}");
         let top = self.draw_header(
             canvas,
             w,
             Some(("< Home", BtnAction::GoHome)),
             &wb_title,
             &sub,
-            Some(("Export .xlsx", BtnAction::SheetExportXlsx)),
+            Some(("Save .xlsx", BtnAction::SheetExportXlsx)),
         );
 
-        let bar_h = 112;
-        let bar_y = top + 8;
+        let bar_h = 104;
+        let bar_y = top + 6;
         let specs: [(&str, bool, BtnAction); 6] = [
-            ("New Book", false, BtnAction::SheetNew),
+            ("Open .xlsx", false, BtnAction::SheetOpenFiles),
             ("Edit Cell", false, BtnAction::SheetEditCell),
             ("Cite", false, BtnAction::SheetEditCitation),
             ("Clear Ink", false, BtnAction::SheetClearInk),
@@ -2203,16 +2230,36 @@ impl App {
             ("Send Ink", true, BtnAction::SheetSendInk),
         ];
         let pad_x = 18;
-        let gap = 14;
+        let gap = 12;
         let btn_w = (w - pad_x * 2 - gap * 5) / 6;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
-            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 14);
             self.draw_button(canvas, r, lbl, prim, act);
         }
 
-        // Formula + Citation Inspector strip for selected cell
-        let insp_y = bar_y + bar_h;
-        let insp_h = 128;
+        // Multi-Sheet Tab Strip (1-tap switching across tabs in real Excel workbooks!)
+        let tabs_y = bar_y + bar_h - 2;
+        let tabs_h = 66;
+        canvas.fill_rect(Rect::new(0, tabs_y, w, tabs_h), WHITE);
+        canvas.fill_rect(Rect::new(0, tabs_y, w, 2), BLACK);
+        if let Some(ref wb) = self.workbook.clone() {
+            let max_tabs = wb.sheets.len().min(6);
+            if max_tabs > 0 {
+                let tw = ((w - 36 - (max_tabs as i32 - 1) * 10) / max_tabs as i32).min(300);
+                for (ti, sh) in wb.sheets.iter().take(max_tabs).enumerate() {
+                    let is_act = ti == wb.active_sheet;
+                    let tr = Rect::new(18 + ti as i32 * (tw + 10), tabs_y + 8, tw, tabs_h - 16);
+                    let (fill, fg) = if is_act { (BLACK, WHITE) } else { (LIGHT_BG, BLACK) };
+                    canvas.fill_rounded_rect(tr, 8, fill, Some((2, BLACK)));
+                    self.fonts.draw_centered(canvas, tr.x + tr.w / 2, tr.y + tr.h / 2, &sh.name, 24.0, is_act, fg, Some(tr.w - 16));
+                    self.buttons.push(HitButton { rect: tr, action: BtnAction::SheetSelectTab(ti) });
+                }
+            }
+        }
+
+        // Sticky Formula + Citation Inspector strip for selected cell
+        let insp_y = tabs_y + tabs_h;
+        let insp_h = 116;
         canvas.fill_rect(Rect::new(0, insp_y, w, insp_h), LIGHT_BG);
         canvas.fill_rect(Rect::new(0, insp_y, w, 3), BLACK);
         canvas.fill_rect(Rect::new(0, insp_y + insp_h - 3, w, 3), BLACK);
@@ -2245,16 +2292,18 @@ impl App {
         };
 
         let fx_line = if raw_txt.starts_with('=') {
-            format!("{sel_ref}   fx: {raw_txt}   →   {val_txt}")
+            let (fmt_v, _) = format_accounting_cell(&val_txt);
+            format!("{sel_ref}   fx: {raw_txt}   =   {fmt_v}")
         } else if raw_txt.is_empty() {
-            format!("{sel_ref}   (empty — tap Edit Cell or write with pen)")
+            format!("{sel_ref}   (empty — tap Edit Cell for Accounting Numpad)")
         } else {
-            format!("{sel_ref}   value: {raw_txt}")
+            let (fmt_v, _) = format_accounting_cell(&raw_txt);
+            format!("{sel_ref}   value: {fmt_v}")
         };
-        self.fonts.draw_text(canvas, 32, insp_y + 18, &fx_line, 30.0, true, BLACK, Some(w - 64));
-        self.fonts.draw_text(canvas, 32, insp_y + 72, &cite_txt, 25.0, false, DARK_GRAY, Some(w - 64));
+        self.fonts.draw_text(canvas, 28, insp_y + 14, &fx_line, 29.0, true, BLACK, Some(w - 56));
+        self.fonts.draw_text(canvas, 28, insp_y + 64, &cite_txt, 24.0, false, DARK_GRAY, Some(w - 56));
 
-        // Interactive Spreadsheet Grid (Columns A..E, Rows 1..15 visible, scrollable)
+        // Interactive Spreadsheet Grid with FREEZE PANES (Row 1 + Col A pinned!) + 4-way scroll
         let grid_y = insp_y + insp_h;
         let footer_h = 104;
         let grid_h = h - grid_y - footer_h;
@@ -2262,58 +2311,82 @@ impl App {
         self.canvas_rect = crect;
         canvas.fill_rect(crect, WHITE);
 
-        let cols = 5usize;
-        let row_num_w = 96;
-        let col_w = (w - row_num_w - 24) / cols as i32;
-        let hdr_h = 68;
-        let row_h = 108;
-        let visible_rows = ((grid_h - hdr_h) / row_h).max(1) as usize;
+        let row_num_w = 88;
+        let frozen_col_a_w = 430;
+        let scroll_cols = 4usize; // 4 scrollable data columns beside frozen Col A
+        let data_col_w = (w - row_num_w - frozen_col_a_w - 16) / scroll_cols as i32;
+        let hdr_h = 62;
+        let row_h = 98;
+        let visible_rows = ((grid_h - hdr_h) / row_h).max(2) as usize;
 
-        // Column headers (A..E)
+        // Visible column indices: always Col 0 (A, frozen!) + 4 scrollable columns starting at (1 + sheet_col_offset)
+        let mut vis_cols: Vec<(usize, i32, i32)> = Vec::with_capacity(1 + scroll_cols);
+        vis_cols.push((0, row_num_w, frozen_col_a_w));
+        for sc in 0..scroll_cols {
+            let ci = 1 + self.sheet_col_offset + sc;
+            let cx = row_num_w + frozen_col_a_w + sc as i32 * data_col_w;
+            vis_cols.push((ci, cx, data_col_w));
+        }
+
+        // Column headers bar
         canvas.fill_rect(Rect::new(0, grid_y, w, hdr_h), LIGHT_BG);
-        canvas.fill_rect(Rect::new(0, grid_y + hdr_h - 2, w, 2), BLACK);
-        for c in 0..cols {
-            let cx = row_num_w + c as i32 * col_w;
-            let col_lbl = char::from(b'A' + c as u8).to_string();
-            canvas.fill_rect(Rect::new(cx, grid_y, 2, grid_h), RULE_GRAY);
-            self.fonts.draw_centered(canvas, cx + col_w / 2, grid_y + hdr_h / 2, &col_lbl, 28.0, true, BLACK, Some(col_w - 12));
+        canvas.fill_rect(Rect::new(0, grid_y + hdr_h - 3, w, 3), BLACK);
+        self.fonts.draw_centered(canvas, row_num_w / 2, grid_y + hdr_h / 2, "#", 24.0, true, DARK_GRAY, Some(row_num_w - 8));
+        for &(ci, cx, cw) in &vis_cols {
+            let col_lbl = col_index_to_letters(ci);
+            let rule_w = if ci == 1 + self.sheet_col_offset { 4 } else { 2 };
+            let rule_col = if ci == 1 + self.sheet_col_offset { BLACK } else { RULE_GRAY };
+            canvas.fill_rect(Rect::new(cx, grid_y, rule_w, grid_h), rule_col);
+            self.fonts.draw_centered(canvas, cx + cw / 2, grid_y + hdr_h / 2, &col_lbl, 27.0, true, BLACK, Some(cw - 12));
         }
 
         let wb_clone = self.workbook.clone();
-        let row_start = self.sheet_row_offset + 1;
         for vr in 0..visible_rows {
-            let r_num = row_start + vr;
+            // Freeze Row 1 at the top! Rows 2+ scroll with sheet_row_offset.
+            let r_num = if vr == 0 { 1 } else { 1 + self.sheet_row_offset + vr };
             let ry = grid_y + hdr_h + vr as i32 * row_h;
-            canvas.fill_rect(Rect::new(0, ry + row_h - 2, w, 2), RULE_GRAY);
-            self.fonts.draw_centered(canvas, row_num_w / 2, ry + row_h / 2, &r_num.to_string(), 25.0, true, DARK_GRAY, Some(row_num_w - 12));
+            let is_frozen_hdr = r_num == 1;
+            if is_frozen_hdr {
+                canvas.fill_rect(Rect::new(0, ry, w, row_h), LIGHT_BG);
+            } else if vr % 2 == 0 {
+                canvas.fill_rect(Rect::new(row_num_w, ry, w - row_num_w, row_h), 0xF7);
+            }
+            let row_rule_h = if is_frozen_hdr { 4 } else { 2 };
+            let row_rule_col = if is_frozen_hdr { BLACK } else { RULE_GRAY };
+            canvas.fill_rect(Rect::new(0, ry + row_h - row_rule_h, w, row_rule_h), row_rule_col);
+            self.fonts.draw_centered(canvas, row_num_w / 2, ry + row_h / 2, &r_num.to_string(), 24.0, true, DARK_GRAY, Some(row_num_w - 8));
 
-            for c in 0..cols {
-                let cx = row_num_w + c as i32 * col_w;
-                let cell_ref = format!("{}{}", char::from(b'A' + c as u8), r_num);
-                let cell_rect = Rect::new(cx + 2, ry + 2, col_w - 4, row_h - 4);
+            for &(ci, cx, cw) in &vis_cols {
+                let cell_ref = format!("{}{}", col_index_to_letters(ci), r_num);
+                let cell_rect = Rect::new(cx + 3, ry + 2, cw - 6, row_h - 6);
                 let is_sel = cell_ref == sel_ref;
                 if is_sel {
-                    canvas.fill_rounded_rect(cell_rect, 6, LIGHT_BG, Some((4, BLACK)));
+                    canvas.fill_rounded_rect(cell_rect, 6, WHITE, Some((5, BLACK)));
                 }
                 if let Some(ref wb) = wb_clone {
                     if let Some(sh) = wb.sheets.get(wb.active_sheet).or_else(|| wb.sheets.first()) {
                         if let Some(cell) = sh.cells.get(&cell_ref) {
-                            let disp = if !cell.value.is_empty() { &cell.value } else { &cell.raw };
-                            let is_header = r_num == 1;
-                            self.fonts.draw_text(
-                                canvas,
-                                cx + 14,
-                                ry + 34,
-                                disp,
-                                if is_header { 27.0 } else { 26.0 },
-                                is_header,
-                                BLACK,
-                                Some(col_w - 34),
-                            );
-                            if cell.citation.as_ref().map(|ct| !ct.source.is_empty()).unwrap_or(false) {
-                                let badge = Rect::new(cx + col_w - 48, ry + 8, 38, 30);
+                            let raw_disp = if !cell.value.is_empty() { &cell.value } else { &cell.raw };
+                            let (disp, is_num) = format_accounting_cell(raw_disp);
+                            let is_total = sh.cells.get(&format!("A{r_num}"))
+                                .map(|c| c.value.to_ascii_lowercase().contains("total") || c.value.to_ascii_lowercase().contains("net"))
+                                .unwrap_or(false);
+                            let bold = is_frozen_hdr || is_total || cell.raw.starts_with('=');
+                            let fsz = if is_frozen_hdr { 26.0 } else { 25.0 };
+                            let has_cite = cell.citation.as_ref().map(|ct| !ct.source.is_empty()).unwrap_or(false);
+                            let max_text_w = cw - if has_cite { 56 } else { 26 };
+                            if is_num && !is_frozen_hdr {
+                                let tw = self.fonts.measure_width(&disp, fsz, bold).min(max_text_w);
+                                let tx = (cx + cw - 16 - tw).max(cx + 10);
+                                self.fonts.draw_text(canvas, tx, ry + 32, &disp, fsz, bold, BLACK, Some(max_text_w));
+                            } else {
+                                self.fonts.draw_text(canvas, cx + 14, ry + 32, &disp, fsz, bold, BLACK, Some(max_text_w));
+                            }
+                            if has_cite {
+                                let bx = if is_num && !is_frozen_hdr { cx + 8 } else { cx + cw - 42 };
+                                let badge = Rect::new(bx, ry + 8, 34, 28);
                                 canvas.fill_rounded_rect(badge, 6, BLACK, None);
-                                self.fonts.draw_centered(canvas, badge.x + badge.w / 2, badge.y + badge.h / 2, "c", 20.0, true, WHITE, Some(30));
+                                self.fonts.draw_centered(canvas, badge.x + badge.w / 2, badge.y + badge.h / 2, "c", 19.0, true, WHITE, Some(28));
                             }
                         }
                     }
@@ -2324,6 +2397,8 @@ impl App {
                 });
             }
         }
+        // Re-stroke the vertical freeze divider between Col A and scrollable columns
+        canvas.fill_rect(Rect::new(row_num_w + frozen_col_a_w, grid_y, 4, grid_h), BLACK);
 
         // Render pen markups drawn directly over the spreadsheet
         for s in &self.sheet_strokes {
@@ -2333,22 +2408,131 @@ impl App {
             draw_stroke_on(canvas, crect, s, None);
         }
 
-        // Bottom row scroll & hint bar
+        // Bottom 4-way navigation & hint bar
         let fy = h - footer_h;
         canvas.fill_rect(Rect::new(0, fy, w, 3), BLACK);
         canvas.fill_rect(Rect::new(0, fy + 3, w, footer_h - 3), WHITE);
         self.fonts.draw_text(
             canvas,
-            32,
+            28,
             fy + 34,
-            "Tap any cell to select · Write/circle cells with pen -> Send Ink · [c] = cited cell",
-            24.0,
+            "Row 1 & Col A frozen · Swipe or tap arrows · Circle cells -> Send Ink",
+            23.0,
             false,
             DARK_GRAY,
-            Some(w - 440),
+            Some(w - 720),
         );
-        self.draw_button(canvas, Rect::new(w - 392, fy + 18, 174, 68), "Rows Up", false, BtnAction::SheetScrollUp);
-        self.draw_button(canvas, Rect::new(w - 202, fy + 18, 174, 68), "Rows Dn", false, BtnAction::SheetScrollDown);
+        self.draw_button(canvas, Rect::new(w - 676, fy + 16, 152, 70), "< Cols", false, BtnAction::SheetScrollLeft);
+        self.draw_button(canvas, Rect::new(w - 512, fy + 16, 152, 70), "Cols >", false, BtnAction::SheetScrollRight);
+        self.draw_button(canvas, Rect::new(w - 348, fy + 16, 156, 70), "Rows ^", false, BtnAction::SheetScrollUp);
+        self.draw_button(canvas, Rect::new(w - 180, fy + 16, 156, 70), "Rows v", false, BtnAction::SheetScrollDown);
+
+        if self.sheet_numpad_open {
+            self.draw_sheet_numpad(canvas, w, h);
+        }
+    }
+
+    fn draw_sheet_numpad(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        self.buttons.clear();
+        let pad_h = 840;
+        let py = h - pad_h;
+        canvas.fill_rect(Rect::new(0, py, w, pad_h), WHITE);
+        canvas.fill_rect(Rect::new(0, py, w, 6), BLACK);
+
+        // Formula & Value Preview Box
+        let disp_r = Rect::new(36, py + 24, w - 72, 92);
+        canvas.fill_rounded_rect(disp_r, 12, LIGHT_BG, Some((3, BLACK)));
+        let label = format!("Cell {}:   {}_", self.sheet_selected_cell, self.sheet_numpad_buf);
+        self.fonts.draw_text(canvas, disp_r.x + 24, disp_r.y + 26, &label, 34.0, true, BLACK, Some(disp_r.w - 48));
+
+        let rows: [[(&str, &str); 5]; 4] = [
+            [("7", "7"), ("8", "8"), ("9", "9"), ("/", "/"), ("SUM(", "SUM(")],
+            [("4", "4"), ("5", "5"), ("6", "6"), ("*", "*"), ("AVG(", "AVG(")],
+            [("1", "1"), ("2", "2"), ("3", "3"), ("-", "-"), (":", ":")],
+            [("0", "0"), (".", "."), ("(", "("), (")", ")"), ("+", "+")],
+        ];
+        let gx = 36;
+        let gap = 16;
+        let kw = (w - gx * 2 - gap * 4) / 5;
+        let kh = 118;
+        let mut ky = py + 140;
+        for row in rows {
+            for (ci, (lbl, val)) in row.into_iter().enumerate() {
+                let kr = Rect::new(gx + ci as i32 * (kw + gap), ky, kw, kh);
+                self.draw_button(canvas, kr, lbl, false, BtnAction::SheetNumpadKey(val.to_string()));
+            }
+            ky += kh + 14;
+        }
+        // Bottom action row: = | Del | Clear | ABC (KB) | Cancel | Save
+        let bw = (w - gx * 2 - gap * 5) / 6;
+        let acts: [(&str, bool, BtnAction); 6] = [
+            ("=", false, BtnAction::SheetNumpadKey("=".to_string())),
+            ("Del", false, BtnAction::SheetNumpadBackspace),
+            ("Clear", false, BtnAction::SheetNumpadClear),
+            ("ABC (KB)", false, BtnAction::SheetNumpadQwerty),
+            ("Cancel", false, BtnAction::SheetNumpadCancel),
+            ("Save", true, BtnAction::SheetNumpadSave),
+        ];
+        for (i, (lbl, prim, act)) in acts.into_iter().enumerate() {
+            let br = Rect::new(gx + i as i32 * (bw + gap), ky + 4, bw, 122);
+            self.draw_button(canvas, br, lbl, prim, act);
+        }
+    }
+
+    fn draw_sheet_files(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let host = self.cfg.active_host_label();
+        let sub = if self.sheet_file_query.is_empty() {
+            format!("Real .xlsx / .csv files on {host} (Desktop, Documents, Vault, Filecabinet)")
+        } else {
+            format!("Filter: '{}' · {} file(s) found on {host}", self.sheet_file_query, self.sheet_files.len())
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Sheet", BtnAction::SheetBackToGrid)),
+            "Open Excel Workbook",
+            &sub,
+            Some(("+ New Book", BtnAction::SheetNew)),
+        );
+
+        let bar_y = top + 12;
+        self.draw_button(canvas, Rect::new(36, bar_y, 260, 82), "Search Files", false, BtnAction::SheetSearchFiles);
+        self.draw_button(canvas, Rect::new(316, bar_y, 220, 82), "Refresh", false, BtnAction::SheetOpenFiles);
+
+        let mut y = bar_y + 106;
+        let files = self.sheet_files.clone();
+        if files.is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                h / 2,
+                "No .xlsx or .csv workbooks found in watched folders. Tap + New Book to start one.",
+                30.0,
+                false,
+                DARK_GRAY,
+                Some(w - 160),
+            );
+            return;
+        }
+        let row_h = 114;
+        for f in files.into_iter().take(15) {
+            if y + row_h > h - 40 {
+                break;
+            }
+            let r = Rect::new(36, y, w - 72, row_h - 14);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let kb = (f.size as f32 / 1024.0).max(0.1);
+            let ext_tag = f.ext.to_ascii_uppercase();
+            let badge = Rect::new(r.x + 18, r.y + 22, 108, 54);
+            canvas.fill_rounded_rect(badge, 8, BLACK, None);
+            self.fonts.draw_centered(canvas, badge.x + badge.w / 2, badge.y + badge.h / 2, &ext_tag, 22.0, true, WHITE, Some(96));
+            self.fonts.draw_text(canvas, r.x + 146, r.y + 18, &f.name, 30.0, true, BLACK, Some(r.w - 370));
+            let meta = format!("Folder: {}  ·  {kb:.1} KB", f.folder);
+            self.fonts.draw_text(canvas, r.x + 146, r.y + 56, &meta, 23.0, false, DARK_GRAY, Some(r.w - 370));
+            let open_r = Rect::new(r.x + r.w - 196, r.y + 14, 174, 72);
+            self.draw_button(canvas, open_r, "Open", true, BtnAction::SheetOpenFilePath(f.path.clone()));
+            y += row_h;
+        }
     }
 
     fn draw_builder_code(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
@@ -2962,12 +3146,22 @@ impl App {
                         self.render(display, Waveform::Gl16);
                     }
                     Screen::Sheets => {
-                        if dy < -60 {
-                            self.sheet_row_offset += 4;
-                            self.render(display, Waveform::Gl16);
-                        } else if dy > 60 {
-                            self.sheet_row_offset = self.sheet_row_offset.saturating_sub(4);
-                            self.render(display, Waveform::Gl16);
+                        if !self.sheet_numpad_open {
+                            if dy.abs() >= dx.abs() {
+                                if dy < -60 {
+                                    self.sheet_row_offset += 4;
+                                    self.render(display, Waveform::Gl16);
+                                } else if dy > 60 {
+                                    self.sheet_row_offset = self.sheet_row_offset.saturating_sub(4);
+                                    self.render(display, Waveform::Gl16);
+                                }
+                            } else if dx < -60 {
+                                self.sheet_col_offset = (self.sheet_col_offset + 2).min(20);
+                                self.render(display, Waveform::Gl16);
+                            } else if dx > 60 {
+                                self.sheet_col_offset = self.sheet_col_offset.saturating_sub(2);
+                                self.render(display, Waveform::Gl16);
+                            }
                         }
                     }
                     Screen::Reply | Screen::ChatView => {
@@ -3006,8 +3200,8 @@ impl App {
                     }
                     return;
                 }
-                // On Sheets, allow pen to draw markups directly on the grid (finger taps select cells!)
-                let on_button = if matches!(self.screen, Screen::Sheets) {
+                // On Sheets, allow pen to draw markups directly on the grid (unless Accounting Numpad is open!)
+                let on_button = if matches!(self.screen, Screen::Sheets) && !self.sheet_numpad_open {
                     !self.canvas_rect.contains(x, y)
                 } else {
                     self.buttons.iter().any(|b| b.rect.contains(x, y))
@@ -3558,19 +3752,19 @@ impl App {
                 self.news_view.reset();
                 self.render(display, Waveform::Gl16);
                 if self.cfg.air_gap {
-                    self.set_toast("Air-Gap ON · Showing cached NYT Morning Brief.");
+                    self.set_toast("Air-Gap ON · Showing cached Executive Daily Agenda.");
                     self.render(display, Waveform::Du);
                 } else {
                     self.draw_busy_banner(
                         display,
-                        &format!("Compiling NYT front-page Morning Brief via {}…", self.cfg.active_host_label()),
+                        &format!("Compiling Executive Daily Agenda via {}…", self.cfg.active_host_label()),
                     );
                     match self.bridge.newspaper_morning_brief(&self.cfg) {
                         Ok(st) => {
                             self.news_topics = st.topics;
                             self.news_edition = st.edition;
                             self.news_strokes.clear();
-                            self.draw_busy_banner(display, "Rendering broadsheet print layout…");
+                            self.draw_busy_banner(display, "Rendering Executive Daily Agenda…");
                             let crect = self.canvas_rect;
                             if let Ok(png) = self.bridge.newspaper_render_png(&self.cfg, crect.w, crect.h) {
                                 if let Ok(img) = Canvas::decode_image(&png) {
@@ -3578,17 +3772,17 @@ impl App {
                                         .news_edition
                                         .as_ref()
                                         .map(|e| e.title.as_str())
-                                        .unwrap_or("Morning Brief");
+                                        .unwrap_or("Executive Daily Agenda");
                                     self.store.save_cached_newspaper(title, Some(&png));
                                     self.news_image = Some(img);
                                 }
                             }
                             self.status_log.clear();
-                            self.set_toast("NYT Front-Page Morning Brief ready.");
+                            self.set_toast("Executive Daily Agenda ready · Check off tasks with pen.");
                         }
                         Err(e) => {
                             self.status_log.clear();
-                            self.set_toast(format!("Morning Brief failed: {e}"));
+                            self.set_toast(format!("Daily Agenda failed: {e}"));
                         }
                     }
                     self.render(display, Waveform::Gc16Full);
@@ -3889,23 +4083,144 @@ impl App {
                 ));
                 self.render(display, Waveform::Du);
             }
+            BtnAction::SheetOpenFiles => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Connect to browse Excel files.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.sheet_numpad_open = false;
+                self.draw_busy_banner(display, "Scanning workstation for .xlsx / .csv files…");
+                match self.bridge.sheets_list_files(&self.cfg, &self.sheet_file_query) {
+                    Ok(files) => {
+                        self.sheet_files = files;
+                        self.screen = Screen::SheetFiles;
+                    }
+                    Err(e) => self.set_toast(format!("File scan failed: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetSearchFiles => {
+                let cur = self.sheet_file_query.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Search Excel Files",
+                        "Filename or folder keyword (empty = show all)…",
+                        "Search",
+                        &cur,
+                    ),
+                    KeyboardTarget::SheetFileSearch,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetOpenFilePath(file_path) => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Connect to open workbook.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(display, "Loading Excel workbook & citations…");
+                match self.bridge.sheets_open_file(&self.cfg, &file_path) {
+                    Ok(resp) => {
+                        if let Some(wb) = resp.workbook {
+                            let title = wb.title.clone();
+                            let tabs = wb.sheets.len();
+                            self.workbook = Some(wb);
+                            self.set_toast(format!("Opened {title} ({tabs} tab(s))"));
+                        }
+                        self.sheets_list = resp.workbooks;
+                        self.sheet_selected_cell = "A1".to_string();
+                        self.sheet_row_offset = 0;
+                        self.sheet_col_offset = 0;
+                        self.sheet_strokes.clear();
+                        self.sheet_numpad_open = false;
+                        self.screen = Screen::Sheets;
+                    }
+                    Err(e) => self.set_toast(format!("Open failed: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetBackToGrid => {
+                self.screen = Screen::Sheets;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetSelectTab(tab_idx) => {
+                if let Some(ref mut wb) = self.workbook {
+                    wb.active_sheet = tab_idx.min(wb.sheets.len().saturating_sub(1));
+                }
+                let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                if !self.cfg.air_gap && !id.is_empty() {
+                    if let Ok(resp) = self.bridge.sheets_select_sheet(&self.cfg, &id, tab_idx) {
+                        if let Some(wb) = resp.workbook {
+                            self.workbook = Some(wb);
+                        }
+                    }
+                }
+                self.sheet_row_offset = 0;
+                self.sheet_col_offset = 0;
+                self.sheet_selected_cell = "A1".to_string();
+                self.sheet_strokes.clear();
+                self.render(display, Waveform::Gl16);
+            }
             BtnAction::SheetSelectCell(cell_ref) => {
                 self.sheet_selected_cell = cell_ref;
                 self.render(display, Waveform::Du);
             }
             BtnAction::SheetEditCell => {
-                let cur = self.current_sheet_cell_raw();
-                let title = format!("Edit Cell {}", self.sheet_selected_cell);
+                self.sheet_numpad_buf = self.current_sheet_cell_raw();
+                self.sheet_numpad_open = true;
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadKey(k) => {
+                self.sheet_numpad_buf.push_str(&k);
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadBackspace => {
+                self.sheet_numpad_buf.pop();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadClear => {
+                self.sheet_numpad_buf.clear();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadQwerty => {
+                self.sheet_numpad_open = false;
+                let cur = self.sheet_numpad_buf.clone();
+                let title = format!("Edit Cell {} (Text / Formula)", self.sheet_selected_cell);
                 self.keyboard = Some((
                     OnScreenKeyboard::new(
                         &title,
-                        "Enter value or formula (e.g. =SUM(B2:B4))…",
+                        "Enter label, value, or formula (e.g. =SUM(B2:B10))…",
                         "Save Cell",
                         &cur,
                     ),
                     KeyboardTarget::SheetEditCell,
                 ));
                 self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadCancel => {
+                self.sheet_numpad_open = false;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetNumpadSave => {
+                self.sheet_numpad_open = false;
+                let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                let active_sh = self.workbook.as_ref().map(|w| w.active_sheet).unwrap_or(0);
+                let cell = self.sheet_selected_cell.clone();
+                let val = self.sheet_numpad_buf.trim().to_string();
+                if !self.cfg.air_gap && !id.is_empty() {
+                    self.draw_busy_banner(display, &format!("Saving {cell}…"));
+                    match self.bridge.sheets_update_cell(&self.cfg, &id, active_sh, &cell, Some(&val), None) {
+                        Ok(resp) => {
+                            if let Some(wb) = resp.workbook {
+                                self.workbook = Some(wb);
+                            }
+                            self.sheets_list = resp.workbooks;
+                        }
+                        Err(e) => self.set_toast(format!("Cell update failed: {e}")),
+                    }
+                }
+                self.render(display, Waveform::Gl16);
             }
             BtnAction::SheetEditCitation => {
                 let cur = self.current_sheet_cell_citation();
@@ -3923,15 +4238,15 @@ impl App {
             }
             BtnAction::SheetExportXlsx => {
                 if self.cfg.air_gap {
-                    self.set_toast("Air-Gap ON · Connect to export .xlsx.");
+                    self.set_toast("Air-Gap ON · Connect to save .xlsx.");
                     self.render(display, Waveform::Du);
                     return;
                 }
                 let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
-                self.draw_busy_banner(display, "Exporting .xlsx with Citations sheet…");
+                self.draw_busy_banner(display, "Saving .xlsx with formulas & Excel citation comments…");
                 match self.bridge.sheets_export_xlsx(&self.cfg, &id) {
-                    Ok(p) => self.set_toast(format!("Exported .xlsx -> {p}")),
-                    Err(e) => self.set_toast(format!("Export failed: {e}")),
+                    Ok(p) => self.set_toast(format!("Saved .xlsx -> {p}")),
+                    Err(e) => self.set_toast(format!("Save failed: {e}")),
                 }
                 self.render(display, Waveform::Gl16);
             }
@@ -3959,6 +4274,14 @@ impl App {
             }
             BtnAction::SheetScrollDown => {
                 self.sheet_row_offset += 5;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetScrollLeft => {
+                self.sheet_col_offset = self.sheet_col_offset.saturating_sub(2);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetScrollRight => {
+                self.sheet_col_offset = (self.sheet_col_offset + 2).min(20);
                 self.render(display, Waveform::Gl16);
             }
             // Art actions
@@ -4346,10 +4669,11 @@ impl App {
             }
             KeyboardTarget::SheetEditCell => {
                 let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                let active_sh = self.workbook.as_ref().map(|w| w.active_sheet).unwrap_or(0);
                 let cell = self.sheet_selected_cell.clone();
                 if !self.cfg.air_gap {
                     self.draw_busy_banner(display, &format!("Updating cell {cell}…"));
-                    match self.bridge.sheets_update_cell(&self.cfg, &id, &cell, Some(text.trim()), None) {
+                    match self.bridge.sheets_update_cell(&self.cfg, &id, active_sh, &cell, Some(text.trim()), None) {
                         Ok(resp) => {
                             if let Some(wb) = resp.workbook {
                                 self.workbook = Some(wb);
@@ -4363,13 +4687,14 @@ impl App {
             }
             KeyboardTarget::SheetEditCitation => {
                 let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                let active_sh = self.workbook.as_ref().map(|w| w.active_sheet).unwrap_or(0);
                 let cell = self.sheet_selected_cell.clone();
                 let mut parts = text.trim().splitn(2, '|');
                 let src = parts.next().unwrap_or("").trim();
                 let note = parts.next().unwrap_or("").trim();
                 if !self.cfg.air_gap {
                     self.draw_busy_banner(display, &format!("Saving citation on {cell}…"));
-                    match self.bridge.sheets_update_cell(&self.cfg, &id, &cell, None, Some((src, note))) {
+                    match self.bridge.sheets_update_cell(&self.cfg, &id, active_sh, &cell, None, Some((src, note))) {
                         Ok(resp) => {
                             if let Some(wb) = resp.workbook {
                                 self.workbook = Some(wb);
@@ -4397,9 +4722,21 @@ impl App {
                         self.sheets_list = resp.workbooks;
                         self.sheet_selected_cell = "A1".to_string();
                         self.sheet_row_offset = 0;
+                        self.sheet_col_offset = 0;
                         self.sheet_strokes.clear();
+                        self.screen = Screen::Sheets;
                     }
                 }
+                self.render(display, Waveform::Gl16);
+            }
+            KeyboardTarget::SheetFileSearch => {
+                self.sheet_file_query = text.trim().to_string();
+                if !self.cfg.air_gap {
+                    if let Ok(files) = self.bridge.sheets_list_files(&self.cfg, &self.sheet_file_query) {
+                        self.sheet_files = files;
+                    }
+                }
+                self.screen = Screen::SheetFiles;
                 self.render(display, Waveform::Gl16);
             }
             KeyboardTarget::ArtPrompt => {
@@ -5690,10 +6027,10 @@ fn parse_rich_paper_blocks(text: &str) -> Vec<RichPaperBlock> {
     blocks
 }
 
-/// Strips leading markdown `> ... Reasoning:` blockquote preambles so only Hermes's
-/// actual rich-text answer gets written onto the ruled paper.
+/// Strips leading markdown `> ... Reasoning:` blockquote preambles and any stray `You wrote: ...` echo
+/// so only Hermes's actual rich-text answer gets written onto the ruled paper.
 fn clean_reply_for_paper(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
     if trimmed.starts_with('>') && trimmed.contains("Reasoning:") {
         let mut out = Vec::new();
         let mut in_quote = true;
@@ -5709,10 +6046,24 @@ fn clean_reply_for_paper(raw: &str) -> String {
         }
         let joined = out.join("\n").trim().to_string();
         if !joined.is_empty() {
-            return joined;
+            return strip_you_wrote_line(&joined);
         }
     }
-    trimmed.to_string()
+    trimmed = trimmed.trim();
+    strip_you_wrote_line(trimmed)
+}
+
+fn strip_you_wrote_line(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("you wrote:") {
+        if let Some(pos) = s.find('\n') {
+            let rest = s[pos + 1..].trim();
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    s.to_string()
 }
 
 /// Tight-crops strokes to their bounding box (+ margin) and downscales cleanly if wide,
@@ -5934,4 +6285,61 @@ pub fn build_shape_stroke(tool: BuilderTool, x0: i32, y0: i32, x1: i32, y1: i32)
         }
         BuilderTool::Pen | BuilderTool::Label | BuilderTool::Erase => None,
     }
+}
+
+/// Converts a 0-based column index into Excel column letters (0 -> "A", 25 -> "Z", 26 -> "AA").
+pub fn col_index_to_letters(idx: usize) -> String {
+    let mut n = idx + 1;
+    let mut out = String::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        out.insert(0, char::from(b'A' + rem as u8));
+        n = (n - 1) / 26;
+    }
+    if out.is_empty() { "A".to_string() } else { out }
+}
+
+/// Formats numeric spreadsheet values in clean accounting style (thousand commas, parentheses for negatives).
+pub fn format_accounting_cell(raw: &str) -> (String, bool) {
+    let s = raw.trim();
+    if s.is_empty() {
+        return (String::new(), false);
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        if !v.is_finite() {
+            return (s.to_string(), false);
+        }
+        let neg = v < 0.0;
+        let abs = v.abs();
+        let rounded_int = (abs - abs.round()).abs() < 1e-6;
+        let formatted_abs = if rounded_int {
+            add_thousands_commas(&format!("{}", abs.round() as i64))
+        } else {
+            let full = format!("{abs:.2}");
+            if let Some((whole, frac)) = full.split_once('.') {
+                format!("{}.{frac}", add_thousands_commas(whole))
+            } else {
+                add_thousands_commas(&full)
+            }
+        };
+        let out = if neg {
+            format!("({formatted_abs})")
+        } else {
+            formatted_abs
+        };
+        return (out, true);
+    }
+    (s.to_string(), false)
+}
+
+fn add_thousands_commas(digits: &str) -> String {
+    let chars: Vec<char> = digits.chars().collect();
+    let mut out = String::with_capacity(chars.len() + chars.len() / 3);
+    for (i, ch) in chars.iter().enumerate() {
+        if i > 0 && (chars.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*ch);
+    }
+    out
 }
