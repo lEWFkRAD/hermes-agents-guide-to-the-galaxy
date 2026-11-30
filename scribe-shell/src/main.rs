@@ -366,7 +366,28 @@ fn main() {
     sync_remote_snapshot(&app, &display, &remote_shared);
 
     let mut last_snap = std::time::Instant::now();
+    let mut last_wall = std::time::SystemTime::now();
+    let mut last_mono = std::time::Instant::now();
     loop {
+        // Detect Linux hardware suspend/resume (CLOCK_REALTIME jumps while CLOCK_MONOTONIC freezes).
+        // When the Kindle wakes from powerd sleep or magnetic cover, reset input state & reclaim /dev/fb0!
+        let now_wall = std::time::SystemTime::now();
+        let now_mono = std::time::Instant::now();
+        let mono_ms = now_mono.duration_since(last_mono).as_millis() as i64;
+        let wall_ms = now_wall
+            .duration_since(last_wall)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        last_wall = now_wall;
+        last_mono = now_mono;
+        if wall_ms - mono_ms > 3000 {
+            eprintln!("hermes-shell: hardware resume detected (wall_jump={}ms), reclaiming display & input", wall_ms - mono_ms);
+            input.reset_after_resume();
+            app.on_hardware_resume(&mut display);
+            sync_remote_snapshot(&app, &display, &remote_shared);
+            continue;
+        }
+
         let events = input.poll_events(12);
         let mut needs_snapshot = false;
         let mut saw_pen_only = false;

@@ -335,6 +335,8 @@ pub struct App {
 
     // Hardware sleep & executive PIN lock state
     pub sleeping: bool,
+    last_power_at: Option<Instant>,
+    ignore_power_until: Option<Instant>,
     saved_frontlight: (i32, i32),
     pin_entry: String,
     pin_return_screen: Screen,
@@ -477,6 +479,8 @@ impl App {
             toast: None,
             last_tap_at: None,
             sleeping: false,
+            last_power_at: None,
+            ignore_power_until: None,
             saved_frontlight: (0, 0),
             pin_entry: String::new(),
             pin_return_screen: Screen::Home,
@@ -622,22 +626,46 @@ impl App {
 
     pub fn enter_sleep(&mut self, display: &mut Display) {
         self.flush_all_drafts();
-        self.saved_frontlight = read_frontlight();
+        let cur_fl = read_frontlight();
+        if cur_fl.0 > 0 || cur_fl.1 > 0 {
+            self.saved_frontlight = cur_fl;
+        }
         write_frontlight(0, 0);
         self.sleeping = true;
+        self.last_power_at = Some(Instant::now());
         self.keyboard = None;
         self.draw_sleep_cover(display);
     }
 
     pub fn wake_from_sleep(&mut self, display: &mut Display) {
         self.sleeping = false;
-        write_frontlight(self.saved_frontlight.0, self.saved_frontlight.1);
+        self.last_power_at = Some(Instant::now());
+        if self.saved_frontlight.0 > 0 || self.saved_frontlight.1 > 0 {
+            write_frontlight(self.saved_frontlight.0, self.saved_frontlight.1);
+        }
+        if !self.cfg.air_gap {
+            // Gently ensure Wi-Fi + Tailscale come back up cleanly after sleep
+            set_wifi_radio(true);
+            let _ = std::process::Command::new("sh")
+                .args(["-c", "if [ -f /mnt/us/koreader/plugins/tailscale.koplugin/tsctl.sh ]; then sh /mnt/us/koreader/plugins/tailscale.koplugin/tsctl.sh start >/dev/null 2>&1 & fi"])
+                .spawn();
+        }
         if !self.cfg.pin_code.trim().is_empty() && self.screen != Screen::PinLock {
             self.pin_return_screen = self.screen;
             self.pin_entry.clear();
             self.screen = Screen::PinLock;
         }
         self.render(display, Waveform::Gc16Full);
+    }
+
+    /// Called automatically by the event loop whenever Linux hardware suspend/resume is detected.
+    /// Prevents powerd/KEY_POWER races from ever locking the screen or leaving Amazon's screensaver painted.
+    pub fn on_hardware_resume(&mut self, display: &mut Display) {
+        // Ignore the wake press of KEY_POWER for 2s so waking from powerd sleep never re-sleeps hermes-shell!
+        self.ignore_power_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+        // Brief pause lets Kindle powerd finish clearing its screensaver before we reclaim /dev/fb0
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        self.wake_from_sleep(display);
     }
 
     fn draw_sleep_cover(&mut self, display: &mut Display) {
@@ -3087,9 +3115,30 @@ impl App {
     // ---- Input Handling ---------------------------------------------------
 
     pub fn handle_event(&mut self, ev: InputEvent, display: &mut Display) {
-        // While sleeping, ignore all touches/pen input; only PowerButton wakes cleanly.
+        // Debounce PowerButton & ignore wake-button echoes right after Linux suspend/resume
+        if matches!(ev, InputEvent::PowerButton) {
+            if let Some(until) = self.ignore_power_until {
+                if Instant::now() < until {
+                    return;
+                }
+            }
+            if let Some(prev) = self.last_power_at {
+                if prev.elapsed().as_millis() < 1200 {
+                    return;
+                }
+            }
+        }
+
+        // While on the Hermes sleep cover, ANY PowerButton, FingerTap, FingerSwipe, or PenDown wakes cleanly!
+        // (Prevents ever getting stuck/frozen after USB plug-in, magnetic cover wake, or powerd desync.)
         if self.sleeping {
-            if matches!(ev, InputEvent::PowerButton) {
+            if matches!(
+                ev,
+                InputEvent::PowerButton
+                    | InputEvent::FingerTap { .. }
+                    | InputEvent::FingerSwipe { .. }
+                    | InputEvent::PenDown { .. }
+            ) {
                 self.wake_from_sleep(display);
             }
             return;
