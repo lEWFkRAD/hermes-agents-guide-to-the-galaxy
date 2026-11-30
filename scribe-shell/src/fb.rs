@@ -354,6 +354,55 @@ impl Canvas {
         }
     }
 
+    /// Blits a grayscale image scaled cleanly into `dest`, clipped to `clip`.
+    /// Used for inline Paper attachments (images, PDFs, DOCX, XLSX) in world coordinates.
+    pub fn blit_scaled_clipped_gray(&mut self, src: &Canvas, dest: Rect, clip: Rect) {
+        if src.width == 0 || src.height == 0 || dest.w <= 0 || dest.h <= 0 {
+            return;
+        }
+        let max_x = (dest.x + dest.w).min(clip.x + clip.w).min(self.width as i32);
+        let max_y = (dest.y + dest.h).min(clip.y + clip.h).min(self.height as i32);
+        let min_x = dest.x.max(clip.x).max(0);
+        let min_y = dest.y.max(clip.y).max(0);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+        let scale_x = src.width as f32 / dest.w as f32;
+        let scale_y = src.height as f32 / dest.h as f32;
+        let sw = src.width;
+        let sh = src.height;
+        let downsample = scale_x > 1.35 || scale_y > 1.35;
+        for py in min_y..max_y {
+            let fy = ((py - dest.y) as f32 + 0.5) * scale_y;
+            let sy = (fy.floor() as usize).min(sh - 1);
+            let sy1 = (sy + 1).min(sh - 1);
+            let srow0 = sy * sw;
+            let srow1 = sy1 * sw;
+            let drow = py as usize * self.width;
+            if downsample {
+                for px in min_x..max_x {
+                    let fx = ((px - dest.x) as f32 + 0.5) * scale_x;
+                    let sx = (fx.floor() as usize).min(sw - 1);
+                    let sx1 = (sx + 1).min(sw - 1);
+                    // Crisp 2x2 min-biased average keeps thin PDF/chart lines dark and legible on e-ink
+                    let p00 = src.pixels[srow0 + sx] as u32;
+                    let p10 = src.pixels[srow0 + sx1] as u32;
+                    let p01 = src.pixels[srow1 + sx] as u32;
+                    let p11 = src.pixels[srow1 + sx1] as u32;
+                    let avg = (p00 + p10 + p01 + p11) / 4;
+                    let dark = p00.min(p10).min(p01).min(p11);
+                    self.pixels[drow + px as usize] = ((avg * 2 + dark) / 3) as u8;
+                }
+            } else {
+                for px in min_x..max_x {
+                    let fx = ((px - dest.x) as f32 + 0.5) * scale_x;
+                    let sx = (fx.floor() as usize).min(sw - 1);
+                    self.pixels[drow + px as usize] = src.pixels[srow0 + sx];
+                }
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub fn crop(&self, rect: Rect) -> Canvas {
         let r = rect.clamp(self.width as i32, self.height as i32);
@@ -376,6 +425,8 @@ impl Canvas {
             let mut enc = png::Encoder::new(&mut out, self.width as u32, self.height as u32);
             enc.set_color(png::ColorType::Grayscale);
             enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.set_filter(png::FilterType::NoFilter);
             let mut writer = enc.write_header().map_err(|e| e.to_string())?;
             writer.write_image_data(&self.pixels).map_err(|e| e.to_string())?;
         }

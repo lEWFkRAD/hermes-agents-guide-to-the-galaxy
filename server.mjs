@@ -17,8 +17,15 @@ import {
   renderPdfPageToPng,
   renderSpreadsheetPreviewHtml
 } from "./lib/artifact-renderer.mjs";
-import { createNewspaperStore, injectBlackletterMasthead } from "./lib/newspaper.mjs";
+import {
+  createNewspaperStore,
+  fetchDaltonWeather,
+  injectBlackletterMasthead,
+  loadUpcomingDeadlines,
+  renderExecutiveDailyAgendaHtml
+} from "./lib/newspaper.mjs";
 import { createSheetsStore } from "./lib/sheets-store.mjs";
+import { createPaperAttachmentsStore } from "./lib/paper-attachments.mjs";
 import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
 import { fetchWithTimeout, OUTBOUND_TIMEOUTS } from "./lib/outbound.mjs";
@@ -76,6 +83,7 @@ const builderPagesStore = createBuilderPagesStore(dataDir);
 const newspaperStore = createNewspaperStore(dataDir, { hermesHome: notebookRuntime.hermesHome || "" });
 const sheetsStore = createSheetsStore(dataDir);
 const livePagePngRenderer = createLivePagePngRenderer({ dataDir });
+const paperAttachmentsStore = createPaperAttachmentsStore(dataDir, { livePagePngRenderer });
 let fleetRegistry = null;
 const liveWriteTokenFile = path.join(dataDir, "live-page-write.token");
 const liveSourceFile = path.join(dataDir, "live-page-source.html");
@@ -229,6 +237,9 @@ const ocrCleanupEndpoint = process.env.DIARY_OCR_CLEANUP_ENDPOINT || "http://127
 const ocrCleanupModel = process.env.DIARY_OCR_CLEANUP_MODEL || "qwen3.6-27b-nvfp4";
 const hermesEndpoint = process.env.HERMES_ENDPOINT || "http://127.0.0.1:8642/v1/chat/completions";
 const useDirectHermesApi = process.env.DIARY_USE_DIRECT_HERMES === "1";
+const directOcrEndpoint = process.env.DIARY_DIRECT_OCR_ENDPOINT || "";
+const directOcrModel = process.env.DIARY_DIRECT_OCR_MODEL || defaultVisionModel;
+const directOcrToken = process.env.DIARY_DIRECT_OCR_TOKEN || visionToken || "none";
 let visionEndpointDownUntil = 0;
 let hermesToken = "";
 
@@ -528,6 +539,17 @@ function normalizeChatHistory(history = []) {
     .filter(Boolean);
 }
 
+function stripYouWroteEcho(rawReply = "") {
+  const text = String(rawReply || "").trim();
+  const match = text.match(/^You wrote:\s*["“]?([^"”\n]{1,400})["”]?\s*(?:\r?\n|$)/i);
+  if (!match) return { extracted: "", cleaned: text };
+  const cleaned = text.slice(match[0].length).trim();
+  return {
+    extracted: (match[1] || "").trim(),
+    cleaned: cleaned || text
+  };
+}
+
 function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
   const system = [
     "You are Hermes, the user's real tool-enabled agent running on this machine with full access to your normal tools, files, terminal, web search, MCP servers, databases, and connected fleet systems.",
@@ -535,12 +557,12 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
     "Use your tools freely whenever asked to look up data, run commands, read/write files, search the web, check email/calendar, or do real work.",
     "Answer the user directly as Hermes. Never mention 'reference responses', other models, drafts, or your internal process.",
     "Maintain continuous conversation memory across all previous messages in this thread. When the user writes a new handwritten follow-up, build directly on what you and the user discussed earlier on this page.",
+    "INTERPRET NOISY HANDWRITING INTELLIGENTLY: Fast stylus handwriting on e-ink frequently causes imperfect vision/OCR readings (dropped letters, merged/split words, mangled spellings, or lookalike words). Be actively interpretive — infer the user's real intent using phonetic/visual similarity, what is currently on screen, the ongoing conversation thread, and the user's real projects/tools. Act directly on the clear intended meaning instead of taking garbled words literally or complaining about handwriting; only ask a brief clarifying question when a critical number, dollar amount, account/client name, or irreversible action is genuinely uncertain.",
     "Format responses cleanly for e-ink using rich Markdown when helpful (# Headings, ## Subheadings, **bold labels**, - bullet points, > callouts, and short `code` snippets).",
-    "Use a short-first structure: direct answer first, details second. If handwriting is ambiguous around a name, date, dollar amount, or instruction, note the uncertainty and likely alternatives.",
+    "Hermes Paper can also display inline images, charts, diagrams, PDFs, Word docs (.docx), spreadsheets (.xlsx/.csv), and HTML/SVG cards directly on the page — include a `MEDIA: /absolute/path/to/file` line, Markdown image, or clean light-mode HTML/SVG (white #fff background, bold #000 ink for e-ink) whenever you generate or want to show a visual or document.",
+    "Use a short-first structure: direct answer first, details second.",
     intent && KINDLE_INTENTS.has(intent) ? KINDLE_INTENTS.get(intent) : "",
-    "When the user sends a handwritten image, begin your reply with one line:",
-    "You wrote: \"<short transcription of the handwriting>\"",
-    "then respond on the following lines."
+    "CRITICAL: NEVER start your reply with 'You wrote: ...' or repeat/echo the user's handwritten note back to them — jump straight into your helpful response."
   ].filter(Boolean).join(" ");
 
   const cleanHistory = normalizeChatHistory(history);
@@ -595,6 +617,57 @@ async function callChat({ endpoint, model, token, text, imageDataUrl, mode, hist
     throw new Error(json?.error?.message || `Model returned ${response.status}: ${raw.slice(0, 600)}`);
   }
   return { text: choiceText(json), endpoint, model, mode };
+}
+
+async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "") {
+  if (!directOcrEndpoint || !imageDataUrl) return null;
+  const started = Date.now();
+  const ctxHint = lastAssistantSnippet
+    ? ` Previous assistant reply (for disambiguating short/messy words only): "${lastAssistantSnippet.slice(0, 220)}"`
+    : "";
+  const systemPrompt = [
+    "Read this Kindle Scribe e-ink stylus input.",
+    "If it is handwritten words/text (even messy, cursive, or a single short word like 'png' or 'yes'), output ONLY raw JSON: {\"kind\":\"text\",\"text\":\"<exact transcription>\"}.",
+    "If it is a sketch, drawing, picture, diagram, or visual markup over a document (not just handwritten words), output ONLY raw JSON: {\"kind\":\"drawing\",\"text\":\"<any handwritten words if present, else empty>\"}.",
+    "Never answer the note. Output ONLY valid JSON.",
+    ctxHint
+  ].filter(Boolean).join(" ");
+  const resp = await fetchWithTimeout(directOcrEndpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(directOcrToken ? { authorization: `Bearer ${directOcrToken}` } : {})
+    },
+    body: JSON.stringify({
+      model: directOcrModel,
+      temperature: 0.0,
+      max_tokens: 220,
+      thinking: { type: "disabled" },
+      messages: [
+        { role: "system", content: systemPrompt },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Transcribe or classify:" },
+            { type: "image_url", image_url: { url: imageDataUrl } }
+          ]
+        }
+      ]
+    })
+  }, 15_000, "direct OCR request");
+  if (!resp.ok) throw new Error(`Direct OCR HTTP ${resp.status}`);
+  const data = await resp.json();
+  const msgContent = data?.choices?.[0]?.message?.content;
+  const raw = Array.isArray(msgContent)
+    ? msgContent.map(p => p?.text || p?.content || "").join("\n").trim()
+    : String(msgContent || "").trim();
+  const jsonMatch = raw.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) return null;
+  const parsed = JSON.parse(jsonMatch[0]);
+  if (parsed.kind !== "text" && parsed.kind !== "drawing") return null;
+  const kind = parsed.kind;
+  const text = normalizeKindleTranscription(String(parsed.text || "").trim());
+  return { kind, text, durationMs: Date.now() - started };
 }
 
 async function cleanHandwritingTranscription(rawText) {
@@ -704,8 +777,9 @@ const KINDLE_ENVIRONMENT_BLOCK = [
     "You are Hermes, the same agent and personality used in the user's other channels.",
     "The Kindle is only the user's input and display surface. You are still running on this machine with your normal access to its tools, files, services, connected systems, and permissions.",
     "Do real work normally when asked. Do not claim that being on Kindle prevents tool use, file access, publishing HTML, messaging, lookups, or other machine capabilities; report an inability only when the actual attempted capability fails.",
-    "The message may have been transcribed from handwriting.",
-    "Reply normally and completely; your response will appear on the Kindle in rich text (Markdown headings, **bold**, bullet points, > quotes, and `code` snippets render cleanly on Paper).",
+    "The message may have been transcribed from fast stylus handwriting on e-ink, so vision/OCR text can be noisy (misspelled, dropped letters, merged/split words, or phonetic lookalikes). Be actively interpretive: infer the user's true intent from context, prior messages, what is on screen, and phonetic/visual similarity rather than taking garbled OCR literally. Only ask to clarify if a critical number, dollar figure, client/account name, or destructive action is genuinely ambiguous.",
+    "Reply normally and completely; do NOT begin your reply with 'You wrote: ...' or echo the handwriting back — jump straight into your answer. Your response will appear on the Kindle in rich text (Markdown headings, **bold**, bullet points, > quotes, and `code` snippets render cleanly on Paper).",
+    "Hermes Paper can also display inline images, charts, diagrams, PDFs, Word docs (.docx), spreadsheets (.xlsx/.csv), and light-mode HTML/SVG cards right on the page — include a `MEDIA: /absolute/path/to/file` line, Markdown image, or clean white-background HTML/SVG when showing a visual or document.",
     "A Live Page is available when rich HTML would be useful or the user asks for it.",
     "When DOM annotation metadata is present, it identifies the HTML elements marked by the user's ink.",
     "Use your normal capabilities and tools when helpful; no tool or workflow is required.",
@@ -1339,13 +1413,45 @@ async function handleSend(req, res) {
       const isBuilderReq = body.intent === "build" || (isLivePageSource && body.intent !== "redline");
       const isMeetingReq = body.intent === "meeting-actions";
       const priorHistory = normalizeChatHistory(session.messages.slice(-16));
-      let promptText = body.text || (hasInk
-        ? (isBuilderReq
-          ? "Read the user's handwritten wireframe/markups in the image and build or update the e-ink HTML page."
-          : (priorHistory.length > 0
-            ? "Read the user's new handwritten follow-up in this image and continue our ongoing conversation naturally as Hermes, keeping full context from the prior turns above."
-            : "Read the user's handwriting in this image and reply naturally and concisely as Hermes."))
-        : "");
+      let directImageUrl = hasInk ? body.imageDataUrl : "";
+      let directMode = hasInk ? "vision" : "text";
+      let directTranscribed = "";
+      let directOcrMs = 0;
+
+      // Fast local OCR-to-text pass for Paper handwriting:
+      // Turns handwritten words into pure conversational text (identical to typing!) so Hermes
+      // keeps smooth conversational flow & full text history, while still passing the raw image
+      // whenever the user drew a sketch, diagram, or marked up an attached document!
+      if (hasInk && !isBuilderReq && !isLivePageSource && !body.text && directOcrEndpoint) {
+        const lastAssistant = [...priorHistory].reverse().find(m => m.role === "assistant")?.content || "";
+        try {
+          const ocr = await transcribeDirectPaperInk(body.imageDataUrl, lastAssistant);
+          if (ocr) {
+            directOcrMs = ocr.durationMs;
+            if (ocr.kind === "text" && ocr.text) {
+              directTranscribed = ocr.text;
+              directImageUrl = "";
+              directMode = "text";
+            } else if (ocr.kind === "drawing") {
+              directTranscribed = ocr.text ? `${ocr.text} [sketch]` : "[hand-drawn sketch]";
+            }
+          }
+        } catch (ocrErr) {
+          logSend({ kind: "direct-ocr-fallback", error: ocrErr.message });
+        }
+      }
+
+      let promptText = body.text || (directMode === "text" && directTranscribed
+        ? directTranscribed
+        : (hasInk
+          ? (isBuilderReq
+            ? "Read the user's handwritten wireframe/markups in the image and build or update the e-ink HTML page."
+            : (directTranscribed && directTranscribed !== "[hand-drawn sketch]"
+              ? `${directTranscribed.replace(/\s*\[sketch\]$/, "")}\n(See attached hand-drawn sketch/diagram.)`
+              : (priorHistory.length > 0
+                ? "Respond naturally to the user's hand-drawn sketch or note in this image, keeping full context from our ongoing conversation above."
+                : "Respond naturally and concisely to the user's hand-drawn sketch or note in this image.")))
+          : ""));
       if (isBuilderReq) {
         const curSnap = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
         const hasExistingHtml = curSnap?.page?.title
@@ -1358,7 +1464,7 @@ async function handleSend(req, res) {
       } else if (isMeetingReq) {
         promptText = `[Kindle Scribe Meeting Mode]\n${promptText}\nTurn these handwritten meeting notes into: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a concise Ready-to-Send Follow-Up Email Draft.`;
       }
-      if (!promptText && !hasInk) {
+      if (!promptText && !directImageUrl) {
         send(res, 400, JSON.stringify({ ok: false, error: "Nothing to send" }));
         return;
       }
@@ -1370,11 +1476,11 @@ async function handleSend(req, res) {
           token: activeToken,
           sessionKey: `kindle-direct-${session.id}`,
           text: promptText,
-          imageDataUrl: hasInk ? body.imageDataUrl : "",
+          imageDataUrl: directImageUrl,
           history: priorHistory,
-          mode: hasInk ? "vision" : "text",
+          mode: directMode,
           intent: body.intent || "",
-          maxTokens: isBuilderReq ? 8192 : 1200
+          maxTokens: isBuilderReq ? 8192 : 900
         });
         let replyText = (directRes.text || "").trim();
         if (!replyText) {
@@ -1392,8 +1498,21 @@ async function handleSend(req, res) {
             replyText = extracted.cleanReply || `Built "${afterPage.title}" in Builder.`;
           }
         }
-        const wroteMatch = replyText.match(/^You wrote:\s*["“]([^"”\n]{1,400})["”]/im);
-        const extractedHandwriting = (wroteMatch && wroteMatch[1] ? wroteMatch[1].trim() : "");
+        const echo = stripYouWroteEcho(replyText);
+        replyText = echo.cleaned;
+        const extractedHandwriting = directTranscribed || echo.extracted;
+        let paperAttachments = [];
+        if (!isBuilderReq && !isLivePageSource) {
+          try {
+            const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(replyText);
+            if (mediaOut.attachments.length > 0) {
+              paperAttachments = mediaOut.attachments;
+              replyText = mediaOut.cleanText || "";
+            }
+          } catch {
+            /* keep prose reply if attachment extraction fails */
+          }
+        }
         if (!session.title) {
           session.title = (body.text || extractedHandwriting || "Handwritten note").slice(0, 60);
         }
@@ -1403,8 +1522,12 @@ async function handleSend(req, res) {
           target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct",
           agent: activeAgentLabel,
           sessionId: session.id,
+          mode: directMode,
+          ocrMs: directOcrMs,
+          ocrText: directTranscribed ? directTranscribed.slice(0, 80) : "",
           imageBytes,
           responseChars: replyText.length,
+          attachments: paperAttachments.length,
           pageChanged,
           durationMs: Date.now() - startedDirect
         });
@@ -1414,6 +1537,7 @@ async function handleSend(req, res) {
           sessionId: session.id,
           title: session.title,
           pageChanged,
+          attachments: paperAttachments,
           agentHost: useFleetRemote ? resolvedFleetHost.id : (fleetRegistry?.localId || "local")
         }));
       } catch (error) {
@@ -1438,44 +1562,55 @@ async function handleSend(req, res) {
           if (skipPrimaryVision) {
             throw new Error("vision circuit open");
           }
-          const vis = await callChat({
-            endpoint: defaultVisionEndpoint,
-            model: defaultVisionModel,
-            token: visionToken,
-            sessionKey: visionSessionKey,
-            text: isLivePageSource
-              ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
-              : "Transcribe the handwriting exactly. Output only the transcription. Preserve proper names; Bearden is a likely firm surname and must not be split into 'Bear den'.",
-            imageDataUrl: body.imageDataUrl,
-            mode: "vision",
-            maxTokens: 256,
-            temperature: 0.1
-          });
+          // Run both independent vision OCR passes in PARALLEL (~2x faster than sequential!)
+          const [vis, secondVision] = await Promise.all([
+            callChat({
+              endpoint: defaultVisionEndpoint,
+              model: defaultVisionModel,
+              token: visionToken,
+              sessionKey: visionSessionKey,
+              text: isLivePageSource
+                ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
+                : "Transcribe the handwriting exactly. Output only the transcription. Preserve proper names; Bearden is a likely firm surname and must not be split into 'Bear den'.",
+              imageDataUrl: body.imageDataUrl,
+              mode: "vision",
+              maxTokens: 256,
+              temperature: 0.1
+            }),
+            callChat({
+              endpoint: defaultVisionEndpoint,
+              model: defaultVisionModel,
+              token: visionToken,
+              sessionKey: visionSessionKey,
+              text: "Independently transcribe this handwriting as ordinary conversational language. Pay special attention to short words, acronyms, ampersands, names, punctuation, and spaces between words. Output only your best complete reading. Do not answer the note.",
+              imageDataUrl: body.imageDataUrl,
+              mode: "vision",
+              maxTokens: 256,
+              temperature: 0.1
+            }).catch(() => ({ text: "" }))
+          ]);
           visionEndpointDownUntil = 0;
           const visionOutput = (vis.text || "").trim();
           const quotedTranscription = visionOutput.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
-          rawTranscription = (quotedTranscription?.[1] || visionOutput).trim();
-          let cleaned = rawTranscription;
-          if (rawTranscription) {
-            try { cleaned = await cleanHandwritingTranscription(rawTranscription); } catch {}
-          }
-          cleaned = normalizeKindleTranscription(cleaned);
-          const secondVision = await callChat({
-            endpoint: defaultVisionEndpoint,
-            model: defaultVisionModel,
-            token: visionToken,
-            sessionKey: visionSessionKey,
-            text: "Independently transcribe this handwriting as ordinary conversational language. Pay special attention to short words, acronyms, ampersands, names, punctuation, and spaces between words. Output only your best complete reading. Do not answer the note.",
-            imageDataUrl: body.imageDataUrl,
-            mode: "vision"
-          });
+          const primaryReading = (quotedTranscription?.[1] || visionOutput).trim();
           const secondOutput = (secondVision.text || "").trim();
           const secondQuoted = secondOutput.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
           const secondReading = (secondQuoted?.[1] || secondOutput).trim();
-          const readings = [rawTranscription, secondReading].filter(Boolean);
-          let reconciled;
-          try { reconciled = await reconcileHandwritingReadings(readings); }
-          catch { reconciled = calibrateHandwritingResult({ text: cleaned, alternatives: secondReading && secondReading !== cleaned ? [secondReading] : [], confidence: secondReading === rawTranscription ? 0.82 : 0.55 }, readings); }
+          rawTranscription = primaryReading || secondReading;
+          const normKey = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          const readings = [primaryReading, secondReading].filter(Boolean);
+          let reconciled = { text: "", alternatives: [], confidence: 0 };
+          if (rawTranscription) {
+            const cleaned = rawTranscription;
+            // Fast path: when both parallel vision passes agree (or only one returned), skip extra LLM cleanup/reconcile round-trips!
+            if (!secondReading || !primaryReading || normKey(primaryReading) === normKey(secondReading)) {
+              reconciled = { text: normalizeKindleTranscription(cleaned), alternatives: [], confidence: (primaryReading && secondReading) ? 0.92 : 0.85 };
+            } else {
+              const normalized = normalizeKindleTranscription(cleaned);
+              try { reconciled = await reconcileHandwritingReadings(readings); }
+              catch { reconciled = calibrateHandwritingResult({ text: normalized, alternatives: secondReading && secondReading !== normalized ? [secondReading] : [], confidence: 0.55 }, readings); }
+            }
+          }
           cleanedTranscription = reconciled.text;
           ocrAlternatives = reconciled.alternatives;
           ocrConfidence = reconciled.confidence;
@@ -1676,8 +1811,22 @@ async function handleSend(req, res) {
         }
       }
       result.text = reconcileLivePageReply(result.text, pageChanged, afterLivePage);
+      result.text = stripYouWroteEcho(result.text).cleaned;
 
-      if (!result.text || !result.text.trim()) {
+      let paperAttachments = [];
+      if (!isBuilderChannelReq && !isLivePageSource && result.text) {
+        try {
+          const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(result.text);
+          if (mediaOut.attachments.length > 0) {
+            paperAttachments = mediaOut.attachments;
+            result.text = mediaOut.cleanText || "";
+          }
+        } catch {
+          /* keep prose reply if attachment extraction fails */
+        }
+      }
+
+      if ((!result.text || !result.text.trim()) && paperAttachments.length === 0) {
         if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
         const emsg = "The firm agent returned an empty reply. Check Hermes history before repeating the request; your ink is preserved.";
         if (wantStream) { res.write(RS + JSON.stringify({ error: emsg })); res.end(); }
@@ -1698,6 +1847,7 @@ async function handleSend(req, res) {
         tags,
         intent,
         pageChanged,
+        attachments: paperAttachments,
         page: pageChanged ? afterLivePage : undefined
       };
       if (liveInkClaimId) await withLiveState(() => liveInkStore.completeSend(liveInkClaimId, hermesResponse));
@@ -2083,47 +2233,63 @@ async function handleNewspaperApi(req, res) {
 
     if (pathname === "/api/newspaper/morning-brief" && req.method === "POST") {
       const body = JSON.parse(await readBody(req, 20_000) || "{}");
-      // 1. Prefer Jeff's authentic Shatner blackletter "The Hermes Morning Edition" script when installed!
-      const localRefreshed = await newspaperStore.refreshEdition({ useLocalScript: true });
-      if (localRefreshed?.edition?.source === "hermes-morning-edition") {
-        logSend({ kind: "newspaper-morning-brief", source: "hermes-morning-edition", title: localRefreshed.edition.title });
-        send(res, 200, JSON.stringify({ ok: true, edition: localRefreshed.edition, topics: localRefreshed.topics, editions: localRefreshed.editions }));
-        return;
-      }
-      const snap = newspaperStore.snapshot();
       const todayStr = new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+      const [weather, deadlines] = await Promise.all([
+        fetchDaltonWeather().catch(() => []),
+        loadUpcomingDeadlines(notebookRuntime.hermesHome || "").catch(() => [])
+      ]);
+      // Distinct Executive Daily Agenda (focused checkable action sheet, separate from the Blackletter Newspaper!)
+      const snap = newspaperStore.snapshot();
       const prompt = [
-        "[Kindle Scribe Hermes Morning Edition Broadsheet]",
+        "[Kindle Scribe Executive Daily Agenda]",
         `Date: ${todayStr}`,
-        `Curated beats: ${snap.topics.join(", ")}`,
-        "Use your tools (web, files, calendar, mail, or wire headlines below) to compose today's printed 'The Hermes Morning Edition' front-page HTML broadsheet.",
-        "Visual requirements: high-contrast black-and-white print newspaper (Georgia/Times New Roman serif), classic masthead <h1>The Hermes Morning Edition</h1> with bordered left & right ears, double rule edition bar, bold centered banner lead story + italic deck, 2-column justified articles with 1px solid #000 vertical rules and dotted story dividers, solid-black-header right rail boxes (Weather · Dalton, Executive Priorities, The Wire), and double-ruled footer.",
-        "Wire snapshot for context:",
-        (await newspaperStore.getCurrentHtml()).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 3500),
-        "Return the complete standalone HTML document inside a single ```html ... ``` code block."
-      ].join("\n\n");
+        deadlines.length ? `Upcoming deadlines: ${deadlines.map(d => `${d.what} (${d.days}d)`).join("; ")}` : "",
+        "Use your tools (calendar, recent email/tasks, firm status) to return a concise JSON object with today's action agenda:",
+        `{"summary":"1-2 sentence executive focus for today","priorities":["4-6 concrete action items for today"],"morning":["2-3 morning focus items"],"afternoon":["2-3 afternoon follow-up items"]}`,
+        "Return ONLY valid JSON."
+      ].filter(Boolean).join("\n");
+      let agendaData = null;
       try {
         const aiRes = await callActiveAgentPrompt({
           req,
           agentHost: body.agentHost,
           promptText: prompt,
-          sessionKey: snap.edition?.sessionId || "newspaper-morning-brief",
-          maxTokens: 4096
+          sessionKey: `daily-agenda-${new Date().toISOString().slice(0, 10)}`,
+          maxTokens: 1200
         });
-        const extracted = extractHtmlFromReply(aiRes.text || "");
-        if (extracted.html) {
-          const saved = await newspaperStore.saveEditionHtml({
-            title: `The Hermes Morning Edition (${new Date().toISOString().slice(0, 10)})`,
-            html: injectBlackletterMasthead(extracted.html, notebookRuntime.hermesHome || ""),
-            source: "hermes-morning-brief"
-          });
-          send(res, 200, JSON.stringify({ ok: true, edition: saved.edition, topics: saved.topics, editions: saved.editions }));
-          return;
-        }
+        const raw = String(aiRes.text || "");
+        const m = raw.match(/\{[\s\S]*\}/);
+        if (m) agendaData = JSON.parse(m[0]);
       } catch {
-        /* fallback cleanly to deterministic blackletter broadsheet already compiled above */
+        /* fallback cleanly to live weather + deadlines agenda */
       }
-      send(res, 200, JSON.stringify({ ok: true, edition: localRefreshed.edition, topics: localRefreshed.topics, editions: localRefreshed.editions }));
+      const focusBlocks = [];
+      if (Array.isArray(agendaData?.morning) && agendaData.morning.length) {
+        focusBlocks.push({ label: "MORNING FOCUS (8:00 – 12:00)", items: agendaData.morning.slice(0, 5) });
+      } else {
+        focusBlocks.push({ label: "MORNING FOCUS (8:00 – 12:00)", lines: 4 });
+      }
+      if (Array.isArray(agendaData?.afternoon) && agendaData.afternoon.length) {
+        focusBlocks.push({ label: "AFTERNOON & FOLLOW-UPS (1:00 – 5:00)", items: agendaData.afternoon.slice(0, 5) });
+      } else {
+        focusBlocks.push({ label: "AFTERNOON & FOLLOW-UPS (1:00 – 5:00)", lines: 4 });
+      }
+      const agendaHtml = renderExecutiveDailyAgendaHtml({
+        dateLabel: todayStr,
+        weather,
+        deadlines,
+        priorities: Array.isArray(agendaData?.priorities) ? agendaData.priorities.slice(0, 6) : [],
+        focusBlocks,
+        briefSummary: String(agendaData?.summary || "").trim()
+      });
+      const saved = await newspaperStore.saveEditionHtml({
+        title: `Executive Daily Agenda (${new Date().toISOString().slice(0, 10)})`,
+        html: agendaHtml,
+        source: "executive-daily-agenda",
+        sessionId: snap.edition?.sessionId || `agenda-${new Date().toISOString().slice(0, 10)}`
+      });
+      logSend({ kind: "morning-brief-agenda", title: saved.edition.title });
+      send(res, 200, JSON.stringify({ ok: true, edition: saved.edition, topics: saved.topics, editions: saved.editions }));
       return;
     }
 
@@ -2183,6 +2349,53 @@ async function handleNewspaperApi(req, res) {
   }
 }
 
+async function handlePaperAttachmentsApi(req, res) {
+  const url = new URL(req.url, "http://127.0.0.1");
+  const pathname = url.pathname;
+  try {
+    if (pathname === "/api/paper/files" && req.method === "GET") {
+      const q = url.searchParams.get("q") || "";
+      const files = await paperAttachmentsStore.listHostFiles({ query: q, limit: 40 });
+      send(res, 200, JSON.stringify({ ok: true, files }));
+      return;
+    }
+    if (pathname === "/api/paper/attach" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 24_000_000) || "{}");
+      let attachment;
+      if (body.dataUrl) {
+        attachment = await paperAttachmentsStore.importFromDataUrl(body.dataUrl, { title: body.title || "Inline Image" });
+      } else if (body.url) {
+        attachment = await paperAttachmentsStore.importFromUrl(body.url, { title: body.title || "" });
+      } else {
+        attachment = await paperAttachmentsStore.importFromPath(body.path || body.filePath || "", {
+          enforceRoots: true,
+          title: body.title || ""
+        });
+      }
+      send(res, 200, JSON.stringify({ ok: true, attachment }));
+      return;
+    }
+    const paperRenderMatch = pathname.match(/^\/api\/paper\/attachment\/([^/]+)\/render$/);
+    if (paperRenderMatch && req.method === "GET") {
+      const attId = decodeURIComponent(paperRenderMatch[1]);
+      const pageNum = Math.max(1, Number(url.searchParams.get("page") || 1) || 1);
+      const width = Math.max(480, Math.min(1860, Number(url.searchParams.get("w") || 1400) || 1400));
+      const rendered = await paperAttachmentsStore.renderById(attId, pageNum, width);
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "cache-control": "no-store",
+        "x-paper-page": String(rendered.page),
+        "x-paper-page-count": String(rendered.pageCount)
+      });
+      res.end(rendered.buffer);
+      return;
+    }
+    send(res, 404, JSON.stringify({ ok: false, error: "Not found" }));
+  } catch (error) {
+    send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
 async function handleSheetsApi(req, res) {
   const url = new URL(req.url, "http://diary.local");
   const pathname = url.pathname;
@@ -2215,9 +2428,32 @@ async function handleSheetsApi(req, res) {
       return;
     }
 
+    if (pathname === "/api/sheets/files" && req.method === "GET") {
+      const q = url.searchParams.get("q") || "";
+      const files = await sheetsStore.listLocalExcelFiles({ query: q, limit: 40 });
+      send(res, 200, JSON.stringify({ ok: true, files }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/open-file" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const wb = await sheetsStore.openLocalExcelFile(body.path || body.filePath || "");
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: wb }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/select-sheet" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const wb = await sheetsStore.selectSheet(body.id || "", Number(body.sheetIndex) || 0);
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: wb }));
+      return;
+    }
+
     if (pathname === "/api/sheets/export" && req.method === "POST") {
       const body = JSON.parse(await readBody(req, 20_000) || "{}");
-      const exported = await sheetsStore.exportXlsx(body.id || "");
+      const exported = await sheetsStore.exportXlsx(body.id || "", { saveNearSource: body.saveNearSource !== false });
       send(res, 200, JSON.stringify({ ok: true, path: exported.path, title: exported.workbook.title }));
       return;
     }
@@ -2630,6 +2866,10 @@ async function handleHttpRequest(req, res) {
   }
   if (requestPath.startsWith("/api/newspaper")) {
     await handleNewspaperApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/paper/")) {
+    await handlePaperAttachmentsApi(req, res);
     return;
   }
   if (requestPath.startsWith("/api/sheets")) {

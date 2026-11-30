@@ -1,6 +1,7 @@
 use crate::bridge::{
-    ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, FleetHostMeta,
-    NewspaperEdition, SendReply, SessionSummary, Workbook, WorkbookSummary,
+    ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, ExcelFileEntry, FleetHostMeta,
+    NewspaperEdition, PaperAttachmentMeta, PaperHostFile, SendReply, SessionSummary, Workbook,
+    WorkbookSummary,
 };
 use crate::config::{
     adjust_frontlight, frontlight_percent, read_battery_percent, read_clock_hhmm, read_frontlight,
@@ -12,21 +13,26 @@ use crate::fb::{
 use crate::font::Fonts;
 use crate::input::{InputEvent, PenTool};
 use crate::keyboard::{KeyboardAction, OnScreenKeyboard};
-use crate::storage::{LocalStore, OutboxItem, OutboxKind, PaperPage, PaperReply};
+use crate::storage::{LocalStore, OutboxItem, OutboxKind, PaperAttachment, PaperPage, PaperReply};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
+
+const NOUS_SLEEP_SEAL_PNG: &[u8] = include_bytes!("../assets/nous-sleep-seal.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Home,
     Paper,
+    PaperFiles,
     Newspaper,
     Builder,
     BuilderPages,
     BuilderCode,
     Sheets,
+    SheetFiles,
     Art,
     ChatList,
     ChatView,
@@ -139,6 +145,7 @@ pub struct BuilderLabel {
 #[derive(Debug, Clone, Copy)]
 pub enum KeyboardTarget {
     PaperType,
+    PaperFileSearch,
     BuilderPrompt,
     BuilderLabel,
     BuilderSaveName,
@@ -148,6 +155,7 @@ pub enum KeyboardTarget {
     SheetEditCitation,
     SheetPrompt,
     SheetNewTitle,
+    SheetFileSearch,
     ArtPrompt,
     SettingBridgeUrl,
     SettingOnyxUrl,
@@ -184,6 +192,13 @@ enum BtnAction {
     PaperNextPage,
     PaperUndo,
     PaperClear,
+    PaperOpenFiles,
+    PaperSearchFiles,
+    PaperAttachFilePath(String),
+    PaperBackFromFiles,
+    PaperAttachmentPrevPage(usize),
+    PaperAttachmentNextPage(usize),
+    PaperAttachmentRemove(usize),
     PaperChat,
     PaperType,
     PaperActions,
@@ -221,10 +236,21 @@ enum BtnAction {
     BuilderBackToCanvas,
     CodeScrollUp,
     CodeScrollDown,
-    // Excel / Sheets App (Interactive Grid + Formulas + Citations + AI)
+    // Excel / Sheets App (Interactive Grid + Real Shatner .xlsx Browser + Formulas + Citations + Numpad)
     SheetNew,
+    SheetOpenFiles,
+    SheetSearchFiles,
+    SheetOpenFilePath(String),
+    SheetBackToGrid,
+    SheetSelectTab(usize),
     SheetSelectCell(String),
     SheetEditCell,
+    SheetNumpadKey(String),
+    SheetNumpadBackspace,
+    SheetNumpadClear,
+    SheetNumpadQwerty,
+    SheetNumpadCancel,
+    SheetNumpadSave,
     SheetEditCitation,
     SheetExportXlsx,
     SheetPrompt,
@@ -232,6 +258,8 @@ enum BtnAction {
     SheetClearInk,
     SheetScrollUp,
     SheetScrollDown,
+    SheetScrollLeft,
+    SheetScrollRight,
     // Art
     ArtNew,
     ArtCycleBrush,
@@ -292,8 +320,13 @@ pub struct ToastState {
     pub finished_at: Option<Instant>,
 }
 
+struct PaperSendOutcome {
+    reply: SendReply,
+    downloaded_attachments: Vec<(PaperAttachmentMeta, Vec<u8>)>,
+}
+
 struct PendingPaperJob {
-    rx: Receiver<Result<SendReply, String>>,
+    rx: Receiver<Result<PaperSendOutcome, String>>,
     started: Instant,
     last_anim: Instant,
     anim_frame: usize,
@@ -320,6 +353,8 @@ pub struct App {
 
     // Hardware sleep & executive PIN lock state
     pub sleeping: bool,
+    last_power_at: Option<Instant>,
+    ignore_power_until: Option<Instant>,
     saved_frontlight: (i32, i32),
     pin_entry: String,
     pin_return_screen: Screen,
@@ -337,6 +372,10 @@ pub struct App {
     pub paper_strokes: Vec<Stroke>,
     pub paper_sent_count: usize,
     pub paper_replies: Vec<PaperReply>,
+    pub paper_attachments: Vec<PaperAttachment>,
+    paper_media_cache: HashMap<String, Canvas>,
+    pub paper_files: Vec<PaperHostFile>,
+    pub paper_file_query: String,
     pub paper_view: CanvasView,
     active_paper_stroke: Option<Stroke>,
     pending_pen_dirty: Option<Rect>,
@@ -373,11 +412,16 @@ pub struct App {
     pub builder_active_page_id: Option<String>,
     pub code_scroll: usize,
 
-    // Dedicated Excel / Sheets App (Interactive Grid + Formulas + Citations + AI)
+    // Dedicated Excel / Sheets App (Interactive Grid + Real .xlsx Browser + Numpad + Citations + AI)
     pub sheets_list: Vec<WorkbookSummary>,
+    pub sheet_files: Vec<ExcelFileEntry>,
+    pub sheet_file_query: String,
     pub workbook: Option<Workbook>,
     pub sheet_selected_cell: String,
     pub sheet_row_offset: usize,
+    pub sheet_col_offset: usize,
+    pub sheet_numpad_open: bool,
+    pub sheet_numpad_buf: String,
     pub sheet_strokes: Vec<Stroke>,
     active_sheet_stroke: Option<Stroke>,
 
@@ -420,7 +464,16 @@ impl App {
         let first_page = paper_pages.get(paper_page_idx).cloned();
         let paper_strokes = first_page.as_ref().map(|p| p.strokes.clone()).unwrap_or_default();
         let paper_replies = first_page.as_ref().map(|p| p.replies.clone()).unwrap_or_default();
+        let paper_attachments = first_page.as_ref().map(|p| p.attachments.clone()).unwrap_or_default();
         let paper_sent_count = first_page.as_ref().map(|p| p.sent_count).unwrap_or(0);
+        let mut paper_media_cache = HashMap::new();
+        for att in &paper_attachments {
+            if !att.cache_file.is_empty() {
+                if let Some(c) = store.load_paper_media_canvas(&att.cache_file) {
+                    paper_media_cache.insert(att.cache_file.clone(), c);
+                }
+            }
+        }
         let builder_strokes = store.load_strokes("builder");
         let art_strokes = store.load_strokes("art");
         let (live_title, live_revision, live_image) = store.load_cached_live();
@@ -457,6 +510,8 @@ impl App {
             toast: None,
             last_tap_at: None,
             sleeping: false,
+            last_power_at: None,
+            ignore_power_until: None,
             saved_frontlight: (0, 0),
             pin_entry: String::new(),
             pin_return_screen: Screen::Home,
@@ -468,6 +523,10 @@ impl App {
             paper_sent_count,
             paper_strokes,
             paper_replies,
+            paper_attachments,
+            paper_media_cache,
+            paper_files: Vec::new(),
+            paper_file_query: String::new(),
             paper_view: CanvasView::default(),
             active_paper_stroke: None,
             pending_pen_dirty: None,
@@ -504,9 +563,14 @@ impl App {
             builder_active_page_id: None,
             code_scroll: 0,
             sheets_list: Vec::new(),
+            sheet_files: Vec::new(),
+            sheet_file_query: String::new(),
             workbook: None,
             sheet_selected_cell: "A1".to_string(),
             sheet_row_offset: 0,
+            sheet_col_offset: 0,
+            sheet_numpad_open: false,
+            sheet_numpad_buf: String::new(),
             sheet_strokes: Vec::new(),
             active_sheet_stroke: None,
             art_meta,
@@ -597,22 +661,46 @@ impl App {
 
     pub fn enter_sleep(&mut self, display: &mut Display) {
         self.flush_all_drafts();
-        self.saved_frontlight = read_frontlight();
+        let cur_fl = read_frontlight();
+        if cur_fl.0 > 0 || cur_fl.1 > 0 {
+            self.saved_frontlight = cur_fl;
+        }
         write_frontlight(0, 0);
         self.sleeping = true;
+        self.last_power_at = Some(Instant::now());
         self.keyboard = None;
         self.draw_sleep_cover(display);
     }
 
     pub fn wake_from_sleep(&mut self, display: &mut Display) {
         self.sleeping = false;
-        write_frontlight(self.saved_frontlight.0, self.saved_frontlight.1);
+        self.last_power_at = Some(Instant::now());
+        if self.saved_frontlight.0 > 0 || self.saved_frontlight.1 > 0 {
+            write_frontlight(self.saved_frontlight.0, self.saved_frontlight.1);
+        }
+        if !self.cfg.air_gap {
+            // Gently ensure Wi-Fi + Tailscale come back up cleanly after sleep
+            set_wifi_radio(true);
+            let _ = std::process::Command::new("sh")
+                .args(["-c", "if [ -f /mnt/us/koreader/plugins/tailscale.koplugin/tsctl.sh ]; then sh /mnt/us/koreader/plugins/tailscale.koplugin/tsctl.sh start >/dev/null 2>&1 & fi"])
+                .spawn();
+        }
         if !self.cfg.pin_code.trim().is_empty() && self.screen != Screen::PinLock {
             self.pin_return_screen = self.screen;
             self.pin_entry.clear();
             self.screen = Screen::PinLock;
         }
         self.render(display, Waveform::Gc16Full);
+    }
+
+    /// Called automatically by the event loop whenever Linux hardware suspend/resume is detected.
+    /// Prevents powerd/KEY_POWER races from ever locking the screen or leaving Amazon's screensaver painted.
+    pub fn on_hardware_resume(&mut self, display: &mut Display) {
+        // Ignore the wake press of KEY_POWER for 2s so waking from powerd sleep never re-sleeps hermes-shell!
+        self.ignore_power_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+        // Brief pause lets Kindle powerd finish clearing its screensaver before we reclaim /dev/fb0
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        self.wake_from_sleep(display);
     }
 
     fn draw_sleep_cover(&mut self, display: &mut Display) {
@@ -631,86 +719,64 @@ impl App {
             self.bridge_status.as_str()
         };
 
-        if let Some(ref art) = self.art_image {
-            let art_rect = Rect::new(0, 0, w, h - 200);
-            display.canvas.blit_fit_gray(art, art_rect, true);
-            display.canvas.fill_rect(Rect::new(0, h - 200, w, 200), WHITE);
-            display.canvas.fill_rect(Rect::new(0, h - 200, w, 4), BLACK);
-            let title = self
-                .art_meta
-                .as_ref()
-                .filter(|m| !m.title.is_empty())
-                .map(|m| m.title.as_str())
-                .unwrap_or("Hermes Art Studio");
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h - 134,
-                title,
-                38.0,
-                true,
-                BLACK,
-                Some(w - 120),
-            );
-            let sub = format!("{clock}  ·  {batt}  ·  {mode_note}  ·  Press power button to wake");
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h - 68,
-                &sub,
-                26.0,
-                false,
-                DARK_GRAY,
-                Some(w - 120),
-            );
-        } else {
-            // Calm Swiss minimalist typographic sleep cover
-            display.canvas.fill_rounded_rect(
-                Rect::new(72, 72, w - 144, h - 144),
-                24,
-                WHITE,
-                Some((4, BLACK)),
-            );
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h / 2 - 140,
-                "HERMES",
-                96.0,
-                true,
-                BLACK,
-                Some(w - 240),
-            );
-            display.canvas.fill_rect(Rect::new(w / 2 - 120, h / 2 - 44, 240, 4), BLACK);
-            let status_line = if self.outbox_items.is_empty() {
-                format!("{clock}  ·  {batt}  ·  {mode_note}")
-            } else {
-                format!(
-                    "{clock}  ·  {batt}  ·  {mode_note}  ·  {} queued offline",
-                    self.outbox_items.len()
-                )
-            };
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h / 2 + 28,
-                &status_line,
-                32.0,
-                false,
-                DARK_GRAY,
-                Some(w - 240),
-            );
-            self.fonts.draw_centered(
-                &mut display.canvas,
-                w / 2,
-                h - 180,
-                "Sleeping  ·  Press power button to wake",
-                28.0,
-                false,
-                MID_GRAY,
-                Some(w - 240),
-            );
+        // Museum-grade 300-PPI e-ink Hermes sleep cover with the official Nous Girl Seal
+        display.canvas.fill_rounded_rect(
+            Rect::new(64, 64, w - 128, h - 128),
+            20,
+            WHITE,
+            Some((4, BLACK)),
+        );
+        display.canvas.stroke_rect(Rect::new(80, 80, w - 160, h - 160), 2, BLACK);
+
+        self.fonts.draw_centered(
+            &mut display.canvas,
+            w / 2,
+            210,
+            "H E R M E S",
+            82.0,
+            true,
+            BLACK,
+            Some(w - 240),
+        );
+        display.canvas.fill_rect(Rect::new(w / 2 - 120, 278, 240, 4), BLACK);
+
+        let seal_max_h = (h - 700).max(600);
+        let seal_side = (w - 320).min(seal_max_h).min(1440);
+        let seal_y = 320 + ((h - 680 - seal_side).max(0)) / 2;
+        let seal_rect = Rect::new((w - seal_side) / 2, seal_y, seal_side, seal_side);
+        if let Ok(seal) = Canvas::decode_image(NOUS_SLEEP_SEAL_PNG) {
+            display.canvas.blit_fit_gray(&seal, seal_rect, false);
         }
+
+        let status_line = if self.outbox_items.is_empty() {
+            format!("{clock}  ·  {batt}  ·  {mode_note}")
+        } else {
+            format!(
+                "{clock}  ·  {batt}  ·  {mode_note}  ·  {} queued offline",
+                self.outbox_items.len()
+            )
+        };
+        display.canvas.fill_rect(Rect::new(w / 2 - 140, h - 322, 280, 3), BLACK);
+        self.fonts.draw_centered(
+            &mut display.canvas,
+            w / 2,
+            h - 252,
+            &status_line,
+            32.0,
+            false,
+            BLACK,
+            Some(w - 240),
+        );
+        self.fonts.draw_centered(
+            &mut display.canvas,
+            w / 2,
+            h - 178,
+            "Tap screen or press power to wake",
+            26.0,
+            false,
+            DARK_GRAY,
+            Some(w - 240),
+        );
 
         display.flush_full(Waveform::Gc16Full);
     }
@@ -726,11 +792,13 @@ impl App {
         match self.screen {
             Screen::Home => self.draw_home(&mut display.canvas, w, h),
             Screen::Paper => self.draw_paper(&mut display.canvas, w, h),
+            Screen::PaperFiles => self.draw_paper_files(&mut display.canvas, w, h),
             Screen::Newspaper => self.draw_newspaper(&mut display.canvas, w, h),
             Screen::Builder => self.draw_builder(&mut display.canvas, w, h),
             Screen::BuilderPages => self.draw_builder_pages(&mut display.canvas, w, h),
             Screen::BuilderCode => self.draw_builder_code(&mut display.canvas, w, h),
             Screen::Sheets => self.draw_sheets(&mut display.canvas, w, h),
+            Screen::SheetFiles => self.draw_sheet_files(&mut display.canvas, w, h),
             Screen::Art => self.draw_art(&mut display.canvas, w, h),
             Screen::ChatList => self.draw_chat_list(&mut display.canvas, w, h),
             Screen::ChatView => self.draw_text_viewer(&mut display.canvas, w, h, false),
@@ -838,7 +906,7 @@ impl App {
 
     /// Drives the looping e-ink loading animation & completes background Hermes jobs without freezing the UI.
     pub fn tick_async(&mut self, display: &mut Display) {
-        let mut finished: Option<(Result<SendReply, String>, PendingPaperJob)> = None;
+        let mut finished: Option<(Result<PaperSendOutcome, String>, PendingPaperJob)> = None;
         let mut need_anim_flush = false;
 
         if let Some(ref mut job) = self.pending_paper_job {
@@ -852,7 +920,7 @@ impl App {
                     finished = Some((Err("Worker disconnected".to_string()), taken));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    if job.last_anim.elapsed().as_millis() >= 480 {
+                    if job.last_anim.elapsed().as_millis() >= 680 {
                         job.last_anim = Instant::now();
                         job.anim_frame = (job.anim_frame + 1) % 4;
                         let spinner = match job.anim_frame {
@@ -932,7 +1000,8 @@ impl App {
         if let Some((res, job)) = finished {
             self.status_log.clear();
             match res {
-                Ok(reply) => {
+                Ok(outcome) => {
+                    let reply = outcome.reply;
                     self.bridge_status = "Online".to_string();
                     if !reply.session_id.is_empty() {
                         self.set_active_paper_session_id(reply.session_id.clone());
@@ -941,40 +1010,43 @@ impl App {
                         self.paper_sent_count = self.paper_strokes.len();
                     }
                     let crect = self.canvas_rect;
-                    let max_stroke_y = self
-                        .paper_strokes
-                        .iter()
-                        .flat_map(|s| s.points.iter())
-                        .map(|&(_, y, _)| y)
-                        .max()
-                        .unwrap_or(110);
-                    let max_reply_y = self
-                        .paper_replies
-                        .iter()
-                        .map(|r| self.reply_bottom_world_y(r, crect))
-                        .max()
-                        .unwrap_or(110);
-                    let reply_start_y = max_stroke_y.max(max_reply_y) + 84;
+                    let mut next_y = self.paper_content_bottom_world_y(crect) + 52;
+                    let first_new_y = next_y;
                     let cleaned = clean_reply_for_paper(&reply.text);
-                    let inline = PaperReply {
-                        text: cleaned,
-                        start_y: reply_start_y,
-                        host: job.host_label,
-                    };
-                    let new_bottom_y = self.reply_bottom_world_y(&inline, crect);
-                    self.paper_replies.push(inline);
+                    if !cleaned.is_empty() {
+                        let inline = PaperReply {
+                            text: cleaned,
+                            start_y: next_y,
+                            host: job.host_label.clone(),
+                        };
+                        next_y = self.reply_bottom_world_y(&inline, crect) + 36;
+                        self.paper_replies.push(inline);
+                    }
+                    for (meta, png_bytes) in outcome.downloaded_attachments {
+                        if let Some(att) = self.build_paper_attachment_from_png(
+                            &meta,
+                            &png_bytes,
+                            next_y,
+                            &job.host_label,
+                            crect,
+                        ) {
+                            next_y = att.start_y + att.world_h + 44;
+                            self.paper_attachments.push(att);
+                        }
+                    }
                     self.sync_current_paper_page();
-                    self.store.save_paper_pages(&self.paper_pages);
-                    self.store.save_paper_replies(&self.paper_replies);
 
                     let vis_h_world = crect.h as f32 / self.paper_view.zoom;
-                    let vis_bottom = self.paper_view.pan_y + vis_h_world - 130.0;
-                    if new_bottom_y as f32 > vis_bottom {
-                        let target_pan = (reply_start_y as f32 - vis_h_world * 0.30).max(0.0);
+                    let vis_bottom = self.paper_view.pan_y + vis_h_world - 140.0;
+                    if next_y as f32 > vis_bottom {
+                        // Keep a comfortable glimpse of the user's handwriting right above Hermes's flowing reply
+                        let target_pan = (first_new_y as f32 - 220.0).max(0.0);
                         self.paper_view.pan_y = target_pan.clamp(0.0, 9000.0);
                     }
                     self.screen = Screen::Paper;
+                    // Paint reply & attachments to e-ink immediately, defer FAT32 JSON persistence to idle flush!
                     self.render(display, Waveform::Gl16);
+                    self.drafts_dirty_at = Some(Instant::now());
                 }
                 Err(e) => {
                     if self.should_queue_offline(&e) {
@@ -1138,10 +1210,10 @@ impl App {
 
         let apps: [(&str, &str, &str, bool, BtnAction); 8] = [
             ("paper", "Paper", "Ink & Rich AI", true, BtnAction::OpenNewPaper),
-            ("newspaper", "Newspaper", "Curated Print", false, BtnAction::OpenNewspaper),
+            ("newspaper", "Newspaper", "Hermes Edition", false, BtnAction::OpenNewspaper),
             ("builder", "Builder", "Build & Deploy", false, BtnAction::OpenCurrentPage),
             ("sheets", "Sheets", "Excel & Cites", false, BtnAction::OpenSheets),
-            ("brief", "Morning Brief", "NYT Front Page", false, BtnAction::OpenMorningBrief),
+            ("brief", "Morning Brief", "Daily Agenda", false, BtnAction::OpenMorningBrief),
             ("meeting", "Meeting Pad", "Notes -> Actions", false, BtnAction::OpenMeetingPad),
             ("art", "Art Studio", "Sketch & AI Art", false, BtnAction::OpenArtStudio),
             ("chats", "Chats", "Fleet Threads", false, BtnAction::OpenChatHistory),
@@ -1370,18 +1442,17 @@ impl App {
 
         let bar_h = 112;
         let bar_y = top + 8;
-        let specs: [(&str, bool, BtnAction); 7] = [
+        let specs: [(&str, bool, BtnAction); 6] = [
             ("New", false, BtnAction::PaperNew),
             ("Undo", false, BtnAction::PaperUndo),
             ("Clear", false, BtnAction::PaperClear),
             ("Chat", false, BtnAction::PaperChat),
             ("Type", false, BtnAction::PaperType),
-            ("Actions", false, BtnAction::PaperActions),
             ("Send", true, BtnAction::PaperSend),
         ];
         let pad_x = 18;
-        let gap = 12;
-        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
+        let gap = 14;
+        let btn_w = (w - pad_x * 2 - gap * 5) / 6;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
             let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
             self.draw_button(canvas, r, lbl, prim, act);
@@ -1393,8 +1464,11 @@ impl App {
         let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
         self.canvas_rect = crect;
         let view = self.paper_view;
-        self.paint_paper_canvas(canvas, crect, view);
+        // Layer order: ruled paper -> inline attachments -> inline Hermes text -> user stylus strokes ON TOP
+        self.paint_paper_background(canvas, crect, view);
+        self.draw_paper_inline_attachments(canvas, crect);
         self.draw_paper_inline_replies(canvas, crect);
+        self.paint_paper_strokes(canvas, crect, view);
         self.draw_zoom_pill(canvas, crect, view);
     }
 
@@ -1410,7 +1484,7 @@ impl App {
         self.draw_button(canvas, in_r, "+", false, BtnAction::ViewZoomIn);
     }
 
-    fn paint_paper_canvas(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
+    fn paint_paper_background(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
         canvas.fill_rect(crect, WHITE);
         if self.cfg.ruled_paper {
             // Endless ruled lines in world coordinates (supports infinite vertical pan & smooth zoom!)
@@ -1426,7 +1500,11 @@ impl App {
                 }
             }
         }
-        if self.paper_strokes.is_empty() && self.active_paper_stroke.is_none() && self.paper_replies.is_empty() {
+        if self.paper_strokes.is_empty()
+            && self.active_paper_stroke.is_none()
+            && self.paper_replies.is_empty()
+            && self.paper_attachments.is_empty()
+        {
             self.fonts.draw_centered(
                 canvas,
                 crect.x + crect.w / 2,
@@ -1438,6 +1516,9 @@ impl App {
                 Some(crect.w - 120),
             );
         }
+    }
+
+    fn paint_paper_strokes(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
         for s in &self.paper_strokes {
             draw_stroke_view(canvas, crect, s, view, None);
         }
@@ -1446,34 +1527,307 @@ impl App {
         }
     }
 
-    fn reply_snapped_start_y(desired_wy: i32) -> i32 {
-        let line_step = 84;
-        let first_rule_wy = 110;
-        let desired = desired_wy.max(first_rule_wy);
-        let offset_rules = ((desired - first_rule_wy).max(0) + line_step - 1) / line_step;
-        first_rule_wy + offset_rules * line_step
+    fn paper_content_bottom_world_y(&self, crect: Rect) -> i32 {
+        let max_stroke_y = self
+            .paper_strokes
+            .iter()
+            .flat_map(|s| s.points.iter())
+            .map(|&(_, y, _)| y)
+            .max()
+            .unwrap_or(110);
+        let max_reply_y = self
+            .paper_replies
+            .iter()
+            .map(|r| self.reply_bottom_world_y(r, crect))
+            .max()
+            .unwrap_or(110);
+        let max_att_y = self
+            .paper_attachments
+            .iter()
+            .map(|a| a.start_y + a.world_h)
+            .max()
+            .unwrap_or(110);
+        max_stroke_y.max(max_reply_y).max(max_att_y)
+    }
+
+    fn paper_attachment_card_world_rect(att: &PaperAttachment, crect: Rect) -> Rect {
+        let card_x = 76;
+        let card_w = (crect.w - 152).max(600);
+        Rect::new(card_x, att.start_y, card_w, att.world_h)
+    }
+
+    fn build_paper_attachment_from_png(
+        &mut self,
+        meta: &PaperAttachmentMeta,
+        png_bytes: &[u8],
+        desired_y: i32,
+        host_label: &str,
+        crect: Rect,
+    ) -> Option<PaperAttachment> {
+        let decoded = Canvas::decode_image(png_bytes).ok()?;
+        let cache_key = format!("{}-p{}", meta.id, meta.page.max(1));
+        let cache_file = self.store.save_paper_media_png(&cache_key, png_bytes)?;
+        let img_w = (decoded.width as f32).max(1.0);
+        let img_h = (decoded.height as f32).max(1.0);
+        let card_w = (crect.w - 152).max(600) as f32;
+        let inner_w = (card_w - 16.0).max(400.0);
+        let footer_h = 52.0;
+        let raw_img_h = (inner_w * (img_h / img_w)).clamp(240.0, 1620.0);
+        let total_h = (raw_img_h + footer_h + 16.0).round() as i32;
+        let start_y = desired_y.max(80);
+        self.paper_media_cache.insert(cache_file.clone(), decoded);
+        Some(PaperAttachment {
+            id: meta.id.clone(),
+            title: if meta.title.is_empty() {
+                "Attachment".to_string()
+            } else {
+                meta.title.clone()
+            },
+            format: if meta.format.is_empty() {
+                "image".to_string()
+            } else {
+                meta.format.clone()
+            },
+            page: meta.page.max(1),
+            page_count: meta.page_count.max(1),
+            start_y,
+            world_h: total_h.max(280),
+            cache_file,
+            host: host_label.to_string(),
+        })
+    }
+
+    fn ensure_paper_attachment_canvas(&mut self, cache_file: &str) -> bool {
+        if cache_file.is_empty() {
+            return false;
+        }
+        if self.paper_media_cache.contains_key(cache_file) {
+            return true;
+        }
+        if let Some(c) = self.store.load_paper_media_canvas(cache_file) {
+            self.paper_media_cache.insert(cache_file.to_string(), c);
+            return true;
+        }
+        false
+    }
+
+    fn draw_paper_inline_attachments(&mut self, canvas: &mut Canvas, crect: Rect) {
+        if self.paper_attachments.is_empty() {
+            return;
+        }
+        let view = self.paper_view;
+        let atts = self.paper_attachments.clone();
+        for (idx, att) in atts.iter().enumerate() {
+            let world_card = Self::paper_attachment_card_world_rect(att, crect);
+            let (sx0, sy0) = view.world_to_screen(crect, world_card.x, world_card.y);
+            let (sx1, sy1) = view.world_to_screen(crect, world_card.x + world_card.w, world_card.y + world_card.h);
+            let sw = (sx1 - sx0).max(1);
+            let sh = (sy1 - sy0).max(1);
+            if sy1 < crect.y || sy0 >= crect.y + crect.h {
+                continue;
+            }
+            let card_rect = Rect::new(sx0, sy0, sw, sh);
+            let clipped = card_rect.clamp(crect.x + crect.w, crect.y + crect.h);
+            let vis_top = clipped.y.max(crect.y);
+            let vis_bot = (clipped.y + clipped.h).min(crect.y + crect.h);
+            if vis_bot <= vis_top {
+                continue;
+            }
+            let vis_left = clipped.x.max(crect.x);
+            let vis_right = (clipped.x + clipped.w).min(crect.x + crect.w);
+            let vis_card = Rect::new(vis_left, vis_top, vis_right - vis_left, vis_bot - vis_top);
+            if vis_card.w <= 2 || vis_card.h <= 2 {
+                continue;
+            }
+
+            // Soft white breathing wash behind visual so ruled lines never cut through artwork/HTML/PDFs
+            let wash_top = (vis_top - 12).max(crect.y);
+            let wash_bot = (vis_bot + 12).min(crect.y + crect.h);
+            canvas.fill_rect(
+                Rect::new((vis_left - 12).max(crect.x), wash_top, (vis_card.w + 24).min(crect.w), (wash_bot - wash_top).max(1)),
+                WHITE,
+            );
+
+            // Clean gallery hairline frame (replaces chunky wireframe box)
+            let footer_h = ((52.0 * view.zoom).round() as i32).clamp(34, 72);
+            let pad = ((8.0 * view.zoom).round() as i32).max(3);
+            let body_dest = Rect::new(
+                sx0 + pad,
+                sy0 + pad,
+                (sw - pad * 2).max(1),
+                (sh - footer_h - pad * 2).max(1),
+            );
+            let clip_body = Rect::new(
+                crect.x + 2,
+                crect.y + 2,
+                (crect.w - 4).max(1),
+                (crect.h - 4).max(1),
+            );
+            if self.ensure_paper_attachment_canvas(&att.cache_file) {
+                if let Some(img) = self.paper_media_cache.get(&att.cache_file) {
+                    let scale = (body_dest.w as f32 / img.width as f32).min(body_dest.h as f32 / img.height as f32);
+                    let fit_w = ((img.width as f32 * scale).round() as i32).max(1);
+                    let fit_h = ((img.height as f32 * scale).round() as i32).max(1);
+                    let fit_rect = Rect::new(
+                        body_dest.x + (body_dest.w - fit_w) / 2,
+                        body_dest.y + (body_dest.h - fit_h) / 2,
+                        fit_w,
+                        fit_h,
+                    );
+                    canvas.blit_scaled_clipped_gray(img, fit_rect, clip_body);
+                    // Subtle 2px hairline border around the actual visual
+                    let frame_top = fit_rect.y.max(crect.y);
+                    let frame_bot = (fit_rect.y + fit_rect.h).min(crect.y + crect.h);
+                    let frame_left = fit_rect.x.max(crect.x);
+                    let frame_right = (fit_rect.x + fit_rect.w).min(crect.x + crect.w);
+                    if frame_bot > frame_top + 4 && frame_right > frame_left + 4 {
+                        canvas.stroke_rect(
+                            Rect::new(frame_left, frame_top, frame_right - frame_left, frame_bot - frame_top),
+                            2,
+                            MID_GRAY,
+                        );
+                    }
+                }
+            } else {
+                self.fonts.draw_centered(
+                    canvas,
+                    vis_card.x + vis_card.w / 2,
+                    vis_card.y + vis_card.h / 2,
+                    "Rendering preview…",
+                    26.0,
+                    false,
+                    MID_GRAY,
+                    Some(vis_card.w - 40),
+                );
+            }
+
+            // Quiet caption footer strip below visual (title + discreet controls)
+            let foot_y = sy1 - footer_h;
+            if foot_y >= crect.y && foot_y + footer_h <= crect.y + crect.h - 104 {
+                let caption = if att.page_count > 1 {
+                    format!("{}  ·  Page {}/{}", att.title, att.page, att.page_count)
+                } else {
+                    att.title.clone()
+                };
+                let right_ctrl_w = if att.page_count > 1 { 216 } else { 64 };
+                self.fonts.draw_text(
+                    canvas,
+                    vis_left + 8,
+                    foot_y + ((footer_h - 24) / 2).max(4),
+                    &caption,
+                    (22.0 * view.zoom).clamp(16.0, 30.0),
+                    false,
+                    DARK_GRAY,
+                    Some((vis_card.w - right_ctrl_w - 20).max(120)),
+                );
+                let btn_h = (footer_h - 8).clamp(30, 52);
+                let btn_y = foot_y + (footer_h - btn_h) / 2;
+                let mut rx = vis_right - 4;
+                let rm_r = Rect::new(rx - 52, btn_y, 52, btn_h);
+                self.draw_button(canvas, rm_r, "×", false, BtnAction::PaperAttachmentRemove(idx));
+                rx -= 60;
+                if att.page_count > 1 {
+                    let next_r = Rect::new(rx - 64, btn_y, 64, btn_h);
+                    self.draw_button(canvas, next_r, ">", att.page < att.page_count, BtnAction::PaperAttachmentNextPage(idx));
+                    rx -= 72;
+                    let prev_r = Rect::new(rx - 64, btn_y, 64, btn_h);
+                    self.draw_button(canvas, prev_r, "<", att.page > 1, BtnAction::PaperAttachmentPrevPage(idx));
+                }
+            }
+        }
+    }
+
+    fn draw_paper_files(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let host = self.cfg.active_host_label();
+        let sub = if self.paper_file_query.is_empty() {
+            format!("PDFs, images, Word docs & spreadsheets on {host} — tap Drop to place on Paper")
+        } else {
+            format!("Filter: '{}' · {} file(s) found on {host}", self.paper_file_query, self.paper_files.len())
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Paper", BtnAction::PaperBackFromFiles)),
+            "Attach File to Paper",
+            &sub,
+            Some(("Refresh", BtnAction::PaperOpenFiles)),
+        );
+
+        let bar_y = top + 12;
+        self.draw_button(canvas, Rect::new(36, bar_y, 260, 82), "Search Files", false, BtnAction::PaperSearchFiles);
+        self.draw_button(canvas, Rect::new(316, bar_y, 220, 82), "Refresh", false, BtnAction::PaperOpenFiles);
+
+        let mut y = bar_y + 106;
+        let files = self.paper_files.clone();
+        if files.is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                h / 2,
+                "No PDFs, images, Word docs, or spreadsheets found in watched folders.",
+                30.0,
+                false,
+                DARK_GRAY,
+                Some(w - 160),
+            );
+            return;
+        }
+        let row_h = 114;
+        for f in files.into_iter().take(15) {
+            if y + row_h > h - 40 {
+                break;
+            }
+            let r = Rect::new(36, y, w - 72, row_h - 14);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let kb = (f.size as f32 / 1024.0).max(0.1);
+            let ext_tag = if f.ext.is_empty() {
+                f.format.to_ascii_uppercase()
+            } else {
+                f.ext.to_ascii_uppercase()
+            };
+            let badge = Rect::new(r.x + 18, r.y + 22, 114, 54);
+            canvas.fill_rounded_rect(badge, 8, BLACK, None);
+            self.fonts.draw_centered(
+                canvas,
+                badge.x + badge.w / 2,
+                badge.y + badge.h / 2,
+                &ext_tag,
+                22.0,
+                true,
+                WHITE,
+                Some(102),
+            );
+            self.fonts.draw_text(canvas, r.x + 150, r.y + 18, &f.name, 30.0, true, BLACK, Some(r.w - 374));
+            let meta = format!("Folder: {}  ·  {kb:.1} KB", f.folder);
+            self.fonts.draw_text(canvas, r.x + 150, r.y + 56, &meta, 23.0, false, DARK_GRAY, Some(r.w - 374));
+            let drop_r = Rect::new(r.x + r.w - 196, r.y + 14, 174, 72);
+            self.draw_button(canvas, drop_r, "Drop", true, BtnAction::PaperAttachFilePath(f.path.clone()));
+            y += row_h;
+        }
     }
 
     fn reply_bottom_world_y(&self, reply: &PaperReply, crect: Rect) -> i32 {
-        let line_step = 84;
-        let start_rule = Self::reply_snapped_start_y(reply.start_y);
-        let text_w_world = (crect.w - 168).max(200);
+        let mut wy = reply.start_y.max(80);
+        let text_w_world = (crect.w - 196).max(200);
         let blocks = parse_rich_paper_blocks(&reply.text);
-        let mut total_lines: i32 = 1; // Signature line
         for blk in blocks {
             match blk {
-                RichPaperBlock::Rule => total_lines += 1,
+                RichPaperBlock::Rule => wy += 32,
                 RichPaperBlock::H1(t) => {
-                    total_lines += self.fonts.wrap_lines(&t, 44.0, true, text_w_world).len().max(1) as i32;
+                    let n = self.fonts.wrap_lines(&t, 44.0, true, text_w_world).len().max(1) as i32;
+                    wy += n * 56 + 22;
                 }
                 RichPaperBlock::H2(t) => {
-                    total_lines += self.fonts.wrap_lines(&t, 36.0, true, text_w_world).len().max(1) as i32;
+                    let n = self.fonts.wrap_lines(&t, 35.0, true, text_w_world).len().max(1) as i32;
+                    wy += 12 + n * 48 + 10;
                 }
                 RichPaperBlock::Code(t) => {
-                    total_lines += self.fonts.wrap_lines(&t, 28.0, false, text_w_world - 56).len().max(1) as i32;
+                    let n = self.fonts.wrap_lines(&t, 26.0, false, text_w_world - 52).len().max(1) as i32;
+                    wy += n * 42 + 24;
                 }
                 RichPaperBlock::Quote(t) => {
-                    total_lines += self.fonts.wrap_script_lines(&t, 44.0, text_w_world - 48).len().max(1) as i32;
+                    let n = self.fonts.wrap_script_lines(&t, 42.0, text_w_world - 52).len().max(1) as i32;
+                    wy += n * 54 + 26;
                 }
                 RichPaperBlock::Bullet(_, bold_lead, body) => {
                     let combined = if bold_lead.is_empty() {
@@ -1481,81 +1835,91 @@ impl App {
                     } else {
                         format!("{bold_lead}: {body}")
                     };
-                    total_lines += self.fonts.wrap_lines(&combined, 32.0, false, text_w_world - 52).len().max(1) as i32;
+                    let n = self.fonts.wrap_lines(&combined, 33.0, false, text_w_world - 48).len().max(1) as i32;
+                    wy += n * 48 + 12;
                 }
                 RichPaperBlock::Paragraph(bold_lead, body) => {
                     if !bold_lead.is_empty() {
                         let combined = format!("{bold_lead}: {body}");
-                        total_lines += self.fonts.wrap_lines(&combined, 33.0, false, text_w_world).len().max(1) as i32;
+                        let n = self.fonts.wrap_lines(&combined, 34.0, false, text_w_world).len().max(1) as i32;
+                        wy += n * 50 + 16;
                     } else {
-                        total_lines += self.fonts.wrap_script_lines(&body, 48.0, text_w_world).len().max(1) as i32;
+                        let n = self.fonts.wrap_script_lines(&body, 46.0, text_w_world).len().max(1) as i32;
+                        wy += n * 58 + 18;
                     }
                 }
             }
         }
-        start_rule + total_lines.max(2) * line_step
+        wy.max(reply.start_y.max(80) + 58)
     }
 
-    /// Renders ALL stacked Hermes replies onto the ruled paper with full Rich Text formatting:
-    /// # Headings, ## Subheadings, **bold labels**, - bullets, 1. numbered items, > quotes,
-    /// `code` blocks, --- rules, and cursive fountain-pen body text.
+    /// Renders ALL stacked Hermes replies as smooth, flowing editorial passages:
+    /// ruled lines softly clear behind Hermes's words with a delicate left marginalia thread,
+    /// natural typographic line heights (instead of rigid 84px line-locking), and cohesive flow.
     fn draw_paper_inline_replies(&mut self, canvas: &mut Canvas, crect: Rect) {
         if self.paper_replies.is_empty() {
             return;
         }
         let replies = self.paper_replies.clone();
         let view = self.paper_view;
-        let line_step = 84;
-        let script_sz = (48.0 * view.zoom).clamp(24.0, 96.0);
-        let sig_sz = (36.0 * view.zoom).clamp(18.0, 72.0);
-        let h1_sz = (42.0 * view.zoom).clamp(22.0, 84.0);
-        let h2_sz = (34.0 * view.zoom).clamp(18.0, 68.0);
-        let body_sans_sz = (31.0 * view.zoom).clamp(17.0, 62.0);
+        let script_sz = (46.0 * view.zoom).clamp(22.0, 92.0);
+        let h1_sz = (44.0 * view.zoom).clamp(22.0, 88.0);
+        let h2_sz = (35.0 * view.zoom).clamp(18.0, 70.0);
+        let body_sans_sz = (33.0 * view.zoom).clamp(17.0, 66.0);
+        let quote_sz = (42.0 * view.zoom).clamp(20.0, 84.0);
         let code_sz = (26.0 * view.zoom).clamp(15.0, 52.0);
-        let text_w_world = (crect.w - 168).max(200);
-        let ink_color: u8 = 0x22;
+        let text_w_world = (crect.w - 196).max(200);
+        let text_x_world = 104;
+        let ink_color: u8 = 0x1A;
 
         for reply in &replies {
             if reply.text.trim().is_empty() {
                 continue;
             }
-            let mut rule_wy = Self::reply_snapped_start_y(reply.start_y);
+            let top_wy = reply.start_y.max(80);
+            let bot_wy = self.reply_bottom_world_y(reply, crect);
 
-            let (sig_sx, sig_sy) = view.world_to_screen(crect, 72, rule_wy - 54);
-            if sig_sy >= crect.y - 10 && sig_sy < crect.y + crect.h - 118 {
-                let host = if reply.host.is_empty() {
-                    self.cfg.active_host_label()
-                } else {
-                    reply.host.clone()
-                };
-                let sig_label = format!("— Hermes ({host})");
-                self.fonts.draw_script_text(
-                    canvas,
-                    sig_sx,
-                    sig_sy,
-                    &sig_label,
-                    sig_sz,
-                    DARK_GRAY,
-                    Some((crect.w - sig_sx - 32).max(120)),
-                );
+            // Soft white editorial wash over ruled lines + delicate vertical marginalia thread on left
+            let (wx0, wy0) = view.world_to_screen(crect, 52, top_wy - 18);
+            let (wx1, wy1) = view.world_to_screen(crect, crect.w - 52, bot_wy + 12);
+            if wy1 >= crect.y && wy0 < crect.y + crect.h {
+                let wash_top = wy0.max(crect.y);
+                let wash_bot = wy1.min(crect.y + crect.h - 104);
+                let wash_left = wx0.max(crect.x);
+                let wash_right = wx1.min(crect.x + crect.w);
+                if wash_bot > wash_top && wash_right > wash_left {
+                    canvas.fill_rect(
+                        Rect::new(wash_left, wash_top, wash_right - wash_left, wash_bot - wash_top),
+                        WHITE,
+                    );
+                }
+                // Delicate 3px silver-gray marginalia line anchoring Hermes's flowing passage
+                let (tx, ty0) = view.world_to_screen(crect, 74, top_wy + 2);
+                let (_, ty1) = view.world_to_screen(crect, 74, bot_wy - 12);
+                let bar_top = ty0.max(crect.y + 4);
+                let bar_bot = ty1.min(crect.y + crect.h - 110);
+                if bar_bot > bar_top + 6 && tx >= crect.x && tx < crect.x + crect.w {
+                    let bw = (3.0 * view.zoom).round().clamp(2.0, 6.0) as i32;
+                    canvas.fill_rect(Rect::new(tx, bar_top, bw, bar_bot - bar_top), MID_GRAY);
+                }
             }
-            rule_wy += line_step;
 
+            let mut wy = top_wy;
             for blk in parse_rich_paper_blocks(&reply.text) {
                 match blk {
                     RichPaperBlock::Rule => {
-                        let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 28);
-                        if sy >= crect.y && sy < crect.y + crect.h - 120 {
-                            let rw = ((text_w_world as f32) * view.zoom).round() as i32;
-                            canvas.fill_rect(Rect::new(sx, sy, rw.min(crect.w - sx - 48), 3), BLACK);
+                        let (sx, sy) = view.world_to_screen(crect, text_x_world, wy + 14);
+                        if sy >= crect.y && sy < crect.y + crect.h - 114 {
+                            let rw = ((text_w_world as f32 * 0.65) * view.zoom).round() as i32;
+                            canvas.fill_rect(Rect::new(sx, sy, rw.min(crect.w - sx - 64).max(40), 2), MID_GRAY);
                         }
-                        rule_wy += line_step;
+                        wy += 32;
                     }
                     RichPaperBlock::H1(title) => {
                         let wrapped = self.fonts.wrap_lines(&title, 44.0, true, text_w_world);
                         for (i, line) in wrapped.iter().enumerate() {
-                            let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 56);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 self.fonts.draw_text(
                                     canvas,
                                     sx,
@@ -1564,20 +1928,22 @@ impl App {
                                     h1_sz,
                                     true,
                                     BLACK,
-                                    Some((crect.w - sx - 48).max(120)),
+                                    Some((crect.w - sx - 64).max(120)),
                                 );
                                 if i + 1 == wrapped.len() {
-                                    let uw = ((text_w_world as f32 * 0.45) * view.zoom).round() as i32;
-                                    canvas.fill_rect(Rect::new(sx, sy + (h1_sz as i32) + 8, uw.min(crect.w - sx - 48), 4), BLACK);
+                                    let uw = ((text_w_world as f32 * 0.34) * view.zoom).round() as i32;
+                                    canvas.fill_rect(Rect::new(sx, sy + (h1_sz as i32) + 8, uw.min(crect.w - sx - 64), 2), DARK_GRAY);
                                 }
                             }
-                            rule_wy += line_step;
+                            wy += 56;
                         }
+                        wy += 22;
                     }
                     RichPaperBlock::H2(title) => {
-                        for line in self.fonts.wrap_lines(&title, 36.0, true, text_w_world) {
-                            let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 50);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                        wy += 12;
+                        for line in self.fonts.wrap_lines(&title, 35.0, true, text_w_world) {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 self.fonts.draw_text(
                                     canvas,
                                     sx,
@@ -1586,42 +1952,62 @@ impl App {
                                     h2_sz,
                                     true,
                                     BLACK,
-                                    Some((crect.w - sx - 48).max(120)),
+                                    Some((crect.w - sx - 64).max(120)),
                                 );
                             }
-                            rule_wy += line_step;
+                            wy += 48;
                         }
+                        wy += 10;
                     }
                     RichPaperBlock::Quote(text) => {
-                        for line in self.fonts.wrap_script_lines(&text, 44.0, text_w_world - 48) {
-                            let (sx, sy) = view.world_to_screen(crect, 114, rule_wy - 56);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
-                                let (bx, by) = view.world_to_screen(crect, 86, rule_wy - 66);
-                                let bh = (64.0 * view.zoom).round() as i32;
-                                canvas.fill_rect(Rect::new(bx, by, 6, bh), DARK_GRAY);
+                        let wrapped = self.fonts.wrap_script_lines(&text, 42.0, text_w_world - 52);
+                        let q_h = wrapped.len().max(1) as i32 * 54 + 14;
+                        let (bx, by0) = view.world_to_screen(crect, text_x_world, wy - 4);
+                        let (_, by1) = view.world_to_screen(crect, text_x_world, wy + q_h);
+                        let vis_t = by0.max(crect.y);
+                        let vis_b = by1.min(crect.y + crect.h - 114);
+                        if vis_b > vis_t + 4 {
+                            let bw = ((text_w_world as f32) * view.zoom).round().min((crect.w - bx - 64) as f32) as i32;
+                            if bw > 80 {
+                                canvas.fill_rounded_rect(Rect::new(bx, vis_t, bw, vis_b - vis_t), 10, LIGHT_BG, None);
+                                canvas.fill_rect(Rect::new(bx, vis_t, 5, vis_b - vis_t), DARK_GRAY);
+                            }
+                        }
+                        let mut qy = wy + 6;
+                        for line in wrapped {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world + 26, qy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 self.fonts.draw_script_text(
                                     canvas,
                                     sx,
                                     sy,
                                     &line,
-                                    (44.0 * view.zoom).clamp(22.0, 88.0),
+                                    quote_sz,
                                     DARK_GRAY,
-                                    Some((crect.w - sx - 48).max(120)),
+                                    Some((crect.w - sx - 72).max(120)),
                                 );
                             }
-                            rule_wy += line_step;
+                            qy += 54;
                         }
+                        wy += q_h + 12;
                     }
                     RichPaperBlock::Code(text) => {
-                        for line in self.fonts.wrap_lines(&text, 28.0, false, text_w_world - 56) {
-                            let (sx, sy) = view.world_to_screen(crect, 98, rule_wy - 52);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
-                                let (bx, by) = view.world_to_screen(crect, 76, rule_wy - 64);
-                                let bw = ((text_w_world as f32) * view.zoom).round().min((crect.w - bx - 48) as f32) as i32;
-                                let bh = (58.0 * view.zoom).round() as i32;
-                                if bw > 80 {
-                                    canvas.fill_rounded_rect(Rect::new(bx, by, bw, bh), 8, LIGHT_BG, Some((2, RULE_GRAY)));
-                                }
+                        let wrapped = self.fonts.wrap_lines(&text, 26.0, false, text_w_world - 52);
+                        let c_h = wrapped.len().max(1) as i32 * 42 + 14;
+                        let (bx, by0) = view.world_to_screen(crect, text_x_world, wy - 4);
+                        let (_, by1) = view.world_to_screen(crect, text_x_world, wy + c_h);
+                        let vis_t = by0.max(crect.y);
+                        let vis_b = by1.min(crect.y + crect.h - 114);
+                        if vis_b > vis_t + 4 {
+                            let bw = ((text_w_world as f32) * view.zoom).round().min((crect.w - bx - 64) as f32) as i32;
+                            if bw > 80 {
+                                canvas.fill_rounded_rect(Rect::new(bx, vis_t, bw, vis_b - vis_t), 10, LIGHT_BG, Some((1, RULE_GRAY)));
+                            }
+                        }
+                        let mut cy = wy + 6;
+                        for line in wrapped {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world + 22, cy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 self.fonts.draw_text(
                                     canvas,
                                     sx,
@@ -1630,11 +2016,12 @@ impl App {
                                     code_sz,
                                     false,
                                     BLACK,
-                                    Some((crect.w - sx - 56).max(120)),
+                                    Some((crect.w - sx - 72).max(120)),
                                 );
                             }
-                            rule_wy += line_step;
+                            cy += 42;
                         }
+                        wy += c_h + 10;
                     }
                     RichPaperBlock::Bullet(marker, bold_lead, body) => {
                         let combined = if bold_lead.is_empty() {
@@ -1642,16 +2029,21 @@ impl App {
                         } else {
                             format!("{bold_lead}: {body}")
                         };
-                        let wrapped = self.fonts.wrap_lines(&combined, 32.0, false, text_w_world - 52);
+                        let wrapped = self.fonts.wrap_lines(&combined, 33.0, false, text_w_world - 48);
                         for (i, line) in wrapped.iter().enumerate() {
-                            let (sx, sy) = view.world_to_screen(crect, 128, rule_wy - 48);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world + 44, wy);
+                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                 if i == 0 {
-                                    let (mx, my) = view.world_to_screen(crect, 86, rule_wy - 48);
+                                    let (mx, my) = view.world_to_screen(crect, text_x_world + 8, wy);
                                     if marker == "•" {
-                                        canvas.fill_circle(mx + 10, my + (body_sans_sz * 0.55) as i32, (6.0 * view.zoom).round().max(3.0) as i32, BLACK);
+                                        canvas.fill_circle(
+                                            mx + 8,
+                                            my + (body_sans_sz * 0.52) as i32,
+                                            (4.5 * view.zoom).round().max(2.0) as i32,
+                                            DARK_GRAY,
+                                        );
                                     } else {
-                                        self.fonts.draw_text(canvas, mx, my, &marker, body_sans_sz, true, BLACK, Some(48));
+                                        self.fonts.draw_text(canvas, mx, my, &marker, body_sans_sz, true, DARK_GRAY, Some(44));
                                     }
                                 }
                                 let is_lead_bold = i == 0 && !bold_lead.is_empty();
@@ -1663,35 +2055,37 @@ impl App {
                                     body_sans_sz,
                                     is_lead_bold,
                                     ink_color,
-                                    Some((crect.w - sx - 48).max(120)),
+                                    Some((crect.w - sx - 64).max(120)),
                                 );
                             }
-                            rule_wy += line_step;
+                            wy += 48;
                         }
+                        wy += 12;
                     }
                     RichPaperBlock::Paragraph(bold_lead, body) => {
                         if !bold_lead.is_empty() {
                             let combined = format!("{bold_lead}: {body}");
-                            for (i, line) in self.fonts.wrap_lines(&combined, 33.0, false, text_w_world).iter().enumerate() {
-                                let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 50);
-                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                            for (i, line) in self.fonts.wrap_lines(&combined, 34.0, false, text_w_world).iter().enumerate() {
+                                let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                     self.fonts.draw_text(
                                         canvas,
                                         sx,
                                         sy,
                                         line,
-                                        body_sans_sz,
+                                        (34.0 * view.zoom).clamp(17.0, 68.0),
                                         i == 0,
                                         ink_color,
-                                        Some((crect.w - sx - 48).max(120)),
+                                        Some((crect.w - sx - 64).max(120)),
                                     );
                                 }
-                                rule_wy += line_step;
+                                wy += 50;
                             }
+                            wy += 16;
                         } else {
-                            for line in self.fonts.wrap_script_lines(&body, 48.0, text_w_world) {
-                                let (sx, sy) = view.world_to_screen(crect, 76, rule_wy - 58);
-                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 120 {
+                            for line in self.fonts.wrap_script_lines(&body, 46.0, text_w_world) {
+                                let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
                                     self.fonts.draw_script_text(
                                         canvas,
                                         sx,
@@ -1699,11 +2093,12 @@ impl App {
                                         &line,
                                         script_sz,
                                         ink_color,
-                                        Some((crect.w - sx - 48).max(120)),
+                                        Some((crect.w - sx - 64).max(120)),
                                     );
                                 }
-                                rule_wy += line_step;
+                                wy += 58;
                             }
+                            wy += 18;
                         }
                     }
                 }
@@ -2182,20 +2577,21 @@ impl App {
             .map(|wb| wb.title.clone())
             .unwrap_or_else(|| "Hermes Sheets".to_string());
         let host = self.cfg.active_host_label();
-        let sub = format!("Interactive Excel · Formulas & Citations · {host}");
+        let tab_count = self.workbook.as_ref().map(|wb| wb.sheets.len()).unwrap_or(0);
+        let sub = format!("Excel & Citations · {tab_count} tab(s) · {host}");
         let top = self.draw_header(
             canvas,
             w,
             Some(("< Home", BtnAction::GoHome)),
             &wb_title,
             &sub,
-            Some(("Export .xlsx", BtnAction::SheetExportXlsx)),
+            Some(("Save .xlsx", BtnAction::SheetExportXlsx)),
         );
 
-        let bar_h = 112;
-        let bar_y = top + 8;
+        let bar_h = 104;
+        let bar_y = top + 6;
         let specs: [(&str, bool, BtnAction); 6] = [
-            ("New Book", false, BtnAction::SheetNew),
+            ("Open .xlsx", false, BtnAction::SheetOpenFiles),
             ("Edit Cell", false, BtnAction::SheetEditCell),
             ("Cite", false, BtnAction::SheetEditCitation),
             ("Clear Ink", false, BtnAction::SheetClearInk),
@@ -2203,16 +2599,36 @@ impl App {
             ("Send Ink", true, BtnAction::SheetSendInk),
         ];
         let pad_x = 18;
-        let gap = 14;
+        let gap = 12;
         let btn_w = (w - pad_x * 2 - gap * 5) / 6;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
-            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 14);
             self.draw_button(canvas, r, lbl, prim, act);
         }
 
-        // Formula + Citation Inspector strip for selected cell
-        let insp_y = bar_y + bar_h;
-        let insp_h = 128;
+        // Multi-Sheet Tab Strip (1-tap switching across tabs in real Excel workbooks!)
+        let tabs_y = bar_y + bar_h - 2;
+        let tabs_h = 66;
+        canvas.fill_rect(Rect::new(0, tabs_y, w, tabs_h), WHITE);
+        canvas.fill_rect(Rect::new(0, tabs_y, w, 2), BLACK);
+        if let Some(ref wb) = self.workbook.clone() {
+            let max_tabs = wb.sheets.len().min(6);
+            if max_tabs > 0 {
+                let tw = ((w - 36 - (max_tabs as i32 - 1) * 10) / max_tabs as i32).min(300);
+                for (ti, sh) in wb.sheets.iter().take(max_tabs).enumerate() {
+                    let is_act = ti == wb.active_sheet;
+                    let tr = Rect::new(18 + ti as i32 * (tw + 10), tabs_y + 8, tw, tabs_h - 16);
+                    let (fill, fg) = if is_act { (BLACK, WHITE) } else { (LIGHT_BG, BLACK) };
+                    canvas.fill_rounded_rect(tr, 8, fill, Some((2, BLACK)));
+                    self.fonts.draw_centered(canvas, tr.x + tr.w / 2, tr.y + tr.h / 2, &sh.name, 24.0, is_act, fg, Some(tr.w - 16));
+                    self.buttons.push(HitButton { rect: tr, action: BtnAction::SheetSelectTab(ti) });
+                }
+            }
+        }
+
+        // Sticky Formula + Citation Inspector strip for selected cell
+        let insp_y = tabs_y + tabs_h;
+        let insp_h = 116;
         canvas.fill_rect(Rect::new(0, insp_y, w, insp_h), LIGHT_BG);
         canvas.fill_rect(Rect::new(0, insp_y, w, 3), BLACK);
         canvas.fill_rect(Rect::new(0, insp_y + insp_h - 3, w, 3), BLACK);
@@ -2245,16 +2661,18 @@ impl App {
         };
 
         let fx_line = if raw_txt.starts_with('=') {
-            format!("{sel_ref}   fx: {raw_txt}   →   {val_txt}")
+            let (fmt_v, _) = format_accounting_cell(&val_txt);
+            format!("{sel_ref}   fx: {raw_txt}   =   {fmt_v}")
         } else if raw_txt.is_empty() {
-            format!("{sel_ref}   (empty — tap Edit Cell or write with pen)")
+            format!("{sel_ref}   (empty — tap Edit Cell for Accounting Numpad)")
         } else {
-            format!("{sel_ref}   value: {raw_txt}")
+            let (fmt_v, _) = format_accounting_cell(&raw_txt);
+            format!("{sel_ref}   value: {fmt_v}")
         };
-        self.fonts.draw_text(canvas, 32, insp_y + 18, &fx_line, 30.0, true, BLACK, Some(w - 64));
-        self.fonts.draw_text(canvas, 32, insp_y + 72, &cite_txt, 25.0, false, DARK_GRAY, Some(w - 64));
+        self.fonts.draw_text(canvas, 28, insp_y + 14, &fx_line, 29.0, true, BLACK, Some(w - 56));
+        self.fonts.draw_text(canvas, 28, insp_y + 64, &cite_txt, 24.0, false, DARK_GRAY, Some(w - 56));
 
-        // Interactive Spreadsheet Grid (Columns A..E, Rows 1..15 visible, scrollable)
+        // Interactive Spreadsheet Grid with FREEZE PANES (Row 1 + Col A pinned!) + 4-way scroll
         let grid_y = insp_y + insp_h;
         let footer_h = 104;
         let grid_h = h - grid_y - footer_h;
@@ -2262,58 +2680,82 @@ impl App {
         self.canvas_rect = crect;
         canvas.fill_rect(crect, WHITE);
 
-        let cols = 5usize;
-        let row_num_w = 96;
-        let col_w = (w - row_num_w - 24) / cols as i32;
-        let hdr_h = 68;
-        let row_h = 108;
-        let visible_rows = ((grid_h - hdr_h) / row_h).max(1) as usize;
+        let row_num_w = 88;
+        let frozen_col_a_w = 430;
+        let scroll_cols = 4usize; // 4 scrollable data columns beside frozen Col A
+        let data_col_w = (w - row_num_w - frozen_col_a_w - 16) / scroll_cols as i32;
+        let hdr_h = 62;
+        let row_h = 98;
+        let visible_rows = ((grid_h - hdr_h) / row_h).max(2) as usize;
 
-        // Column headers (A..E)
+        // Visible column indices: always Col 0 (A, frozen!) + 4 scrollable columns starting at (1 + sheet_col_offset)
+        let mut vis_cols: Vec<(usize, i32, i32)> = Vec::with_capacity(1 + scroll_cols);
+        vis_cols.push((0, row_num_w, frozen_col_a_w));
+        for sc in 0..scroll_cols {
+            let ci = 1 + self.sheet_col_offset + sc;
+            let cx = row_num_w + frozen_col_a_w + sc as i32 * data_col_w;
+            vis_cols.push((ci, cx, data_col_w));
+        }
+
+        // Column headers bar
         canvas.fill_rect(Rect::new(0, grid_y, w, hdr_h), LIGHT_BG);
-        canvas.fill_rect(Rect::new(0, grid_y + hdr_h - 2, w, 2), BLACK);
-        for c in 0..cols {
-            let cx = row_num_w + c as i32 * col_w;
-            let col_lbl = char::from(b'A' + c as u8).to_string();
-            canvas.fill_rect(Rect::new(cx, grid_y, 2, grid_h), RULE_GRAY);
-            self.fonts.draw_centered(canvas, cx + col_w / 2, grid_y + hdr_h / 2, &col_lbl, 28.0, true, BLACK, Some(col_w - 12));
+        canvas.fill_rect(Rect::new(0, grid_y + hdr_h - 3, w, 3), BLACK);
+        self.fonts.draw_centered(canvas, row_num_w / 2, grid_y + hdr_h / 2, "#", 24.0, true, DARK_GRAY, Some(row_num_w - 8));
+        for &(ci, cx, cw) in &vis_cols {
+            let col_lbl = col_index_to_letters(ci);
+            let rule_w = if ci == 1 + self.sheet_col_offset { 4 } else { 2 };
+            let rule_col = if ci == 1 + self.sheet_col_offset { BLACK } else { RULE_GRAY };
+            canvas.fill_rect(Rect::new(cx, grid_y, rule_w, grid_h), rule_col);
+            self.fonts.draw_centered(canvas, cx + cw / 2, grid_y + hdr_h / 2, &col_lbl, 27.0, true, BLACK, Some(cw - 12));
         }
 
         let wb_clone = self.workbook.clone();
-        let row_start = self.sheet_row_offset + 1;
         for vr in 0..visible_rows {
-            let r_num = row_start + vr;
+            // Freeze Row 1 at the top! Rows 2+ scroll with sheet_row_offset.
+            let r_num = if vr == 0 { 1 } else { 1 + self.sheet_row_offset + vr };
             let ry = grid_y + hdr_h + vr as i32 * row_h;
-            canvas.fill_rect(Rect::new(0, ry + row_h - 2, w, 2), RULE_GRAY);
-            self.fonts.draw_centered(canvas, row_num_w / 2, ry + row_h / 2, &r_num.to_string(), 25.0, true, DARK_GRAY, Some(row_num_w - 12));
+            let is_frozen_hdr = r_num == 1;
+            if is_frozen_hdr {
+                canvas.fill_rect(Rect::new(0, ry, w, row_h), LIGHT_BG);
+            } else if vr % 2 == 0 {
+                canvas.fill_rect(Rect::new(row_num_w, ry, w - row_num_w, row_h), 0xF7);
+            }
+            let row_rule_h = if is_frozen_hdr { 4 } else { 2 };
+            let row_rule_col = if is_frozen_hdr { BLACK } else { RULE_GRAY };
+            canvas.fill_rect(Rect::new(0, ry + row_h - row_rule_h, w, row_rule_h), row_rule_col);
+            self.fonts.draw_centered(canvas, row_num_w / 2, ry + row_h / 2, &r_num.to_string(), 24.0, true, DARK_GRAY, Some(row_num_w - 8));
 
-            for c in 0..cols {
-                let cx = row_num_w + c as i32 * col_w;
-                let cell_ref = format!("{}{}", char::from(b'A' + c as u8), r_num);
-                let cell_rect = Rect::new(cx + 2, ry + 2, col_w - 4, row_h - 4);
+            for &(ci, cx, cw) in &vis_cols {
+                let cell_ref = format!("{}{}", col_index_to_letters(ci), r_num);
+                let cell_rect = Rect::new(cx + 3, ry + 2, cw - 6, row_h - 6);
                 let is_sel = cell_ref == sel_ref;
                 if is_sel {
-                    canvas.fill_rounded_rect(cell_rect, 6, LIGHT_BG, Some((4, BLACK)));
+                    canvas.fill_rounded_rect(cell_rect, 6, WHITE, Some((5, BLACK)));
                 }
                 if let Some(ref wb) = wb_clone {
                     if let Some(sh) = wb.sheets.get(wb.active_sheet).or_else(|| wb.sheets.first()) {
                         if let Some(cell) = sh.cells.get(&cell_ref) {
-                            let disp = if !cell.value.is_empty() { &cell.value } else { &cell.raw };
-                            let is_header = r_num == 1;
-                            self.fonts.draw_text(
-                                canvas,
-                                cx + 14,
-                                ry + 34,
-                                disp,
-                                if is_header { 27.0 } else { 26.0 },
-                                is_header,
-                                BLACK,
-                                Some(col_w - 34),
-                            );
-                            if cell.citation.as_ref().map(|ct| !ct.source.is_empty()).unwrap_or(false) {
-                                let badge = Rect::new(cx + col_w - 48, ry + 8, 38, 30);
+                            let raw_disp = if !cell.value.is_empty() { &cell.value } else { &cell.raw };
+                            let (disp, is_num) = format_accounting_cell(raw_disp);
+                            let is_total = sh.cells.get(&format!("A{r_num}"))
+                                .map(|c| c.value.to_ascii_lowercase().contains("total") || c.value.to_ascii_lowercase().contains("net"))
+                                .unwrap_or(false);
+                            let bold = is_frozen_hdr || is_total || cell.raw.starts_with('=');
+                            let fsz = if is_frozen_hdr { 26.0 } else { 25.0 };
+                            let has_cite = cell.citation.as_ref().map(|ct| !ct.source.is_empty()).unwrap_or(false);
+                            let max_text_w = cw - if has_cite { 56 } else { 26 };
+                            if is_num && !is_frozen_hdr {
+                                let tw = self.fonts.measure_width(&disp, fsz, bold).min(max_text_w);
+                                let tx = (cx + cw - 16 - tw).max(cx + 10);
+                                self.fonts.draw_text(canvas, tx, ry + 32, &disp, fsz, bold, BLACK, Some(max_text_w));
+                            } else {
+                                self.fonts.draw_text(canvas, cx + 14, ry + 32, &disp, fsz, bold, BLACK, Some(max_text_w));
+                            }
+                            if has_cite {
+                                let bx = if is_num && !is_frozen_hdr { cx + 8 } else { cx + cw - 42 };
+                                let badge = Rect::new(bx, ry + 8, 34, 28);
                                 canvas.fill_rounded_rect(badge, 6, BLACK, None);
-                                self.fonts.draw_centered(canvas, badge.x + badge.w / 2, badge.y + badge.h / 2, "c", 20.0, true, WHITE, Some(30));
+                                self.fonts.draw_centered(canvas, badge.x + badge.w / 2, badge.y + badge.h / 2, "c", 19.0, true, WHITE, Some(28));
                             }
                         }
                     }
@@ -2324,6 +2766,8 @@ impl App {
                 });
             }
         }
+        // Re-stroke the vertical freeze divider between Col A and scrollable columns
+        canvas.fill_rect(Rect::new(row_num_w + frozen_col_a_w, grid_y, 4, grid_h), BLACK);
 
         // Render pen markups drawn directly over the spreadsheet
         for s in &self.sheet_strokes {
@@ -2333,22 +2777,131 @@ impl App {
             draw_stroke_on(canvas, crect, s, None);
         }
 
-        // Bottom row scroll & hint bar
+        // Bottom 4-way navigation & hint bar
         let fy = h - footer_h;
         canvas.fill_rect(Rect::new(0, fy, w, 3), BLACK);
         canvas.fill_rect(Rect::new(0, fy + 3, w, footer_h - 3), WHITE);
         self.fonts.draw_text(
             canvas,
-            32,
+            28,
             fy + 34,
-            "Tap any cell to select · Write/circle cells with pen -> Send Ink · [c] = cited cell",
-            24.0,
+            "Row 1 & Col A frozen · Swipe or tap arrows · Circle cells -> Send Ink",
+            23.0,
             false,
             DARK_GRAY,
-            Some(w - 440),
+            Some(w - 720),
         );
-        self.draw_button(canvas, Rect::new(w - 392, fy + 18, 174, 68), "Rows Up", false, BtnAction::SheetScrollUp);
-        self.draw_button(canvas, Rect::new(w - 202, fy + 18, 174, 68), "Rows Dn", false, BtnAction::SheetScrollDown);
+        self.draw_button(canvas, Rect::new(w - 676, fy + 16, 152, 70), "< Cols", false, BtnAction::SheetScrollLeft);
+        self.draw_button(canvas, Rect::new(w - 512, fy + 16, 152, 70), "Cols >", false, BtnAction::SheetScrollRight);
+        self.draw_button(canvas, Rect::new(w - 348, fy + 16, 156, 70), "Rows ^", false, BtnAction::SheetScrollUp);
+        self.draw_button(canvas, Rect::new(w - 180, fy + 16, 156, 70), "Rows v", false, BtnAction::SheetScrollDown);
+
+        if self.sheet_numpad_open {
+            self.draw_sheet_numpad(canvas, w, h);
+        }
+    }
+
+    fn draw_sheet_numpad(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        self.buttons.clear();
+        let pad_h = 840;
+        let py = h - pad_h;
+        canvas.fill_rect(Rect::new(0, py, w, pad_h), WHITE);
+        canvas.fill_rect(Rect::new(0, py, w, 6), BLACK);
+
+        // Formula & Value Preview Box
+        let disp_r = Rect::new(36, py + 24, w - 72, 92);
+        canvas.fill_rounded_rect(disp_r, 12, LIGHT_BG, Some((3, BLACK)));
+        let label = format!("Cell {}:   {}_", self.sheet_selected_cell, self.sheet_numpad_buf);
+        self.fonts.draw_text(canvas, disp_r.x + 24, disp_r.y + 26, &label, 34.0, true, BLACK, Some(disp_r.w - 48));
+
+        let rows: [[(&str, &str); 5]; 4] = [
+            [("7", "7"), ("8", "8"), ("9", "9"), ("/", "/"), ("SUM(", "SUM(")],
+            [("4", "4"), ("5", "5"), ("6", "6"), ("*", "*"), ("AVG(", "AVG(")],
+            [("1", "1"), ("2", "2"), ("3", "3"), ("-", "-"), (":", ":")],
+            [("0", "0"), (".", "."), ("(", "("), (")", ")"), ("+", "+")],
+        ];
+        let gx = 36;
+        let gap = 16;
+        let kw = (w - gx * 2 - gap * 4) / 5;
+        let kh = 118;
+        let mut ky = py + 140;
+        for row in rows {
+            for (ci, (lbl, val)) in row.into_iter().enumerate() {
+                let kr = Rect::new(gx + ci as i32 * (kw + gap), ky, kw, kh);
+                self.draw_button(canvas, kr, lbl, false, BtnAction::SheetNumpadKey(val.to_string()));
+            }
+            ky += kh + 14;
+        }
+        // Bottom action row: = | Del | Clear | ABC (KB) | Cancel | Save
+        let bw = (w - gx * 2 - gap * 5) / 6;
+        let acts: [(&str, bool, BtnAction); 6] = [
+            ("=", false, BtnAction::SheetNumpadKey("=".to_string())),
+            ("Del", false, BtnAction::SheetNumpadBackspace),
+            ("Clear", false, BtnAction::SheetNumpadClear),
+            ("ABC (KB)", false, BtnAction::SheetNumpadQwerty),
+            ("Cancel", false, BtnAction::SheetNumpadCancel),
+            ("Save", true, BtnAction::SheetNumpadSave),
+        ];
+        for (i, (lbl, prim, act)) in acts.into_iter().enumerate() {
+            let br = Rect::new(gx + i as i32 * (bw + gap), ky + 4, bw, 122);
+            self.draw_button(canvas, br, lbl, prim, act);
+        }
+    }
+
+    fn draw_sheet_files(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let host = self.cfg.active_host_label();
+        let sub = if self.sheet_file_query.is_empty() {
+            format!("Real .xlsx / .csv files on {host} (Desktop, Documents, Vault, Filecabinet)")
+        } else {
+            format!("Filter: '{}' · {} file(s) found on {host}", self.sheet_file_query, self.sheet_files.len())
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Sheet", BtnAction::SheetBackToGrid)),
+            "Open Excel Workbook",
+            &sub,
+            Some(("+ New Book", BtnAction::SheetNew)),
+        );
+
+        let bar_y = top + 12;
+        self.draw_button(canvas, Rect::new(36, bar_y, 260, 82), "Search Files", false, BtnAction::SheetSearchFiles);
+        self.draw_button(canvas, Rect::new(316, bar_y, 220, 82), "Refresh", false, BtnAction::SheetOpenFiles);
+
+        let mut y = bar_y + 106;
+        let files = self.sheet_files.clone();
+        if files.is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                h / 2,
+                "No .xlsx or .csv workbooks found in watched folders. Tap + New Book to start one.",
+                30.0,
+                false,
+                DARK_GRAY,
+                Some(w - 160),
+            );
+            return;
+        }
+        let row_h = 114;
+        for f in files.into_iter().take(15) {
+            if y + row_h > h - 40 {
+                break;
+            }
+            let r = Rect::new(36, y, w - 72, row_h - 14);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let kb = (f.size as f32 / 1024.0).max(0.1);
+            let ext_tag = f.ext.to_ascii_uppercase();
+            let badge = Rect::new(r.x + 18, r.y + 22, 108, 54);
+            canvas.fill_rounded_rect(badge, 8, BLACK, None);
+            self.fonts.draw_centered(canvas, badge.x + badge.w / 2, badge.y + badge.h / 2, &ext_tag, 22.0, true, WHITE, Some(96));
+            self.fonts.draw_text(canvas, r.x + 146, r.y + 18, &f.name, 30.0, true, BLACK, Some(r.w - 370));
+            let meta = format!("Folder: {}  ·  {kb:.1} KB", f.folder);
+            self.fonts.draw_text(canvas, r.x + 146, r.y + 56, &meta, 23.0, false, DARK_GRAY, Some(r.w - 370));
+            let open_r = Rect::new(r.x + r.w - 196, r.y + 14, 174, 72);
+            self.draw_button(canvas, open_r, "Open", true, BtnAction::SheetOpenFilePath(f.path.clone()));
+            y += row_h;
+        }
     }
 
     fn draw_builder_code(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
@@ -2903,9 +3456,30 @@ impl App {
     // ---- Input Handling ---------------------------------------------------
 
     pub fn handle_event(&mut self, ev: InputEvent, display: &mut Display) {
-        // While sleeping, ignore all touches/pen input; only PowerButton wakes cleanly.
+        // Debounce PowerButton & ignore wake-button echoes right after Linux suspend/resume
+        if matches!(ev, InputEvent::PowerButton) {
+            if let Some(until) = self.ignore_power_until {
+                if Instant::now() < until {
+                    return;
+                }
+            }
+            if let Some(prev) = self.last_power_at {
+                if prev.elapsed().as_millis() < 1200 {
+                    return;
+                }
+            }
+        }
+
+        // While on the Hermes sleep cover, ANY PowerButton, FingerTap, FingerSwipe, or PenDown wakes cleanly!
+        // (Prevents ever getting stuck/frozen after USB plug-in, magnetic cover wake, or powerd desync.)
         if self.sleeping {
-            if matches!(ev, InputEvent::PowerButton) {
+            if matches!(
+                ev,
+                InputEvent::PowerButton
+                    | InputEvent::FingerTap { .. }
+                    | InputEvent::FingerSwipe { .. }
+                    | InputEvent::PenDown { .. }
+            ) {
                 self.wake_from_sleep(display);
             }
             return;
@@ -2962,12 +3536,22 @@ impl App {
                         self.render(display, Waveform::Gl16);
                     }
                     Screen::Sheets => {
-                        if dy < -60 {
-                            self.sheet_row_offset += 4;
-                            self.render(display, Waveform::Gl16);
-                        } else if dy > 60 {
-                            self.sheet_row_offset = self.sheet_row_offset.saturating_sub(4);
-                            self.render(display, Waveform::Gl16);
+                        if !self.sheet_numpad_open {
+                            if dy.abs() >= dx.abs() {
+                                if dy < -60 {
+                                    self.sheet_row_offset += 4;
+                                    self.render(display, Waveform::Gl16);
+                                } else if dy > 60 {
+                                    self.sheet_row_offset = self.sheet_row_offset.saturating_sub(4);
+                                    self.render(display, Waveform::Gl16);
+                                }
+                            } else if dx < -60 {
+                                self.sheet_col_offset = (self.sheet_col_offset + 2).min(20);
+                                self.render(display, Waveform::Gl16);
+                            } else if dx > 60 {
+                                self.sheet_col_offset = self.sheet_col_offset.saturating_sub(2);
+                                self.render(display, Waveform::Gl16);
+                            }
                         }
                     }
                     Screen::Reply | Screen::ChatView => {
@@ -3006,8 +3590,8 @@ impl App {
                     }
                     return;
                 }
-                // On Sheets, allow pen to draw markups directly on the grid (finger taps select cells!)
-                let on_button = if matches!(self.screen, Screen::Sheets) {
+                // On Sheets, allow pen to draw markups directly on the grid (unless Accounting Numpad is open!)
+                let on_button = if matches!(self.screen, Screen::Sheets) && !self.sheet_numpad_open {
                     !self.canvas_rect.contains(x, y)
                 } else {
                     self.buttons.iter().any(|b| b.rect.contains(x, y))
@@ -3191,7 +3775,11 @@ impl App {
 
         let stroke = Stroke { points: vec![(cx, cy, world_thickness)], color };
         let was_empty = match self.screen {
-            Screen::Paper => self.paper_strokes.is_empty() && self.paper_replies.is_empty(),
+            Screen::Paper => {
+                self.paper_strokes.is_empty()
+                    && self.paper_replies.is_empty()
+                    && self.paper_attachments.is_empty()
+            }
             Screen::Builder => self.builder_strokes.is_empty() && self.live_image.is_none(),
             Screen::Art => self.art_strokes.is_empty() && self.art_image.is_none(),
             _ => false,
@@ -3312,6 +3900,7 @@ impl App {
         if self.drafts_dirty_at.take().is_some() {
             self.sync_current_paper_page();
             self.store.save_paper_pages(&self.paper_pages);
+            self.store.save_paper_replies(&self.paper_replies);
             self.store.save_strokes("paper", &self.paper_strokes);
             self.store.save_strokes("builder", &self.builder_strokes);
             self.store.save_strokes("art", &self.art_strokes);
@@ -3558,19 +4147,19 @@ impl App {
                 self.news_view.reset();
                 self.render(display, Waveform::Gl16);
                 if self.cfg.air_gap {
-                    self.set_toast("Air-Gap ON · Showing cached NYT Morning Brief.");
+                    self.set_toast("Air-Gap ON · Showing cached Executive Daily Agenda.");
                     self.render(display, Waveform::Du);
                 } else {
                     self.draw_busy_banner(
                         display,
-                        &format!("Compiling NYT front-page Morning Brief via {}…", self.cfg.active_host_label()),
+                        &format!("Compiling Executive Daily Agenda via {}…", self.cfg.active_host_label()),
                     );
                     match self.bridge.newspaper_morning_brief(&self.cfg) {
                         Ok(st) => {
                             self.news_topics = st.topics;
                             self.news_edition = st.edition;
                             self.news_strokes.clear();
-                            self.draw_busy_banner(display, "Rendering broadsheet print layout…");
+                            self.draw_busy_banner(display, "Rendering Executive Daily Agenda…");
                             let crect = self.canvas_rect;
                             if let Ok(png) = self.bridge.newspaper_render_png(&self.cfg, crect.w, crect.h) {
                                 if let Ok(img) = Canvas::decode_image(&png) {
@@ -3578,17 +4167,17 @@ impl App {
                                         .news_edition
                                         .as_ref()
                                         .map(|e| e.title.as_str())
-                                        .unwrap_or("Morning Brief");
+                                        .unwrap_or("Executive Daily Agenda");
                                     self.store.save_cached_newspaper(title, Some(&png));
                                     self.news_image = Some(img);
                                 }
                             }
                             self.status_log.clear();
-                            self.set_toast("NYT Front-Page Morning Brief ready.");
+                            self.set_toast("Executive Daily Agenda ready · Check off tasks with pen.");
                         }
                         Err(e) => {
                             self.status_log.clear();
-                            self.set_toast(format!("Morning Brief failed: {e}"));
+                            self.set_toast(format!("Daily Agenda failed: {e}"));
                         }
                     }
                     self.render(display, Waveform::Gc16Full);
@@ -3648,9 +4237,101 @@ impl App {
                 self.paper_strokes.clear();
                 self.paper_sent_count = 0;
                 self.paper_replies.clear();
+                self.paper_attachments.clear();
                 self.sync_current_paper_page();
                 self.store.save_paper_pages(&self.paper_pages);
                 self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperOpenFiles => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap Mode is ON — host files unavailable.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(
+                    display,
+                    &format!("Listing PDFs, images & docs on {}…", self.cfg.active_host_label()),
+                );
+                match self.bridge.paper_list_files(&self.cfg, &self.paper_file_query) {
+                    Ok(files) => {
+                        self.paper_files = files;
+                        self.screen = Screen::PaperFiles;
+                    }
+                    Err(e) => self.set_toast(format!("Could not list host files: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperSearchFiles => {
+                let cur = self.paper_file_query.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new("Filter Host Files", "Type part of a filename (blank = all)…", "Search", &cur),
+                    KeyboardTarget::PaperFileSearch,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::PaperAttachFilePath(path) => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap Mode is ON — cannot attach remote file.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(display, "Rendering document preview for Paper…");
+                match self.bridge.paper_attach_file(&self.cfg, &path) {
+                    Ok(meta) => {
+                        match self.bridge.paper_attachment_render_png(&self.cfg, &meta.id, meta.page.max(1), 1400) {
+                            Ok(png_bytes) => {
+                                let crect = self.canvas_rect;
+                                let desired_y = self.paper_content_bottom_world_y(crect) + 84;
+                                let host_label = self.cfg.active_host_label();
+                                if let Some(att) = self.build_paper_attachment_from_png(
+                                    &meta,
+                                    &png_bytes,
+                                    desired_y,
+                                    &host_label,
+                                    crect,
+                                ) {
+                                    let att_top = att.start_y;
+                                    let att_bot = att.start_y + att.world_h;
+                                    let title = att.title.clone();
+                                    self.paper_attachments.push(att);
+                                    self.sync_current_paper_page();
+                                    self.store.save_paper_pages(&self.paper_pages);
+                                    let vis_h_world = crect.h as f32 / self.paper_view.zoom;
+                                    let vis_bottom = self.paper_view.pan_y + vis_h_world - 130.0;
+                                    if att_bot as f32 > vis_bottom {
+                                        self.paper_view.pan_y = (att_top as f32 - 60.0).clamp(0.0, 9000.0);
+                                    }
+                                    self.screen = Screen::Paper;
+                                    self.set_toast(format!("Dropped {title} onto Paper — write on top & tap Send."));
+                                } else {
+                                    self.set_toast("Failed to decode preview PNG.");
+                                }
+                            }
+                            Err(e) => self.set_toast(format!("Preview download failed: {e}")),
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Attach failed: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperBackFromFiles => {
+                self.screen = Screen::Paper;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperAttachmentPrevPage(idx) => {
+                self.flip_paper_attachment_page(idx, -1, display);
+            }
+            BtnAction::PaperAttachmentNextPage(idx) => {
+                self.flip_paper_attachment_page(idx, 1, display);
+            }
+            BtnAction::PaperAttachmentRemove(idx) => {
+                if idx < self.paper_attachments.len() {
+                    let removed = self.paper_attachments.remove(idx);
+                    self.sync_current_paper_page();
+                    self.store.save_paper_pages(&self.paper_pages);
+                    self.set_toast(format!("Removed {}", removed.title));
+                    self.render(display, Waveform::Gl16);
+                }
             }
             BtnAction::PaperChat => {
                 let id = self.active_paper_session_id();
@@ -3679,14 +4360,7 @@ impl App {
                     let stitched = self
                         .paper_replies
                         .iter()
-                        .map(|r| {
-                            let h = if r.host.is_empty() {
-                                self.cfg.active_host_label()
-                            } else {
-                                r.host.clone()
-                            };
-                            format!("HERMES ({h}):\n{}", r.text)
-                        })
+                        .map(|r| r.text.clone())
                         .collect::<Vec<_>>()
                         .join("\n\n────────────────────────\n\n");
                     self.viewer_title = format!("Hermes ({})", self.cfg.active_host_label());
@@ -3889,23 +4563,144 @@ impl App {
                 ));
                 self.render(display, Waveform::Du);
             }
+            BtnAction::SheetOpenFiles => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Connect to browse Excel files.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.sheet_numpad_open = false;
+                self.draw_busy_banner(display, "Scanning workstation for .xlsx / .csv files…");
+                match self.bridge.sheets_list_files(&self.cfg, &self.sheet_file_query) {
+                    Ok(files) => {
+                        self.sheet_files = files;
+                        self.screen = Screen::SheetFiles;
+                    }
+                    Err(e) => self.set_toast(format!("File scan failed: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetSearchFiles => {
+                let cur = self.sheet_file_query.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Search Excel Files",
+                        "Filename or folder keyword (empty = show all)…",
+                        "Search",
+                        &cur,
+                    ),
+                    KeyboardTarget::SheetFileSearch,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetOpenFilePath(file_path) => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Connect to open workbook.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(display, "Loading Excel workbook & citations…");
+                match self.bridge.sheets_open_file(&self.cfg, &file_path) {
+                    Ok(resp) => {
+                        if let Some(wb) = resp.workbook {
+                            let title = wb.title.clone();
+                            let tabs = wb.sheets.len();
+                            self.workbook = Some(wb);
+                            self.set_toast(format!("Opened {title} ({tabs} tab(s))"));
+                        }
+                        self.sheets_list = resp.workbooks;
+                        self.sheet_selected_cell = "A1".to_string();
+                        self.sheet_row_offset = 0;
+                        self.sheet_col_offset = 0;
+                        self.sheet_strokes.clear();
+                        self.sheet_numpad_open = false;
+                        self.screen = Screen::Sheets;
+                    }
+                    Err(e) => self.set_toast(format!("Open failed: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetBackToGrid => {
+                self.screen = Screen::Sheets;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetSelectTab(tab_idx) => {
+                if let Some(ref mut wb) = self.workbook {
+                    wb.active_sheet = tab_idx.min(wb.sheets.len().saturating_sub(1));
+                }
+                let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                if !self.cfg.air_gap && !id.is_empty() {
+                    if let Ok(resp) = self.bridge.sheets_select_sheet(&self.cfg, &id, tab_idx) {
+                        if let Some(wb) = resp.workbook {
+                            self.workbook = Some(wb);
+                        }
+                    }
+                }
+                self.sheet_row_offset = 0;
+                self.sheet_col_offset = 0;
+                self.sheet_selected_cell = "A1".to_string();
+                self.sheet_strokes.clear();
+                self.render(display, Waveform::Gl16);
+            }
             BtnAction::SheetSelectCell(cell_ref) => {
                 self.sheet_selected_cell = cell_ref;
                 self.render(display, Waveform::Du);
             }
             BtnAction::SheetEditCell => {
-                let cur = self.current_sheet_cell_raw();
-                let title = format!("Edit Cell {}", self.sheet_selected_cell);
+                self.sheet_numpad_buf = self.current_sheet_cell_raw();
+                self.sheet_numpad_open = true;
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadKey(k) => {
+                self.sheet_numpad_buf.push_str(&k);
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadBackspace => {
+                self.sheet_numpad_buf.pop();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadClear => {
+                self.sheet_numpad_buf.clear();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadQwerty => {
+                self.sheet_numpad_open = false;
+                let cur = self.sheet_numpad_buf.clone();
+                let title = format!("Edit Cell {} (Text / Formula)", self.sheet_selected_cell);
                 self.keyboard = Some((
                     OnScreenKeyboard::new(
                         &title,
-                        "Enter value or formula (e.g. =SUM(B2:B4))…",
+                        "Enter label, value, or formula (e.g. =SUM(B2:B10))…",
                         "Save Cell",
                         &cur,
                     ),
                     KeyboardTarget::SheetEditCell,
                 ));
                 self.render(display, Waveform::Du);
+            }
+            BtnAction::SheetNumpadCancel => {
+                self.sheet_numpad_open = false;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetNumpadSave => {
+                self.sheet_numpad_open = false;
+                let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                let active_sh = self.workbook.as_ref().map(|w| w.active_sheet).unwrap_or(0);
+                let cell = self.sheet_selected_cell.clone();
+                let val = self.sheet_numpad_buf.trim().to_string();
+                if !self.cfg.air_gap && !id.is_empty() {
+                    self.draw_busy_banner(display, &format!("Saving {cell}…"));
+                    match self.bridge.sheets_update_cell(&self.cfg, &id, active_sh, &cell, Some(&val), None) {
+                        Ok(resp) => {
+                            if let Some(wb) = resp.workbook {
+                                self.workbook = Some(wb);
+                            }
+                            self.sheets_list = resp.workbooks;
+                        }
+                        Err(e) => self.set_toast(format!("Cell update failed: {e}")),
+                    }
+                }
+                self.render(display, Waveform::Gl16);
             }
             BtnAction::SheetEditCitation => {
                 let cur = self.current_sheet_cell_citation();
@@ -3923,15 +4718,15 @@ impl App {
             }
             BtnAction::SheetExportXlsx => {
                 if self.cfg.air_gap {
-                    self.set_toast("Air-Gap ON · Connect to export .xlsx.");
+                    self.set_toast("Air-Gap ON · Connect to save .xlsx.");
                     self.render(display, Waveform::Du);
                     return;
                 }
                 let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
-                self.draw_busy_banner(display, "Exporting .xlsx with Citations sheet…");
+                self.draw_busy_banner(display, "Saving .xlsx with formulas & Excel citation comments…");
                 match self.bridge.sheets_export_xlsx(&self.cfg, &id) {
-                    Ok(p) => self.set_toast(format!("Exported .xlsx -> {p}")),
-                    Err(e) => self.set_toast(format!("Export failed: {e}")),
+                    Ok(p) => self.set_toast(format!("Saved .xlsx -> {p}")),
+                    Err(e) => self.set_toast(format!("Save failed: {e}")),
                 }
                 self.render(display, Waveform::Gl16);
             }
@@ -3959,6 +4754,14 @@ impl App {
             }
             BtnAction::SheetScrollDown => {
                 self.sheet_row_offset += 5;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetScrollLeft => {
+                self.sheet_col_offset = self.sheet_col_offset.saturating_sub(2);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::SheetScrollRight => {
+                self.sheet_col_offset = (self.sheet_col_offset + 2).min(20);
                 self.render(display, Waveform::Gl16);
             }
             // Art actions
@@ -4302,6 +5105,16 @@ impl App {
                 }
                 self.send_paper_payload(Some(text.trim()), None, false, None, display);
             }
+            KeyboardTarget::PaperFileSearch => {
+                self.paper_file_query = text.trim().to_string();
+                if !self.cfg.air_gap {
+                    if let Ok(files) = self.bridge.paper_list_files(&self.cfg, &self.paper_file_query) {
+                        self.paper_files = files;
+                    }
+                }
+                self.screen = Screen::PaperFiles;
+                self.render(display, Waveform::Gl16);
+            }
             KeyboardTarget::BuilderPrompt => {
                 if text.trim().is_empty() {
                     self.render(display, Waveform::Gl16);
@@ -4346,10 +5159,11 @@ impl App {
             }
             KeyboardTarget::SheetEditCell => {
                 let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                let active_sh = self.workbook.as_ref().map(|w| w.active_sheet).unwrap_or(0);
                 let cell = self.sheet_selected_cell.clone();
                 if !self.cfg.air_gap {
                     self.draw_busy_banner(display, &format!("Updating cell {cell}…"));
-                    match self.bridge.sheets_update_cell(&self.cfg, &id, &cell, Some(text.trim()), None) {
+                    match self.bridge.sheets_update_cell(&self.cfg, &id, active_sh, &cell, Some(text.trim()), None) {
                         Ok(resp) => {
                             if let Some(wb) = resp.workbook {
                                 self.workbook = Some(wb);
@@ -4363,13 +5177,14 @@ impl App {
             }
             KeyboardTarget::SheetEditCitation => {
                 let id = self.workbook.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+                let active_sh = self.workbook.as_ref().map(|w| w.active_sheet).unwrap_or(0);
                 let cell = self.sheet_selected_cell.clone();
                 let mut parts = text.trim().splitn(2, '|');
                 let src = parts.next().unwrap_or("").trim();
                 let note = parts.next().unwrap_or("").trim();
                 if !self.cfg.air_gap {
                     self.draw_busy_banner(display, &format!("Saving citation on {cell}…"));
-                    match self.bridge.sheets_update_cell(&self.cfg, &id, &cell, None, Some((src, note))) {
+                    match self.bridge.sheets_update_cell(&self.cfg, &id, active_sh, &cell, None, Some((src, note))) {
                         Ok(resp) => {
                             if let Some(wb) = resp.workbook {
                                 self.workbook = Some(wb);
@@ -4397,9 +5212,21 @@ impl App {
                         self.sheets_list = resp.workbooks;
                         self.sheet_selected_cell = "A1".to_string();
                         self.sheet_row_offset = 0;
+                        self.sheet_col_offset = 0;
                         self.sheet_strokes.clear();
+                        self.screen = Screen::Sheets;
                     }
                 }
+                self.render(display, Waveform::Gl16);
+            }
+            KeyboardTarget::SheetFileSearch => {
+                self.sheet_file_query = text.trim().to_string();
+                if !self.cfg.air_gap {
+                    if let Ok(files) = self.bridge.sheets_list_files(&self.cfg, &self.sheet_file_query) {
+                        self.sheet_files = files;
+                    }
+                }
+                self.screen = Screen::SheetFiles;
                 self.render(display, Waveform::Gl16);
             }
             KeyboardTarget::ArtPrompt => {
@@ -4472,6 +5299,7 @@ impl App {
                 session_id: String::new(),
                 strokes: Vec::new(),
                 replies: Vec::new(),
+                attachments: Vec::new(),
                 sent_count: 0,
             });
             self.paper_page_idx = 0;
@@ -4479,6 +5307,7 @@ impl App {
         if let Some(pg) = self.paper_pages.get_mut(self.paper_page_idx) {
             pg.strokes = self.paper_strokes.clone();
             pg.replies = self.paper_replies.clone();
+            pg.attachments = self.paper_attachments.clone();
             pg.sent_count = self.paper_sent_count;
         }
     }
@@ -4491,8 +5320,75 @@ impl App {
         let pg = &self.paper_pages[idx];
         self.paper_strokes = pg.strokes.clone();
         self.paper_replies = pg.replies.clone();
+        self.paper_attachments = pg.attachments.clone();
         self.paper_sent_count = pg.sent_count;
         self.paper_view.reset();
+        let files: Vec<String> = self
+            .paper_attachments
+            .iter()
+            .map(|a| a.cache_file.clone())
+            .filter(|f| !f.is_empty())
+            .collect();
+        for f in files {
+            self.ensure_paper_attachment_canvas(&f);
+        }
+    }
+
+    fn flip_paper_attachment_page(&mut self, idx: usize, delta: i32, display: &mut Display) {
+        let Some(att) = self.paper_attachments.get(idx).cloned() else {
+            return;
+        };
+        if att.page_count <= 1 {
+            return;
+        }
+        let target_page = (att.page as i32 + delta).clamp(1, att.page_count as i32) as usize;
+        if target_page == att.page {
+            return;
+        }
+        let cache_key = format!("{}-p{target_page}", att.id);
+        let safe_name = format!(
+            "{}.png",
+            cache_key
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect::<String>()
+        );
+        // Check local cache first so re-visiting PDF pages is instant even offline!
+        if self.ensure_paper_attachment_canvas(&safe_name) {
+            if let Some(slot) = self.paper_attachments.get_mut(idx) {
+                slot.page = target_page;
+                slot.cache_file = safe_name;
+            }
+            self.sync_current_paper_page();
+            self.store.save_paper_pages(&self.paper_pages);
+            self.render(display, Waveform::Gl16);
+            return;
+        }
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap Mode is ON — uncached PDF page unavailable.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, &format!("Loading page {target_page}/{}…", att.page_count));
+        match self.bridge.paper_attachment_render_png(&self.cfg, &att.id, target_page, 1400) {
+            Ok(png_bytes) => {
+                if let Ok(decoded) = Canvas::decode_image(&png_bytes) {
+                    if let Some(cache_file) = self.store.save_paper_media_png(&cache_key, &png_bytes) {
+                        self.paper_media_cache.insert(cache_file.clone(), decoded);
+                        if let Some(slot) = self.paper_attachments.get_mut(idx) {
+                            slot.page = target_page;
+                            slot.cache_file = cache_file;
+                        }
+                        self.sync_current_paper_page();
+                        self.store.save_paper_pages(&self.paper_pages);
+                    }
+                } else {
+                    self.set_toast("Could not decode PDF page preview.");
+                }
+            }
+            Err(e) => self.set_toast(format!("Page flip failed: {e}")),
+        }
+        self.render(display, Waveform::Gl16);
     }
 
     fn active_paper_session_id(&self) -> String {
@@ -4547,6 +5443,7 @@ impl App {
             session_id: String::new(),
             strokes: Vec::new(),
             replies: Vec::new(),
+            attachments: Vec::new(),
             sent_count: 0,
         };
         self.paper_pages.push(new_page);
@@ -4577,10 +5474,54 @@ impl App {
         } else {
             0
         };
-        let slice = &self.paper_strokes[start_idx..];
+        let slice = self.paper_strokes[start_idx..].to_vec();
+        let crect = self.canvas_rect;
 
-        match export_cropped_strokes_png(slice) {
-            Ok(bytes) => self.send_paper_payload(None, Some(&bytes), true, intent, display),
+        // If the new strokes overlap or annotate an inline attachment (image/PDF/doc),
+        // composite the attachment + user strokes together so Hermes sees both the document and markup!
+        let mut overlapped: Option<(PaperAttachment, Rect)> = None;
+        if !self.paper_attachments.is_empty() {
+            let mut s_min_y = i32::MAX;
+            let mut s_max_y = i32::MIN;
+            for s in &slice {
+                for &(_, y, _) in &s.points {
+                    s_min_y = s_min_y.min(y);
+                    s_max_y = s_max_y.max(y);
+                }
+            }
+            if s_min_y <= s_max_y {
+                for att in self.paper_attachments.iter().rev() {
+                    let card = Self::paper_attachment_card_world_rect(att, crect);
+                    if s_max_y >= card.y - 120 && s_min_y <= card.y + card.h + 120 {
+                        overlapped = Some((att.clone(), card));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let exported = if let Some((att, card)) = overlapped {
+            if self.ensure_paper_attachment_canvas(&att.cache_file) {
+                if let Some(img) = self.paper_media_cache.get(&att.cache_file) {
+                    let note = format!(
+                        "The user marked up or wrote notes over the attached {} ({}, page {}/{}). Read their handwriting/circles/arrows in context of the document image.",
+                        att.format, att.title, att.page, att.page_count
+                    );
+                    export_paper_markup_composite_png(&slice, card, img).map(|b| (Some(note), b))
+                } else {
+                    export_cropped_strokes_png(&slice).map(|b| (None, b))
+                }
+            } else {
+                export_cropped_strokes_png(&slice).map(|b| (None, b))
+            }
+        } else {
+            export_cropped_strokes_png(&slice).map(|b| (None, b))
+        };
+
+        match exported {
+            Ok((ctx_note, bytes)) => {
+                self.send_paper_payload(ctx_note.as_deref(), Some(&bytes), true, intent, display)
+            }
             Err(e) => {
                 self.set_toast(format!("Ink export failed: {e}"));
                 self.render(display, Waveform::Du);
@@ -4646,9 +5587,10 @@ impl App {
         let fallback_png = png_owned.clone();
         let fallback_intent = intent_owned.clone();
 
+        let cached_base = self.bridge.cached_base();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut client = BridgeClient::new();
+            let mut client = BridgeClient::with_cached_base(cached_base);
             let res = client.send_note(
                 &cfg_clone,
                 &sess_id,
@@ -4657,7 +5599,19 @@ impl App {
                 intent_owned.as_deref(),
                 "",
             );
-            let _ = tx.send(res);
+            let outcome = res.map(|reply| {
+                let mut downloaded = Vec::new();
+                for meta in &reply.attachments {
+                    if let Ok(png) = client.paper_attachment_render_png(&cfg_clone, &meta.id, meta.page.max(1), 1400) {
+                        downloaded.push((meta.clone(), png));
+                    }
+                }
+                PaperSendOutcome {
+                    reply,
+                    downloaded_attachments: downloaded,
+                }
+            });
+            let _ = tx.send(outcome);
         });
 
         let now = Instant::now();
@@ -5690,10 +6644,10 @@ fn parse_rich_paper_blocks(text: &str) -> Vec<RichPaperBlock> {
     blocks
 }
 
-/// Strips leading markdown `> ... Reasoning:` blockquote preambles so only Hermes's
-/// actual rich-text answer gets written onto the ruled paper.
+/// Strips leading markdown `> ... Reasoning:` blockquote preambles and any stray `You wrote: ...` echo
+/// so only Hermes's actual rich-text answer gets written onto the ruled paper.
 fn clean_reply_for_paper(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
     if trimmed.starts_with('>') && trimmed.contains("Reasoning:") {
         let mut out = Vec::new();
         let mut in_quote = true;
@@ -5709,10 +6663,24 @@ fn clean_reply_for_paper(raw: &str) -> String {
         }
         let joined = out.join("\n").trim().to_string();
         if !joined.is_empty() {
-            return joined;
+            return strip_you_wrote_line(&joined);
         }
     }
-    trimmed.to_string()
+    trimmed = trimmed.trim();
+    strip_you_wrote_line(trimmed)
+}
+
+fn strip_you_wrote_line(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("you wrote:") {
+        if let Some(pos) = s.find('\n') {
+            let rest = s[pos + 1..].trim();
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    s.to_string()
 }
 
 /// Tight-crops strokes to their bounding box (+ margin) and downscales cleanly if wide,
@@ -5734,10 +6702,10 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
     if min_x > max_x || min_y > max_y {
         return Err("No ink points to export".to_string());
     }
-    let pad = 64;
-    let raw_w = ((max_x - min_x) + pad * 2).max(240);
-    let raw_h = ((max_y - min_y) + pad * 2).max(160);
-    let max_dim = 1100.0f32;
+    let pad = 36;
+    let raw_w = ((max_x - min_x) + pad * 2).max(200);
+    let raw_h = ((max_y - min_y) + pad * 2).max(120);
+    let max_dim = 840.0f32;
     let scale = if raw_w as f32 > max_dim || raw_h as f32 > max_dim {
         (max_dim / raw_w as f32).min(max_dim / raw_h as f32)
     } else {
@@ -5772,6 +6740,89 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
         }
     }
     clean.encode_png()
+}
+
+/// Composites an inline Paper attachment (PDF page / image / doc) together with overlapping
+/// user stylus strokes so Hermes sees both the document and the user's circles/notes on top.
+fn export_paper_markup_composite_png(
+    strokes: &[Stroke],
+    card_world: Rect,
+    img: &Canvas,
+) -> Result<Vec<u8>, String> {
+    let mut min_x = card_world.x;
+    let mut min_y = card_world.y;
+    let mut max_x = card_world.x + card_world.w;
+    let mut max_y = card_world.y + card_world.h;
+    for s in strokes {
+        for &(x, y, t) in &s.points {
+            let r = (t / 2).max(2);
+            min_x = min_x.min(x - r);
+            min_y = min_y.min(y - r);
+            max_x = max_x.max(x + r);
+            max_y = max_y.max(y + r);
+        }
+    }
+    let pad = 28;
+    let raw_w = ((max_x - min_x) + pad * 2).max(320);
+    let raw_h = ((max_y - min_y) + pad * 2).max(240);
+    let max_dim = 1024.0f32;
+    let scale = if raw_w as f32 > max_dim || raw_h as f32 > max_dim {
+        (max_dim / raw_w as f32).min(max_dim / raw_h as f32)
+    } else {
+        1.0
+    };
+    let out_w = ((raw_w as f32 * scale).round() as usize).max(160);
+    let out_h = ((raw_h as f32 * scale).round() as usize).max(120);
+    let mut comp = Canvas::new(out_w, out_h);
+    let ox = min_x - pad;
+    let oy = min_y - pad;
+
+    // Blit the document/image inside its gallery region (above the 52px quiet caption footer)
+    let footer_h = 52;
+    let body_x = card_world.x + 8;
+    let body_y = card_world.y + 8;
+    let body_w = (card_world.w - 16).max(1);
+    let body_h = (card_world.h - footer_h - 16).max(1);
+    let fit = (body_w as f32 / img.width.max(1) as f32).min(body_h as f32 / img.height.max(1) as f32);
+    let fit_w = (img.width as f32 * fit).round() as i32;
+    let fit_h = (img.height as f32 * fit).round() as i32;
+    let img_wx = body_x + (body_w - fit_w) / 2;
+    let img_wy = body_y + (body_h - fit_h) / 2;
+
+    let dest = Rect::new(
+        ((img_wx - ox) as f32 * scale).round() as i32,
+        ((img_wy - oy) as f32 * scale).round() as i32,
+        ((fit_w as f32 * scale).round() as i32).max(1),
+        ((fit_h as f32 * scale).round() as i32).max(1),
+    );
+    let full_clip = Rect::new(0, 0, out_w as i32, out_h as i32);
+    comp.blit_scaled_clipped_gray(img, dest, full_clip);
+
+    // Draw user stylus markup strokes crisply on top
+    for s in strokes {
+        if s.points.is_empty() {
+            continue;
+        }
+        if s.points.len() == 1 {
+            let (x, y, t) = s.points[0];
+            let sx = ((x - ox) as f32 * scale).round() as i32;
+            let sy = ((y - oy) as f32 * scale).round() as i32;
+            let st = ((t as f32 * scale).round() as i32).max(2);
+            comp.fill_circle(sx, sy, (st / 2).max(1), BLACK);
+            continue;
+        }
+        for pair in s.points.windows(2) {
+            let (x0, y0, _) = pair[0];
+            let (x1, y1, t1) = pair[1];
+            let sx0 = ((x0 - ox) as f32 * scale).round() as i32;
+            let sy0 = ((y0 - oy) as f32 * scale).round() as i32;
+            let sx1 = ((x1 - ox) as f32 * scale).round() as i32;
+            let sy1 = ((y1 - oy) as f32 * scale).round() as i32;
+            let st = ((t1 as f32 * scale).round() as i32).max(2);
+            comp.draw_thick_line(sx0, sy0, sx1, sy1, st, BLACK);
+        }
+    }
+    comp.encode_png()
 }
 
 fn draw_stroke_view(
@@ -5934,4 +6985,61 @@ pub fn build_shape_stroke(tool: BuilderTool, x0: i32, y0: i32, x1: i32, y1: i32)
         }
         BuilderTool::Pen | BuilderTool::Label | BuilderTool::Erase => None,
     }
+}
+
+/// Converts a 0-based column index into Excel column letters (0 -> "A", 25 -> "Z", 26 -> "AA").
+pub fn col_index_to_letters(idx: usize) -> String {
+    let mut n = idx + 1;
+    let mut out = String::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        out.insert(0, char::from(b'A' + rem as u8));
+        n = (n - 1) / 26;
+    }
+    if out.is_empty() { "A".to_string() } else { out }
+}
+
+/// Formats numeric spreadsheet values in clean accounting style (thousand commas, parentheses for negatives).
+pub fn format_accounting_cell(raw: &str) -> (String, bool) {
+    let s = raw.trim();
+    if s.is_empty() {
+        return (String::new(), false);
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        if !v.is_finite() {
+            return (s.to_string(), false);
+        }
+        let neg = v < 0.0;
+        let abs = v.abs();
+        let rounded_int = (abs - abs.round()).abs() < 1e-6;
+        let formatted_abs = if rounded_int {
+            add_thousands_commas(&format!("{}", abs.round() as i64))
+        } else {
+            let full = format!("{abs:.2}");
+            if let Some((whole, frac)) = full.split_once('.') {
+                format!("{}.{frac}", add_thousands_commas(whole))
+            } else {
+                add_thousands_commas(&full)
+            }
+        };
+        let out = if neg {
+            format!("({formatted_abs})")
+        } else {
+            formatted_abs
+        };
+        return (out, true);
+    }
+    (s.to_string(), false)
+}
+
+fn add_thousands_commas(digits: &str) -> String {
+    let chars: Vec<char> = digits.chars().collect();
+    let mut out = String::with_capacity(chars.len() + chars.len() / 3);
+    for (i, ch) in chars.iter().enumerate() {
+        if i > 0 && (chars.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*ch);
+    }
+    out
 }
