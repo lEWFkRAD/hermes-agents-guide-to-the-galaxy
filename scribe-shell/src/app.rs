@@ -1,6 +1,7 @@
 use crate::bridge::{
     ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, ExcelFileEntry, FleetHostMeta,
-    NewspaperEdition, SendReply, SessionSummary, Workbook, WorkbookSummary,
+    NewspaperEdition, PaperAttachmentMeta, PaperHostFile, SendReply, SessionSummary, Workbook,
+    WorkbookSummary,
 };
 use crate::config::{
     adjust_frontlight, frontlight_percent, read_battery_percent, read_clock_hhmm, read_frontlight,
@@ -12,8 +13,9 @@ use crate::fb::{
 use crate::font::Fonts;
 use crate::input::{InputEvent, PenTool};
 use crate::keyboard::{KeyboardAction, OnScreenKeyboard};
-use crate::storage::{LocalStore, OutboxItem, OutboxKind, PaperPage, PaperReply};
+use crate::storage::{LocalStore, OutboxItem, OutboxKind, PaperAttachment, PaperPage, PaperReply};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
@@ -22,6 +24,7 @@ use std::time::Instant;
 pub enum Screen {
     Home,
     Paper,
+    PaperFiles,
     Newspaper,
     Builder,
     BuilderPages,
@@ -140,6 +143,7 @@ pub struct BuilderLabel {
 #[derive(Debug, Clone, Copy)]
 pub enum KeyboardTarget {
     PaperType,
+    PaperFileSearch,
     BuilderPrompt,
     BuilderLabel,
     BuilderSaveName,
@@ -186,6 +190,13 @@ enum BtnAction {
     PaperNextPage,
     PaperUndo,
     PaperClear,
+    PaperOpenFiles,
+    PaperSearchFiles,
+    PaperAttachFilePath(String),
+    PaperBackFromFiles,
+    PaperAttachmentPrevPage(usize),
+    PaperAttachmentNextPage(usize),
+    PaperAttachmentRemove(usize),
     PaperChat,
     PaperType,
     PaperActions,
@@ -307,8 +318,13 @@ pub struct ToastState {
     pub finished_at: Option<Instant>,
 }
 
+struct PaperSendOutcome {
+    reply: SendReply,
+    downloaded_attachments: Vec<(PaperAttachmentMeta, Vec<u8>)>,
+}
+
 struct PendingPaperJob {
-    rx: Receiver<Result<SendReply, String>>,
+    rx: Receiver<Result<PaperSendOutcome, String>>,
     started: Instant,
     last_anim: Instant,
     anim_frame: usize,
@@ -354,6 +370,10 @@ pub struct App {
     pub paper_strokes: Vec<Stroke>,
     pub paper_sent_count: usize,
     pub paper_replies: Vec<PaperReply>,
+    pub paper_attachments: Vec<PaperAttachment>,
+    paper_media_cache: HashMap<String, Canvas>,
+    pub paper_files: Vec<PaperHostFile>,
+    pub paper_file_query: String,
     pub paper_view: CanvasView,
     active_paper_stroke: Option<Stroke>,
     pending_pen_dirty: Option<Rect>,
@@ -442,7 +462,16 @@ impl App {
         let first_page = paper_pages.get(paper_page_idx).cloned();
         let paper_strokes = first_page.as_ref().map(|p| p.strokes.clone()).unwrap_or_default();
         let paper_replies = first_page.as_ref().map(|p| p.replies.clone()).unwrap_or_default();
+        let paper_attachments = first_page.as_ref().map(|p| p.attachments.clone()).unwrap_or_default();
         let paper_sent_count = first_page.as_ref().map(|p| p.sent_count).unwrap_or(0);
+        let mut paper_media_cache = HashMap::new();
+        for att in &paper_attachments {
+            if !att.cache_file.is_empty() {
+                if let Some(c) = store.load_paper_media_canvas(&att.cache_file) {
+                    paper_media_cache.insert(att.cache_file.clone(), c);
+                }
+            }
+        }
         let builder_strokes = store.load_strokes("builder");
         let art_strokes = store.load_strokes("art");
         let (live_title, live_revision, live_image) = store.load_cached_live();
@@ -492,6 +521,10 @@ impl App {
             paper_sent_count,
             paper_strokes,
             paper_replies,
+            paper_attachments,
+            paper_media_cache,
+            paper_files: Vec::new(),
+            paper_file_query: String::new(),
             paper_view: CanvasView::default(),
             active_paper_stroke: None,
             pending_pen_dirty: None,
@@ -779,6 +812,7 @@ impl App {
         match self.screen {
             Screen::Home => self.draw_home(&mut display.canvas, w, h),
             Screen::Paper => self.draw_paper(&mut display.canvas, w, h),
+            Screen::PaperFiles => self.draw_paper_files(&mut display.canvas, w, h),
             Screen::Newspaper => self.draw_newspaper(&mut display.canvas, w, h),
             Screen::Builder => self.draw_builder(&mut display.canvas, w, h),
             Screen::BuilderPages => self.draw_builder_pages(&mut display.canvas, w, h),
@@ -892,7 +926,7 @@ impl App {
 
     /// Drives the looping e-ink loading animation & completes background Hermes jobs without freezing the UI.
     pub fn tick_async(&mut self, display: &mut Display) {
-        let mut finished: Option<(Result<SendReply, String>, PendingPaperJob)> = None;
+        let mut finished: Option<(Result<PaperSendOutcome, String>, PendingPaperJob)> = None;
         let mut need_anim_flush = false;
 
         if let Some(ref mut job) = self.pending_paper_job {
@@ -986,7 +1020,8 @@ impl App {
         if let Some((res, job)) = finished {
             self.status_log.clear();
             match res {
-                Ok(reply) => {
+                Ok(outcome) => {
+                    let reply = outcome.reply;
                     self.bridge_status = "Online".to_string();
                     if !reply.session_id.is_empty() {
                         self.set_active_paper_session_id(reply.session_id.clone());
@@ -995,38 +1030,40 @@ impl App {
                         self.paper_sent_count = self.paper_strokes.len();
                     }
                     let crect = self.canvas_rect;
-                    let max_stroke_y = self
-                        .paper_strokes
-                        .iter()
-                        .flat_map(|s| s.points.iter())
-                        .map(|&(_, y, _)| y)
-                        .max()
-                        .unwrap_or(110);
-                    let max_reply_y = self
-                        .paper_replies
-                        .iter()
-                        .map(|r| self.reply_bottom_world_y(r, crect))
-                        .max()
-                        .unwrap_or(110);
-                    let reply_start_y = max_stroke_y.max(max_reply_y) + 84;
+                    let mut next_y = self.paper_content_bottom_world_y(crect) + 84;
+                    let first_new_y = next_y;
                     let cleaned = clean_reply_for_paper(&reply.text);
-                    let inline = PaperReply {
-                        text: cleaned,
-                        start_y: reply_start_y,
-                        host: job.host_label,
-                    };
-                    let new_bottom_y = self.reply_bottom_world_y(&inline, crect);
-                    self.paper_replies.push(inline);
+                    if !cleaned.is_empty() {
+                        let inline = PaperReply {
+                            text: cleaned,
+                            start_y: next_y,
+                            host: job.host_label.clone(),
+                        };
+                        next_y = self.reply_bottom_world_y(&inline, crect) + 84;
+                        self.paper_replies.push(inline);
+                    }
+                    for (meta, png_bytes) in outcome.downloaded_attachments {
+                        if let Some(att) = self.build_paper_attachment_from_png(
+                            &meta,
+                            &png_bytes,
+                            next_y,
+                            &job.host_label,
+                            crect,
+                        ) {
+                            next_y = att.start_y + att.world_h + 84;
+                            self.paper_attachments.push(att);
+                        }
+                    }
                     self.sync_current_paper_page();
 
                     let vis_h_world = crect.h as f32 / self.paper_view.zoom;
                     let vis_bottom = self.paper_view.pan_y + vis_h_world - 130.0;
-                    if new_bottom_y as f32 > vis_bottom {
-                        let target_pan = (reply_start_y as f32 - vis_h_world * 0.30).max(0.0);
+                    if next_y as f32 > vis_bottom {
+                        let target_pan = (first_new_y as f32 - vis_h_world * 0.25).max(0.0);
                         self.paper_view.pan_y = target_pan.clamp(0.0, 9000.0);
                     }
                     self.screen = Screen::Paper;
-                    // Paint reply to e-ink immediately, then defer FAT32 JSON persistence to idle flush!
+                    // Paint reply & attachments to e-ink immediately, defer FAT32 JSON persistence to idle flush!
                     self.render(display, Waveform::Gl16);
                     self.drafts_dirty_at = Some(Instant::now());
                 }
@@ -1424,18 +1461,19 @@ impl App {
 
         let bar_h = 112;
         let bar_y = top + 8;
-        let specs: [(&str, bool, BtnAction); 7] = [
+        let specs: [(&str, bool, BtnAction); 8] = [
             ("New", false, BtnAction::PaperNew),
             ("Undo", false, BtnAction::PaperUndo),
             ("Clear", false, BtnAction::PaperClear),
+            ("Files", false, BtnAction::PaperOpenFiles),
             ("Chat", false, BtnAction::PaperChat),
             ("Type", false, BtnAction::PaperType),
             ("Actions", false, BtnAction::PaperActions),
             ("Send", true, BtnAction::PaperSend),
         ];
         let pad_x = 18;
-        let gap = 12;
-        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
+        let gap = 10;
+        let btn_w = (w - pad_x * 2 - gap * 7) / 8;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
             let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
             self.draw_button(canvas, r, lbl, prim, act);
@@ -1447,8 +1485,11 @@ impl App {
         let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
         self.canvas_rect = crect;
         let view = self.paper_view;
-        self.paint_paper_canvas(canvas, crect, view);
+        // Layer order: ruled paper -> inline attachments -> inline Hermes text -> user stylus strokes ON TOP
+        self.paint_paper_background(canvas, crect, view);
+        self.draw_paper_inline_attachments(canvas, crect);
         self.draw_paper_inline_replies(canvas, crect);
+        self.paint_paper_strokes(canvas, crect, view);
         self.draw_zoom_pill(canvas, crect, view);
     }
 
@@ -1464,7 +1505,7 @@ impl App {
         self.draw_button(canvas, in_r, "+", false, BtnAction::ViewZoomIn);
     }
 
-    fn paint_paper_canvas(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
+    fn paint_paper_background(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
         canvas.fill_rect(crect, WHITE);
         if self.cfg.ruled_paper {
             // Endless ruled lines in world coordinates (supports infinite vertical pan & smooth zoom!)
@@ -1480,23 +1521,306 @@ impl App {
                 }
             }
         }
-        if self.paper_strokes.is_empty() && self.active_paper_stroke.is_none() && self.paper_replies.is_empty() {
+        if self.paper_strokes.is_empty()
+            && self.active_paper_stroke.is_none()
+            && self.paper_replies.is_empty()
+            && self.paper_attachments.is_empty()
+        {
             self.fonts.draw_centered(
                 canvas,
                 crect.x + crect.w / 2,
                 crect.y + 58,
-                "Write anywhere, drag with finger to pan, or tap +/- to zoom.",
+                "Write anywhere, tap Files to drop PDFs/images, drag to pan, or +/- to zoom.",
                 27.0,
                 false,
                 MID_GRAY,
                 Some(crect.w - 120),
             );
         }
+    }
+
+    fn paint_paper_strokes(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
         for s in &self.paper_strokes {
             draw_stroke_view(canvas, crect, s, view, None);
         }
         if let Some(ref s) = self.active_paper_stroke {
             draw_stroke_view(canvas, crect, s, view, None);
+        }
+    }
+
+    fn paper_content_bottom_world_y(&self, crect: Rect) -> i32 {
+        let max_stroke_y = self
+            .paper_strokes
+            .iter()
+            .flat_map(|s| s.points.iter())
+            .map(|&(_, y, _)| y)
+            .max()
+            .unwrap_or(110);
+        let max_reply_y = self
+            .paper_replies
+            .iter()
+            .map(|r| self.reply_bottom_world_y(r, crect))
+            .max()
+            .unwrap_or(110);
+        let max_att_y = self
+            .paper_attachments
+            .iter()
+            .map(|a| a.start_y + a.world_h)
+            .max()
+            .unwrap_or(110);
+        max_stroke_y.max(max_reply_y).max(max_att_y)
+    }
+
+    fn paper_attachment_card_world_rect(att: &PaperAttachment, crect: Rect) -> Rect {
+        let card_x = 76;
+        let card_w = (crect.w - 152).max(600);
+        Rect::new(card_x, att.start_y, card_w, att.world_h)
+    }
+
+    fn build_paper_attachment_from_png(
+        &mut self,
+        meta: &PaperAttachmentMeta,
+        png_bytes: &[u8],
+        desired_y: i32,
+        host_label: &str,
+        crect: Rect,
+    ) -> Option<PaperAttachment> {
+        let decoded = Canvas::decode_image(png_bytes).ok()?;
+        let cache_key = format!("{}-p{}", meta.id, meta.page.max(1));
+        let cache_file = self.store.save_paper_media_png(&cache_key, png_bytes)?;
+        let img_w = (decoded.width as f32).max(1.0);
+        let img_h = (decoded.height as f32).max(1.0);
+        let card_w = (crect.w - 152).max(600) as f32;
+        let inner_w = (card_w - 24.0).max(400.0);
+        let header_h = 68.0;
+        let raw_img_h = (inner_w * (img_h / img_w)).clamp(260.0, 1680.0);
+        let raw_total_h = (header_h + raw_img_h + 24.0).round() as i32;
+        // Snap height cleanly to ruled line spacing (84px)
+        let snapped_h = ((raw_total_h + 83) / 84) * 84;
+        let start_y = Self::reply_snapped_start_y(desired_y);
+        self.paper_media_cache.insert(cache_file.clone(), decoded);
+        Some(PaperAttachment {
+            id: meta.id.clone(),
+            title: if meta.title.is_empty() {
+                "Attachment".to_string()
+            } else {
+                meta.title.clone()
+            },
+            format: if meta.format.is_empty() {
+                "image".to_string()
+            } else {
+                meta.format.clone()
+            },
+            page: meta.page.max(1),
+            page_count: meta.page_count.max(1),
+            start_y,
+            world_h: snapped_h.max(336),
+            cache_file,
+            host: host_label.to_string(),
+        })
+    }
+
+    fn ensure_paper_attachment_canvas(&mut self, cache_file: &str) -> bool {
+        if cache_file.is_empty() {
+            return false;
+        }
+        if self.paper_media_cache.contains_key(cache_file) {
+            return true;
+        }
+        if let Some(c) = self.store.load_paper_media_canvas(cache_file) {
+            self.paper_media_cache.insert(cache_file.to_string(), c);
+            return true;
+        }
+        false
+    }
+
+    fn draw_paper_inline_attachments(&mut self, canvas: &mut Canvas, crect: Rect) {
+        if self.paper_attachments.is_empty() {
+            return;
+        }
+        let view = self.paper_view;
+        let atts = self.paper_attachments.clone();
+        for (idx, att) in atts.iter().enumerate() {
+            let world_card = Self::paper_attachment_card_world_rect(att, crect);
+            let (sx0, sy0) = view.world_to_screen(crect, world_card.x, world_card.y);
+            let (sx1, sy1) = view.world_to_screen(crect, world_card.x + world_card.w, world_card.y + world_card.h);
+            let sw = (sx1 - sx0).max(1);
+            let sh = (sy1 - sy0).max(1);
+            if sy1 < crect.y || sy0 >= crect.y + crect.h {
+                continue;
+            }
+            let card_rect = Rect::new(sx0, sy0, sw, sh);
+            let clipped = card_rect.clamp(crect.x + crect.w, crect.y + crect.h);
+            let vis_top = clipped.y.max(crect.y);
+            let vis_bot = (clipped.y + clipped.h).min(crect.y + crect.h);
+            if vis_bot <= vis_top {
+                continue;
+            }
+            let vis_card = Rect::new(clipped.x.max(crect.x), vis_top, (clipped.x + clipped.w).min(crect.x + crect.w) - clipped.x.max(crect.x), vis_bot - vis_top);
+            if vis_card.w <= 2 || vis_card.h <= 2 {
+                continue;
+            }
+
+            // Crisp card background & border
+            canvas.fill_rect(vis_card, WHITE);
+            canvas.stroke_rect(vis_card, 3, BLACK);
+
+            // Header bar inside attachment card
+            let hdr_h = ((68.0 * view.zoom).round() as i32).clamp(44, 96);
+            if sy0 >= crect.y - hdr_h / 2 && sy0 + hdr_h <= crect.y + crect.h {
+                let hdr_rect = Rect::new(vis_card.x + 3, sy0.max(crect.y) + 3, (vis_card.w - 6).max(1), (hdr_h - 3).max(1));
+                canvas.fill_rect(hdr_rect, LIGHT_BG);
+                canvas.fill_rect(Rect::new(vis_card.x, sy0 + hdr_h, vis_card.w, 2), BLACK);
+
+                let tag = match att.format.as_str() {
+                    "pdf" => "PDF",
+                    "docx" => "DOCX",
+                    "xlsx" => "XLSX",
+                    "html" => "HTML",
+                    _ => "IMG",
+                };
+                let caption = if att.page_count > 1 {
+                    format!("[{tag}] {}  ·  Page {}/{}", att.title, att.page, att.page_count)
+                } else {
+                    format!("[{tag}] {}", att.title)
+                };
+                let right_ctrl_w = if att.page_count > 1 { 250 } else { 88 };
+                self.fonts.draw_text(
+                    canvas,
+                    hdr_rect.x + 16,
+                    hdr_rect.y + ((hdr_rect.h - 28) / 2).max(6),
+                    &caption,
+                    (25.0 * view.zoom).clamp(18.0, 34.0),
+                    true,
+                    BLACK,
+                    Some((hdr_rect.w - right_ctrl_w - 24).max(120)),
+                );
+
+                // Inline controls (multi-page < / > + remove X)
+                let btn_h = (hdr_rect.h - 10).clamp(34, 62);
+                let btn_y = hdr_rect.y + (hdr_rect.h - btn_h) / 2;
+                let mut rx = hdr_rect.x + hdr_rect.w - 10;
+                let rm_r = Rect::new(rx - 62, btn_y, 62, btn_h);
+                self.draw_button(canvas, rm_r, "X", false, BtnAction::PaperAttachmentRemove(idx));
+                rx -= 72;
+                if att.page_count > 1 {
+                    let next_r = Rect::new(rx - 74, btn_y, 74, btn_h);
+                    self.draw_button(canvas, next_r, ">", att.page < att.page_count, BtnAction::PaperAttachmentNextPage(idx));
+                    rx -= 82;
+                    let prev_r = Rect::new(rx - 74, btn_y, 74, btn_h);
+                    self.draw_button(canvas, prev_r, "<", att.page > 1, BtnAction::PaperAttachmentPrevPage(idx));
+                }
+            }
+
+            // Blit the cached grayscale PNG inside the card body
+            let pad = ((12.0 * view.zoom).round() as i32).max(4);
+            let body_dest = Rect::new(
+                sx0 + pad,
+                sy0 + hdr_h + pad,
+                (sw - pad * 2).max(1),
+                (sh - hdr_h - pad * 2).max(1),
+            );
+            let clip_body = Rect::new(
+                crect.x + 2,
+                (crect.y + 2).max(sy0 + hdr_h + 2),
+                (crect.w - 4).max(1),
+                (crect.y + crect.h - 2 - (crect.y + 2).max(sy0 + hdr_h + 2)).max(1),
+            );
+            if self.ensure_paper_attachment_canvas(&att.cache_file) {
+                if let Some(img) = self.paper_media_cache.get(&att.cache_file) {
+                    // Aspect-fit cleanly inside body_dest
+                    let scale = (body_dest.w as f32 / img.width as f32).min(body_dest.h as f32 / img.height as f32);
+                    let fit_w = ((img.width as f32 * scale).round() as i32).max(1);
+                    let fit_h = ((img.height as f32 * scale).round() as i32).max(1);
+                    let fit_rect = Rect::new(
+                        body_dest.x + (body_dest.w - fit_w) / 2,
+                        body_dest.y + (body_dest.h - fit_h) / 2,
+                        fit_w,
+                        fit_h,
+                    );
+                    canvas.blit_scaled_clipped_gray(img, fit_rect, clip_body);
+                }
+            } else {
+                self.fonts.draw_centered(
+                    canvas,
+                    vis_card.x + vis_card.w / 2,
+                    vis_card.y + vis_card.h / 2,
+                    "Preview loading…",
+                    28.0,
+                    false,
+                    MID_GRAY,
+                    Some(vis_card.w - 40),
+                );
+            }
+        }
+    }
+
+    fn draw_paper_files(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let host = self.cfg.active_host_label();
+        let sub = if self.paper_file_query.is_empty() {
+            format!("PDFs, images, Word docs & spreadsheets on {host} — tap Drop to place on Paper")
+        } else {
+            format!("Filter: '{}' · {} file(s) found on {host}", self.paper_file_query, self.paper_files.len())
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Paper", BtnAction::PaperBackFromFiles)),
+            "Attach File to Paper",
+            &sub,
+            Some(("Refresh", BtnAction::PaperOpenFiles)),
+        );
+
+        let bar_y = top + 12;
+        self.draw_button(canvas, Rect::new(36, bar_y, 260, 82), "Search Files", false, BtnAction::PaperSearchFiles);
+        self.draw_button(canvas, Rect::new(316, bar_y, 220, 82), "Refresh", false, BtnAction::PaperOpenFiles);
+
+        let mut y = bar_y + 106;
+        let files = self.paper_files.clone();
+        if files.is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                h / 2,
+                "No PDFs, images, Word docs, or spreadsheets found in watched folders.",
+                30.0,
+                false,
+                DARK_GRAY,
+                Some(w - 160),
+            );
+            return;
+        }
+        let row_h = 114;
+        for f in files.into_iter().take(15) {
+            if y + row_h > h - 40 {
+                break;
+            }
+            let r = Rect::new(36, y, w - 72, row_h - 14);
+            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
+            let kb = (f.size as f32 / 1024.0).max(0.1);
+            let ext_tag = if f.ext.is_empty() {
+                f.format.to_ascii_uppercase()
+            } else {
+                f.ext.to_ascii_uppercase()
+            };
+            let badge = Rect::new(r.x + 18, r.y + 22, 114, 54);
+            canvas.fill_rounded_rect(badge, 8, BLACK, None);
+            self.fonts.draw_centered(
+                canvas,
+                badge.x + badge.w / 2,
+                badge.y + badge.h / 2,
+                &ext_tag,
+                22.0,
+                true,
+                WHITE,
+                Some(102),
+            );
+            self.fonts.draw_text(canvas, r.x + 150, r.y + 18, &f.name, 30.0, true, BLACK, Some(r.w - 374));
+            let meta = format!("Folder: {}  ·  {kb:.1} KB", f.folder);
+            self.fonts.draw_text(canvas, r.x + 150, r.y + 56, &meta, 23.0, false, DARK_GRAY, Some(r.w - 374));
+            let drop_r = Rect::new(r.x + r.w - 196, r.y + 14, 174, 72);
+            self.draw_button(canvas, drop_r, "Drop", true, BtnAction::PaperAttachFilePath(f.path.clone()));
+            y += row_h;
         }
     }
 
@@ -3413,7 +3737,11 @@ impl App {
 
         let stroke = Stroke { points: vec![(cx, cy, world_thickness)], color };
         let was_empty = match self.screen {
-            Screen::Paper => self.paper_strokes.is_empty() && self.paper_replies.is_empty(),
+            Screen::Paper => {
+                self.paper_strokes.is_empty()
+                    && self.paper_replies.is_empty()
+                    && self.paper_attachments.is_empty()
+            }
             Screen::Builder => self.builder_strokes.is_empty() && self.live_image.is_none(),
             Screen::Art => self.art_strokes.is_empty() && self.art_image.is_none(),
             _ => false,
@@ -3871,9 +4199,101 @@ impl App {
                 self.paper_strokes.clear();
                 self.paper_sent_count = 0;
                 self.paper_replies.clear();
+                self.paper_attachments.clear();
                 self.sync_current_paper_page();
                 self.store.save_paper_pages(&self.paper_pages);
                 self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperOpenFiles => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap Mode is ON — host files unavailable.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(
+                    display,
+                    &format!("Listing PDFs, images & docs on {}…", self.cfg.active_host_label()),
+                );
+                match self.bridge.paper_list_files(&self.cfg, &self.paper_file_query) {
+                    Ok(files) => {
+                        self.paper_files = files;
+                        self.screen = Screen::PaperFiles;
+                    }
+                    Err(e) => self.set_toast(format!("Could not list host files: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperSearchFiles => {
+                let cur = self.paper_file_query.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new("Filter Host Files", "Type part of a filename (blank = all)…", "Search", &cur),
+                    KeyboardTarget::PaperFileSearch,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::PaperAttachFilePath(path) => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap Mode is ON — cannot attach remote file.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.draw_busy_banner(display, "Rendering document preview for Paper…");
+                match self.bridge.paper_attach_file(&self.cfg, &path) {
+                    Ok(meta) => {
+                        match self.bridge.paper_attachment_render_png(&self.cfg, &meta.id, meta.page.max(1), 1400) {
+                            Ok(png_bytes) => {
+                                let crect = self.canvas_rect;
+                                let desired_y = self.paper_content_bottom_world_y(crect) + 84;
+                                let host_label = self.cfg.active_host_label();
+                                if let Some(att) = self.build_paper_attachment_from_png(
+                                    &meta,
+                                    &png_bytes,
+                                    desired_y,
+                                    &host_label,
+                                    crect,
+                                ) {
+                                    let att_top = att.start_y;
+                                    let att_bot = att.start_y + att.world_h;
+                                    let title = att.title.clone();
+                                    self.paper_attachments.push(att);
+                                    self.sync_current_paper_page();
+                                    self.store.save_paper_pages(&self.paper_pages);
+                                    let vis_h_world = crect.h as f32 / self.paper_view.zoom;
+                                    let vis_bottom = self.paper_view.pan_y + vis_h_world - 130.0;
+                                    if att_bot as f32 > vis_bottom {
+                                        self.paper_view.pan_y = (att_top as f32 - 60.0).clamp(0.0, 9000.0);
+                                    }
+                                    self.screen = Screen::Paper;
+                                    self.set_toast(format!("Dropped {title} onto Paper — write on top & tap Send."));
+                                } else {
+                                    self.set_toast("Failed to decode preview PNG.");
+                                }
+                            }
+                            Err(e) => self.set_toast(format!("Preview download failed: {e}")),
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Attach failed: {e}")),
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperBackFromFiles => {
+                self.screen = Screen::Paper;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::PaperAttachmentPrevPage(idx) => {
+                self.flip_paper_attachment_page(idx, -1, display);
+            }
+            BtnAction::PaperAttachmentNextPage(idx) => {
+                self.flip_paper_attachment_page(idx, 1, display);
+            }
+            BtnAction::PaperAttachmentRemove(idx) => {
+                if idx < self.paper_attachments.len() {
+                    let removed = self.paper_attachments.remove(idx);
+                    self.sync_current_paper_page();
+                    self.store.save_paper_pages(&self.paper_pages);
+                    self.set_toast(format!("Removed {}", removed.title));
+                    self.render(display, Waveform::Gl16);
+                }
             }
             BtnAction::PaperChat => {
                 let id = self.active_paper_session_id();
@@ -4647,6 +5067,16 @@ impl App {
                 }
                 self.send_paper_payload(Some(text.trim()), None, false, None, display);
             }
+            KeyboardTarget::PaperFileSearch => {
+                self.paper_file_query = text.trim().to_string();
+                if !self.cfg.air_gap {
+                    if let Ok(files) = self.bridge.paper_list_files(&self.cfg, &self.paper_file_query) {
+                        self.paper_files = files;
+                    }
+                }
+                self.screen = Screen::PaperFiles;
+                self.render(display, Waveform::Gl16);
+            }
             KeyboardTarget::BuilderPrompt => {
                 if text.trim().is_empty() {
                     self.render(display, Waveform::Gl16);
@@ -4831,6 +5261,7 @@ impl App {
                 session_id: String::new(),
                 strokes: Vec::new(),
                 replies: Vec::new(),
+                attachments: Vec::new(),
                 sent_count: 0,
             });
             self.paper_page_idx = 0;
@@ -4838,6 +5269,7 @@ impl App {
         if let Some(pg) = self.paper_pages.get_mut(self.paper_page_idx) {
             pg.strokes = self.paper_strokes.clone();
             pg.replies = self.paper_replies.clone();
+            pg.attachments = self.paper_attachments.clone();
             pg.sent_count = self.paper_sent_count;
         }
     }
@@ -4850,8 +5282,75 @@ impl App {
         let pg = &self.paper_pages[idx];
         self.paper_strokes = pg.strokes.clone();
         self.paper_replies = pg.replies.clone();
+        self.paper_attachments = pg.attachments.clone();
         self.paper_sent_count = pg.sent_count;
         self.paper_view.reset();
+        let files: Vec<String> = self
+            .paper_attachments
+            .iter()
+            .map(|a| a.cache_file.clone())
+            .filter(|f| !f.is_empty())
+            .collect();
+        for f in files {
+            self.ensure_paper_attachment_canvas(&f);
+        }
+    }
+
+    fn flip_paper_attachment_page(&mut self, idx: usize, delta: i32, display: &mut Display) {
+        let Some(att) = self.paper_attachments.get(idx).cloned() else {
+            return;
+        };
+        if att.page_count <= 1 {
+            return;
+        }
+        let target_page = (att.page as i32 + delta).clamp(1, att.page_count as i32) as usize;
+        if target_page == att.page {
+            return;
+        }
+        let cache_key = format!("{}-p{target_page}", att.id);
+        let safe_name = format!(
+            "{}.png",
+            cache_key
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect::<String>()
+        );
+        // Check local cache first so re-visiting PDF pages is instant even offline!
+        if self.ensure_paper_attachment_canvas(&safe_name) {
+            if let Some(slot) = self.paper_attachments.get_mut(idx) {
+                slot.page = target_page;
+                slot.cache_file = safe_name;
+            }
+            self.sync_current_paper_page();
+            self.store.save_paper_pages(&self.paper_pages);
+            self.render(display, Waveform::Gl16);
+            return;
+        }
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap Mode is ON — uncached PDF page unavailable.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, &format!("Loading page {target_page}/{}…", att.page_count));
+        match self.bridge.paper_attachment_render_png(&self.cfg, &att.id, target_page, 1400) {
+            Ok(png_bytes) => {
+                if let Ok(decoded) = Canvas::decode_image(&png_bytes) {
+                    if let Some(cache_file) = self.store.save_paper_media_png(&cache_key, &png_bytes) {
+                        self.paper_media_cache.insert(cache_file.clone(), decoded);
+                        if let Some(slot) = self.paper_attachments.get_mut(idx) {
+                            slot.page = target_page;
+                            slot.cache_file = cache_file;
+                        }
+                        self.sync_current_paper_page();
+                        self.store.save_paper_pages(&self.paper_pages);
+                    }
+                } else {
+                    self.set_toast("Could not decode PDF page preview.");
+                }
+            }
+            Err(e) => self.set_toast(format!("Page flip failed: {e}")),
+        }
+        self.render(display, Waveform::Gl16);
     }
 
     fn active_paper_session_id(&self) -> String {
@@ -4906,6 +5405,7 @@ impl App {
             session_id: String::new(),
             strokes: Vec::new(),
             replies: Vec::new(),
+            attachments: Vec::new(),
             sent_count: 0,
         };
         self.paper_pages.push(new_page);
@@ -4936,10 +5436,54 @@ impl App {
         } else {
             0
         };
-        let slice = &self.paper_strokes[start_idx..];
+        let slice = self.paper_strokes[start_idx..].to_vec();
+        let crect = self.canvas_rect;
 
-        match export_cropped_strokes_png(slice) {
-            Ok(bytes) => self.send_paper_payload(None, Some(&bytes), true, intent, display),
+        // If the new strokes overlap or annotate an inline attachment (image/PDF/doc),
+        // composite the attachment + user strokes together so Hermes sees both the document and markup!
+        let mut overlapped: Option<(PaperAttachment, Rect)> = None;
+        if !self.paper_attachments.is_empty() {
+            let mut s_min_y = i32::MAX;
+            let mut s_max_y = i32::MIN;
+            for s in &slice {
+                for &(_, y, _) in &s.points {
+                    s_min_y = s_min_y.min(y);
+                    s_max_y = s_max_y.max(y);
+                }
+            }
+            if s_min_y <= s_max_y {
+                for att in self.paper_attachments.iter().rev() {
+                    let card = Self::paper_attachment_card_world_rect(att, crect);
+                    if s_max_y >= card.y - 120 && s_min_y <= card.y + card.h + 120 {
+                        overlapped = Some((att.clone(), card));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let exported = if let Some((att, card)) = overlapped {
+            if self.ensure_paper_attachment_canvas(&att.cache_file) {
+                if let Some(img) = self.paper_media_cache.get(&att.cache_file) {
+                    let note = format!(
+                        "The user marked up or wrote notes over the attached {} ({}, page {}/{}). Read their handwriting/circles/arrows in context of the document image.",
+                        att.format, att.title, att.page, att.page_count
+                    );
+                    export_paper_markup_composite_png(&slice, card, img).map(|b| (Some(note), b))
+                } else {
+                    export_cropped_strokes_png(&slice).map(|b| (None, b))
+                }
+            } else {
+                export_cropped_strokes_png(&slice).map(|b| (None, b))
+            }
+        } else {
+            export_cropped_strokes_png(&slice).map(|b| (None, b))
+        };
+
+        match exported {
+            Ok((ctx_note, bytes)) => {
+                self.send_paper_payload(ctx_note.as_deref(), Some(&bytes), true, intent, display)
+            }
             Err(e) => {
                 self.set_toast(format!("Ink export failed: {e}"));
                 self.render(display, Waveform::Du);
@@ -5017,7 +5561,19 @@ impl App {
                 intent_owned.as_deref(),
                 "",
             );
-            let _ = tx.send(res);
+            let outcome = res.map(|reply| {
+                let mut downloaded = Vec::new();
+                for meta in &reply.attachments {
+                    if let Ok(png) = client.paper_attachment_render_png(&cfg_clone, &meta.id, meta.page.max(1), 1400) {
+                        downloaded.push((meta.clone(), png));
+                    }
+                }
+                PaperSendOutcome {
+                    reply,
+                    downloaded_attachments: downloaded,
+                }
+            });
+            let _ = tx.send(outcome);
         });
 
         let now = Instant::now();
@@ -6146,6 +6702,89 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
         }
     }
     clean.encode_png()
+}
+
+/// Composites an inline Paper attachment (PDF page / image / doc) together with overlapping
+/// user stylus strokes so Hermes sees both the document and the user's circles/notes on top.
+fn export_paper_markup_composite_png(
+    strokes: &[Stroke],
+    card_world: Rect,
+    img: &Canvas,
+) -> Result<Vec<u8>, String> {
+    let mut min_x = card_world.x;
+    let mut min_y = card_world.y;
+    let mut max_x = card_world.x + card_world.w;
+    let mut max_y = card_world.y + card_world.h;
+    for s in strokes {
+        for &(x, y, t) in &s.points {
+            let r = (t / 2).max(2);
+            min_x = min_x.min(x - r);
+            min_y = min_y.min(y - r);
+            max_x = max_x.max(x + r);
+            max_y = max_y.max(y + r);
+        }
+    }
+    let pad = 28;
+    let raw_w = ((max_x - min_x) + pad * 2).max(320);
+    let raw_h = ((max_y - min_y) + pad * 2).max(240);
+    let max_dim = 1024.0f32;
+    let scale = if raw_w as f32 > max_dim || raw_h as f32 > max_dim {
+        (max_dim / raw_w as f32).min(max_dim / raw_h as f32)
+    } else {
+        1.0
+    };
+    let out_w = ((raw_w as f32 * scale).round() as usize).max(160);
+    let out_h = ((raw_h as f32 * scale).round() as usize).max(120);
+    let mut comp = Canvas::new(out_w, out_h);
+    let ox = min_x - pad;
+    let oy = min_y - pad;
+
+    // Blit the document/image inside its body region (below the 68px card header)
+    let hdr_h = 68;
+    let body_x = card_world.x + 12;
+    let body_y = card_world.y + hdr_h + 12;
+    let body_w = (card_world.w - 24).max(1);
+    let body_h = (card_world.h - hdr_h - 24).max(1);
+    let fit = (body_w as f32 / img.width.max(1) as f32).min(body_h as f32 / img.height.max(1) as f32);
+    let fit_w = (img.width as f32 * fit).round() as i32;
+    let fit_h = (img.height as f32 * fit).round() as i32;
+    let img_wx = body_x + (body_w - fit_w) / 2;
+    let img_wy = body_y + (body_h - fit_h) / 2;
+
+    let dest = Rect::new(
+        ((img_wx - ox) as f32 * scale).round() as i32,
+        ((img_wy - oy) as f32 * scale).round() as i32,
+        ((fit_w as f32 * scale).round() as i32).max(1),
+        ((fit_h as f32 * scale).round() as i32).max(1),
+    );
+    let full_clip = Rect::new(0, 0, out_w as i32, out_h as i32);
+    comp.blit_scaled_clipped_gray(img, dest, full_clip);
+
+    // Draw user stylus markup strokes crisply on top
+    for s in strokes {
+        if s.points.is_empty() {
+            continue;
+        }
+        if s.points.len() == 1 {
+            let (x, y, t) = s.points[0];
+            let sx = ((x - ox) as f32 * scale).round() as i32;
+            let sy = ((y - oy) as f32 * scale).round() as i32;
+            let st = ((t as f32 * scale).round() as i32).max(2);
+            comp.fill_circle(sx, sy, (st / 2).max(1), BLACK);
+            continue;
+        }
+        for pair in s.points.windows(2) {
+            let (x0, y0, _) = pair[0];
+            let (x1, y1, t1) = pair[1];
+            let sx0 = ((x0 - ox) as f32 * scale).round() as i32;
+            let sy0 = ((y0 - oy) as f32 * scale).round() as i32;
+            let sx1 = ((x1 - ox) as f32 * scale).round() as i32;
+            let sy1 = ((y1 - oy) as f32 * scale).round() as i32;
+            let st = ((t1 as f32 * scale).round() as i32).max(2);
+            comp.draw_thick_line(sx0, sy0, sx1, sy1, st, BLACK);
+        }
+    }
+    comp.encode_png()
 }
 
 fn draw_stroke_view(

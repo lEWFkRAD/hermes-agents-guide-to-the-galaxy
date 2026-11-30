@@ -230,6 +230,39 @@ pub struct SheetsResp {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperAttachmentMeta {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default = "default_one")]
+    pub page: usize,
+    #[serde(default = "default_one", rename = "pageCount")]
+    pub page_count: usize,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperHostFile {
+    pub name: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub ext: String,
+    #[serde(default)]
+    pub folder: String,
+    pub path: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SendReply {
     #[serde(default)]
@@ -242,6 +275,8 @@ pub struct SendReply {
     pub session_id: String,
     #[serde(default, rename = "pageChanged")]
     pub page_changed: bool,
+    #[serde(default)]
+    pub attachments: Vec<PaperAttachmentMeta>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -602,6 +637,50 @@ impl BridgeClient {
             return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Edit failed").to_string());
         }
         serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    // ---- Hermes Paper Inline Attachments (Images / PDFs / DOCX / XLSX) ----
+
+    pub fn paper_list_files(&mut self, cfg: &ShellConfig, query: &str) -> Result<Vec<PaperHostFile>, String> {
+        let path = if query.trim().is_empty() {
+            "/api/paper/files".to_string()
+        } else {
+            format!("/api/paper/files?q={}", url_encode_simple(query.trim()))
+        };
+        let val = self.call_json(cfg, "GET", &path, None, 15)?;
+        let list = val.get("files").cloned().unwrap_or_else(|| json!([]));
+        serde_json::from_value(list).map_err(|e| e.to_string())
+    }
+
+    pub fn paper_attach_file(&mut self, cfg: &ShellConfig, file_path: &str) -> Result<PaperAttachmentMeta, String> {
+        let val = self.call_json(cfg, "POST", "/api/paper/attach", Some(&json!({ "path": file_path })), 45)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Failed to attach file").to_string());
+        }
+        serde_json::from_value(val.get("attachment").cloned().unwrap_or_else(|| json!({})))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn paper_attachment_render_png(
+        &mut self,
+        cfg: &ShellConfig,
+        id: &str,
+        page: usize,
+        width: i32,
+    ) -> Result<Vec<u8>, String> {
+        let base = self.resolve_base(cfg)?;
+        let p = page.max(1);
+        let w = width.clamp(480, 1860);
+        let url = format!("{base}/api/paper/attachment/{}/render?page={p}&w={w}", url_encode_simple(id));
+        let hdrs = [
+            ("accept", "image/png"),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
+        ];
+        let resp = http::request("GET", &url, &hdrs, None, 40)?;
+        if resp.status != 200 || resp.body.is_empty() {
+            return Err(format!("Attachment render HTTP {}", resp.status));
+        }
+        Ok(resp.body)
     }
 
     // ---- Dedicated Excel / Sheets API (Formulas + Citations + AI) ---------

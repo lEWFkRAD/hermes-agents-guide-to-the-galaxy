@@ -19,6 +19,29 @@ pub struct PaperReply {
     pub host: String,
 }
 
+fn default_page_one() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperAttachment {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default = "default_page_one")]
+    pub page: usize,
+    #[serde(default = "default_page_one")]
+    pub page_count: usize,
+    pub start_y: i32,
+    pub world_h: i32,
+    #[serde(default)]
+    pub cache_file: String,
+    #[serde(default)]
+    pub host: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaperPage {
     pub id: String,
@@ -30,6 +53,8 @@ pub struct PaperPage {
     pub strokes: Vec<Stroke>,
     #[serde(default)]
     pub replies: Vec<PaperReply>,
+    #[serde(default)]
+    pub attachments: Vec<PaperAttachment>,
     #[serde(default)]
     pub sent_count: usize,
 }
@@ -155,8 +180,37 @@ impl LocalStore {
             session_id: String::new(),
             strokes,
             replies,
+            attachments: Vec::new(),
             sent_count,
         }]
+    }
+
+    fn paper_media_dir(&self) -> PathBuf {
+        self.drafts_dir().join("paper-media")
+    }
+
+    pub fn save_paper_media_png(&self, key: &str, png_bytes: &[u8]) -> Option<String> {
+        let dir = self.paper_media_dir();
+        let _ = fs::create_dir_all(&dir);
+        let safe: String = key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let name = format!("{safe}.png");
+        let dest = dir.join(&name);
+        if fs::write(&dest, png_bytes).is_ok() {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    pub fn load_paper_media_canvas(&self, filename: &str) -> Option<Canvas> {
+        if filename.is_empty() || filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+            return None;
+        }
+        let bytes = fs::read(self.paper_media_dir().join(filename)).ok()?;
+        Canvas::decode_image(&bytes).ok()
     }
 
     pub fn save_cached_newspaper(&self, title: &str, png_bytes: Option<&[u8]>) {

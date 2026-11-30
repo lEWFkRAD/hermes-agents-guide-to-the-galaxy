@@ -25,6 +25,7 @@ import {
   renderExecutiveDailyAgendaHtml
 } from "./lib/newspaper.mjs";
 import { createSheetsStore } from "./lib/sheets-store.mjs";
+import { createPaperAttachmentsStore } from "./lib/paper-attachments.mjs";
 import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
 import { fetchWithTimeout, OUTBOUND_TIMEOUTS } from "./lib/outbound.mjs";
@@ -82,6 +83,7 @@ const builderPagesStore = createBuilderPagesStore(dataDir);
 const newspaperStore = createNewspaperStore(dataDir, { hermesHome: notebookRuntime.hermesHome || "" });
 const sheetsStore = createSheetsStore(dataDir);
 const livePagePngRenderer = createLivePagePngRenderer({ dataDir });
+const paperAttachmentsStore = createPaperAttachmentsStore(dataDir, { livePagePngRenderer });
 let fleetRegistry = null;
 const liveWriteTokenFile = path.join(dataDir, "live-page-write.token");
 const liveSourceFile = path.join(dataDir, "live-page-source.html");
@@ -554,6 +556,7 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
     "Maintain continuous conversation memory across all previous messages in this thread. When the user writes a new handwritten follow-up, build directly on what you and the user discussed earlier on this page.",
     "INTERPRET NOISY HANDWRITING INTELLIGENTLY: Fast stylus handwriting on e-ink frequently causes imperfect vision/OCR readings (dropped letters, merged/split words, mangled spellings, or lookalike words). Be actively interpretive — infer the user's real intent using phonetic/visual similarity, what is currently on screen, the ongoing conversation thread, and the user's real projects/tools. Act directly on the clear intended meaning instead of taking garbled words literally or complaining about handwriting; only ask a brief clarifying question when a critical number, dollar amount, account/client name, or irreversible action is genuinely uncertain.",
     "Format responses cleanly for e-ink using rich Markdown when helpful (# Headings, ## Subheadings, **bold labels**, - bullet points, > callouts, and short `code` snippets).",
+    "Hermes Paper can also display inline images, charts, PDFs, Word docs (.docx), and spreadsheets (.xlsx/.csv) directly on the page — include a `MEDIA: /absolute/path/to/file` line (or Markdown image) whenever you generate or want to show a visual or document.",
     "Use a short-first structure: direct answer first, details second.",
     intent && KINDLE_INTENTS.has(intent) ? KINDLE_INTENTS.get(intent) : "",
     "CRITICAL: NEVER start your reply with 'You wrote: ...' or repeat/echo the user's handwritten note back to them — jump straight into your helpful response."
@@ -722,6 +725,7 @@ const KINDLE_ENVIRONMENT_BLOCK = [
     "Do real work normally when asked. Do not claim that being on Kindle prevents tool use, file access, publishing HTML, messaging, lookups, or other machine capabilities; report an inability only when the actual attempted capability fails.",
     "The message may have been transcribed from fast stylus handwriting on e-ink, so vision/OCR text can be noisy (misspelled, dropped letters, merged/split words, or phonetic lookalikes). Be actively interpretive: infer the user's true intent from context, prior messages, what is on screen, and phonetic/visual similarity rather than taking garbled OCR literally. Only ask to clarify if a critical number, dollar figure, client/account name, or destructive action is genuinely ambiguous.",
     "Reply normally and completely; do NOT begin your reply with 'You wrote: ...' or echo the handwriting back — jump straight into your answer. Your response will appear on the Kindle in rich text (Markdown headings, **bold**, bullet points, > quotes, and `code` snippets render cleanly on Paper).",
+    "Hermes Paper can also display inline images, charts, PDFs, Word docs (.docx), and spreadsheets (.xlsx/.csv) right on the page — include a `MEDIA: /absolute/path/to/file` line (or Markdown image) when showing a visual or document.",
     "A Live Page is available when rich HTML would be useful or the user asks for it.",
     "When DOM annotation metadata is present, it identifies the HTML elements marked by the user's ink.",
     "Use your normal capabilities and tools when helpful; no tool or workflow is required.",
@@ -1411,6 +1415,18 @@ async function handleSend(req, res) {
         const echo = stripYouWroteEcho(replyText);
         replyText = echo.cleaned;
         const extractedHandwriting = echo.extracted;
+        let paperAttachments = [];
+        if (!isBuilderReq && !isLivePageSource) {
+          try {
+            const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(replyText);
+            if (mediaOut.attachments.length > 0) {
+              paperAttachments = mediaOut.attachments;
+              replyText = mediaOut.cleanText || `Attached ${mediaOut.attachments.map(a => a.title).join(", ")}.`;
+            }
+          } catch {
+            /* keep prose reply if attachment extraction fails */
+          }
+        }
         if (!session.title) {
           session.title = (body.text || extractedHandwriting || "Handwritten note").slice(0, 60);
         }
@@ -1422,6 +1438,7 @@ async function handleSend(req, res) {
           sessionId: session.id,
           imageBytes,
           responseChars: replyText.length,
+          attachments: paperAttachments.length,
           pageChanged,
           durationMs: Date.now() - startedDirect
         });
@@ -1431,6 +1448,7 @@ async function handleSend(req, res) {
           sessionId: session.id,
           title: session.title,
           pageChanged,
+          attachments: paperAttachments,
           agentHost: useFleetRemote ? resolvedFleetHost.id : (fleetRegistry?.localId || "local")
         }));
       } catch (error) {
@@ -1706,6 +1724,19 @@ async function handleSend(req, res) {
       result.text = reconcileLivePageReply(result.text, pageChanged, afterLivePage);
       result.text = stripYouWroteEcho(result.text).cleaned;
 
+      let paperAttachments = [];
+      if (!isBuilderChannelReq && !isLivePageSource && result.text) {
+        try {
+          const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(result.text);
+          if (mediaOut.attachments.length > 0) {
+            paperAttachments = mediaOut.attachments;
+            result.text = mediaOut.cleanText || `Attached ${mediaOut.attachments.map(a => a.title).join(", ")}.`;
+          }
+        } catch {
+          /* keep prose reply if attachment extraction fails */
+        }
+      }
+
       if (!result.text || !result.text.trim()) {
         if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
         const emsg = "The firm agent returned an empty reply. Check Hermes history before repeating the request; your ink is preserved.";
@@ -1727,6 +1758,7 @@ async function handleSend(req, res) {
         tags,
         intent,
         pageChanged,
+        attachments: paperAttachments,
         page: pageChanged ? afterLivePage : undefined
       };
       if (liveInkClaimId) await withLiveState(() => liveInkStore.completeSend(liveInkClaimId, hermesResponse));
@@ -2228,6 +2260,53 @@ async function handleNewspaperApi(req, res) {
   }
 }
 
+async function handlePaperAttachmentsApi(req, res) {
+  const url = new URL(req.url, "http://127.0.0.1");
+  const pathname = url.pathname;
+  try {
+    if (pathname === "/api/paper/files" && req.method === "GET") {
+      const q = url.searchParams.get("q") || "";
+      const files = await paperAttachmentsStore.listHostFiles({ query: q, limit: 40 });
+      send(res, 200, JSON.stringify({ ok: true, files }));
+      return;
+    }
+    if (pathname === "/api/paper/attach" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 24_000_000) || "{}");
+      let attachment;
+      if (body.dataUrl) {
+        attachment = await paperAttachmentsStore.importFromDataUrl(body.dataUrl, { title: body.title || "Inline Image" });
+      } else if (body.url) {
+        attachment = await paperAttachmentsStore.importFromUrl(body.url, { title: body.title || "" });
+      } else {
+        attachment = await paperAttachmentsStore.importFromPath(body.path || body.filePath || "", {
+          enforceRoots: true,
+          title: body.title || ""
+        });
+      }
+      send(res, 200, JSON.stringify({ ok: true, attachment }));
+      return;
+    }
+    const paperRenderMatch = pathname.match(/^\/api\/paper\/attachment\/([^/]+)\/render$/);
+    if (paperRenderMatch && req.method === "GET") {
+      const attId = decodeURIComponent(paperRenderMatch[1]);
+      const pageNum = Math.max(1, Number(url.searchParams.get("page") || 1) || 1);
+      const width = Math.max(480, Math.min(1860, Number(url.searchParams.get("w") || 1400) || 1400));
+      const rendered = await paperAttachmentsStore.renderById(attId, pageNum, width);
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "cache-control": "no-store",
+        "x-paper-page": String(rendered.page),
+        "x-paper-page-count": String(rendered.pageCount)
+      });
+      res.end(rendered.buffer);
+      return;
+    }
+    send(res, 404, JSON.stringify({ ok: false, error: "Not found" }));
+  } catch (error) {
+    send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
 async function handleSheetsApi(req, res) {
   const url = new URL(req.url, "http://diary.local");
   const pathname = url.pathname;
@@ -2698,6 +2777,10 @@ async function handleHttpRequest(req, res) {
   }
   if (requestPath.startsWith("/api/newspaper")) {
     await handleNewspaperApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/paper/")) {
+    await handlePaperAttachmentsApi(req, res);
     return;
   }
   if (requestPath.startsWith("/api/sheets")) {
