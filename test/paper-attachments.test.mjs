@@ -65,3 +65,18 @@ test("createPaperAttachmentsStore imports images, reads PNG dimensions, and serv
     await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("extractPaperAttachmentRefs strips raw HTML and SVG code so Paper renders visuals instead of code", () => {
+  const htmlReply = `Here is the diagram:\n<!DOCTYPE html><html><head><title>How TIR Works</title></head><body><h1>TIR</h1></body></html>`;
+  const r1 = extractPaperAttachmentRefs(htmlReply);
+  assert.equal(r1.htmlDocs.length, 1);
+  assert.equal(r1.htmlDocs[0].title, "How TIR Works");
+  assert.equal(r1.cleanText, "Here is the diagram:");
+  assert.ok(!r1.cleanText.includes("<!DOCTYPE"));
+
+  const svgReply = "Quick chart:\n```svg\n<svg width=\"100\" height=\"50\"><rect width=\"100\" height=\"50\"/></svg>\n```";
+  const r2 = extractPaperAttachmentRefs(svgReply);
+  assert.equal(r2.htmlDocs.length, 1);
+  assert.equal(r2.cleanText, "Quick chart:");
+  assert.ok(!r2.cleanText.includes("<svg"));
+});

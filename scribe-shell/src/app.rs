@@ -1461,19 +1461,17 @@ impl App {
 
         let bar_h = 112;
         let bar_y = top + 8;
-        let specs: [(&str, bool, BtnAction); 8] = [
+        let specs: [(&str, bool, BtnAction); 6] = [
             ("New", false, BtnAction::PaperNew),
             ("Undo", false, BtnAction::PaperUndo),
             ("Clear", false, BtnAction::PaperClear),
-            ("Files", false, BtnAction::PaperOpenFiles),
             ("Chat", false, BtnAction::PaperChat),
             ("Type", false, BtnAction::PaperType),
-            ("Actions", false, BtnAction::PaperActions),
             ("Send", true, BtnAction::PaperSend),
         ];
         let pad_x = 18;
-        let gap = 10;
-        let btn_w = (w - pad_x * 2 - gap * 7) / 8;
+        let gap = 14;
+        let btn_w = (w - pad_x * 2 - gap * 5) / 6;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
             let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
             self.draw_button(canvas, r, lbl, prim, act);
@@ -1530,7 +1528,7 @@ impl App {
                 canvas,
                 crect.x + crect.w / 2,
                 crect.y + 58,
-                "Write anywhere, tap Files to drop PDFs/images, drag to pan, or +/- to zoom.",
+                "Write anywhere, drag with finger to pan, or tap +/- to zoom.",
                 27.0,
                 false,
                 MID_GRAY,

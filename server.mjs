@@ -556,7 +556,7 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
     "Maintain continuous conversation memory across all previous messages in this thread. When the user writes a new handwritten follow-up, build directly on what you and the user discussed earlier on this page.",
     "INTERPRET NOISY HANDWRITING INTELLIGENTLY: Fast stylus handwriting on e-ink frequently causes imperfect vision/OCR readings (dropped letters, merged/split words, mangled spellings, or lookalike words). Be actively interpretive — infer the user's real intent using phonetic/visual similarity, what is currently on screen, the ongoing conversation thread, and the user's real projects/tools. Act directly on the clear intended meaning instead of taking garbled words literally or complaining about handwriting; only ask a brief clarifying question when a critical number, dollar amount, account/client name, or irreversible action is genuinely uncertain.",
     "Format responses cleanly for e-ink using rich Markdown when helpful (# Headings, ## Subheadings, **bold labels**, - bullet points, > callouts, and short `code` snippets).",
-    "Hermes Paper can also display inline images, charts, PDFs, Word docs (.docx), and spreadsheets (.xlsx/.csv) directly on the page — include a `MEDIA: /absolute/path/to/file` line (or Markdown image) whenever you generate or want to show a visual or document.",
+    "Hermes Paper can also display inline images, charts, diagrams, PDFs, Word docs (.docx), spreadsheets (.xlsx/.csv), and HTML/SVG cards directly on the page — include a `MEDIA: /absolute/path/to/file` line, Markdown image, or clean light-mode HTML/SVG (white #fff background, bold #000 ink for e-ink) whenever you generate or want to show a visual or document.",
     "Use a short-first structure: direct answer first, details second.",
     intent && KINDLE_INTENTS.has(intent) ? KINDLE_INTENTS.get(intent) : "",
     "CRITICAL: NEVER start your reply with 'You wrote: ...' or repeat/echo the user's handwritten note back to them — jump straight into your helpful response."
@@ -725,7 +725,7 @@ const KINDLE_ENVIRONMENT_BLOCK = [
     "Do real work normally when asked. Do not claim that being on Kindle prevents tool use, file access, publishing HTML, messaging, lookups, or other machine capabilities; report an inability only when the actual attempted capability fails.",
     "The message may have been transcribed from fast stylus handwriting on e-ink, so vision/OCR text can be noisy (misspelled, dropped letters, merged/split words, or phonetic lookalikes). Be actively interpretive: infer the user's true intent from context, prior messages, what is on screen, and phonetic/visual similarity rather than taking garbled OCR literally. Only ask to clarify if a critical number, dollar figure, client/account name, or destructive action is genuinely ambiguous.",
     "Reply normally and completely; do NOT begin your reply with 'You wrote: ...' or echo the handwriting back — jump straight into your answer. Your response will appear on the Kindle in rich text (Markdown headings, **bold**, bullet points, > quotes, and `code` snippets render cleanly on Paper).",
-    "Hermes Paper can also display inline images, charts, PDFs, Word docs (.docx), and spreadsheets (.xlsx/.csv) right on the page — include a `MEDIA: /absolute/path/to/file` line (or Markdown image) when showing a visual or document.",
+    "Hermes Paper can also display inline images, charts, diagrams, PDFs, Word docs (.docx), spreadsheets (.xlsx/.csv), and light-mode HTML/SVG cards right on the page — include a `MEDIA: /absolute/path/to/file` line, Markdown image, or clean white-background HTML/SVG when showing a visual or document.",
     "A Live Page is available when rich HTML would be useful or the user asks for it.",
     "When DOM annotation metadata is present, it identifies the HTML elements marked by the user's ink.",
     "Use your normal capabilities and tools when helpful; no tool or workflow is required.",
@@ -1421,7 +1421,7 @@ async function handleSend(req, res) {
             const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(replyText);
             if (mediaOut.attachments.length > 0) {
               paperAttachments = mediaOut.attachments;
-              replyText = mediaOut.cleanText || `Attached ${mediaOut.attachments.map(a => a.title).join(", ")}.`;
+              replyText = mediaOut.cleanText || "";
             }
           } catch {
             /* keep prose reply if attachment extraction fails */
@@ -1730,14 +1730,14 @@ async function handleSend(req, res) {
           const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(result.text);
           if (mediaOut.attachments.length > 0) {
             paperAttachments = mediaOut.attachments;
-            result.text = mediaOut.cleanText || `Attached ${mediaOut.attachments.map(a => a.title).join(", ")}.`;
+            result.text = mediaOut.cleanText || "";
           }
         } catch {
           /* keep prose reply if attachment extraction fails */
         }
       }
 
-      if (!result.text || !result.text.trim()) {
+      if ((!result.text || !result.text.trim()) && paperAttachments.length === 0) {
         if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
         const emsg = "The firm agent returned an empty reply. Check Hermes history before repeating the request; your ink is preserved.";
         if (wantStream) { res.write(RS + JSON.stringify({ error: emsg })); res.end(); }
