@@ -17,7 +17,7 @@ import {
   renderPdfPageToPng,
   renderSpreadsheetPreviewHtml
 } from "./lib/artifact-renderer.mjs";
-import { createNewspaperStore } from "./lib/newspaper.mjs";
+import { createNewspaperStore, injectBlackletterMasthead } from "./lib/newspaper.mjs";
 import { createSheetsStore } from "./lib/sheets-store.mjs";
 import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
@@ -2031,13 +2031,13 @@ async function handleNewspaperApi(req, res) {
     }
 
     if (pathname === "/api/newspaper/render.png" && req.method === "GET") {
-      const html = await newspaperStore.getCurrentHtml();
+      const html = injectBlackletterMasthead(await newspaperStore.getCurrentHtml(), notebookRuntime.hermesHome || "");
       const snap = newspaperStore.snapshot();
       const w = Math.max(400, Math.min(2000, Number(url.searchParams.get("w") || "1400") || 1400));
       const h = Math.max(400, Math.min(2400, Number(url.searchParams.get("h") || "1900") || 1900));
       const rendered = await livePagePngRenderer.render({
         html: renderLivingDocument(html, "light"),
-        revision: `news:${snap.edition?.revision || "init"}`,
+        revision: `news-bl:${snap.edition?.revision || "init"}`,
         width: w,
         height: h
       });
@@ -2060,16 +2060,21 @@ async function handleNewspaperApi(req, res) {
 
     if (pathname === "/api/newspaper/morning-brief" && req.method === "POST") {
       const body = JSON.parse(await readBody(req, 20_000) || "{}");
-      // First pull fresh RSS/local headlines as raw wire input
-      const baseRefreshed = await newspaperStore.refreshEdition({ useLocalScript: false });
+      // 1. Prefer Jeff's authentic Shatner blackletter "The Hermes Morning Edition" script when installed!
+      const localRefreshed = await newspaperStore.refreshEdition({ useLocalScript: true });
+      if (localRefreshed?.edition?.source === "hermes-morning-edition") {
+        logSend({ kind: "newspaper-morning-brief", source: "hermes-morning-edition", title: localRefreshed.edition.title });
+        send(res, 200, JSON.stringify({ ok: true, edition: localRefreshed.edition, topics: localRefreshed.topics, editions: localRefreshed.editions }));
+        return;
+      }
       const snap = newspaperStore.snapshot();
       const todayStr = new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
       const prompt = [
-        "[Kindle Scribe NYT Front-Page Morning Brief]",
+        "[Kindle Scribe Hermes Morning Edition Broadsheet]",
         `Date: ${todayStr}`,
         `Curated beats: ${snap.topics.join(", ")}`,
-        "Use your tools (web, files, calendar, mail, or wire headlines below) to compose a stylized New York Times print front-page HTML broadsheet for today's Morning Brief.",
-        "Visual requirements: high-contrast black-and-white print typography (Georgia/Times New Roman serif), classic NYT masthead ('The Morning Hermes') with boxed left & right ears, double rule dateline, an above-the-fold banner lead article with headline + italic deck + byline + drop-cap + 2-column prose paragraphs, 2-3 secondary articles in columns with vertical rules, a framed Executive Priorities [ ] sidebar, and a ruled Margin Notes zone.",
+        "Use your tools (web, files, calendar, mail, or wire headlines below) to compose today's printed 'The Hermes Morning Edition' front-page HTML broadsheet.",
+        "Visual requirements: high-contrast black-and-white print newspaper (Georgia/Times New Roman serif), classic masthead <h1>The Hermes Morning Edition</h1> with bordered left & right ears, double rule edition bar, bold centered banner lead story + italic deck, 2-column justified articles with 1px solid #000 vertical rules and dotted story dividers, solid-black-header right rail boxes (Weather · Dalton, Executive Priorities, The Wire), and double-ruled footer.",
         "Wire snapshot for context:",
         (await newspaperStore.getCurrentHtml()).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 3500),
         "Return the complete standalone HTML document inside a single ```html ... ``` code block."
@@ -2085,17 +2090,17 @@ async function handleNewspaperApi(req, res) {
         const extracted = extractHtmlFromReply(aiRes.text || "");
         if (extracted.html) {
           const saved = await newspaperStore.saveEditionHtml({
-            title: `Morning Brief (${new Date().toISOString().slice(0, 10)})`,
-            html: extracted.html,
-            source: "nyt-morning-brief"
+            title: `The Hermes Morning Edition (${new Date().toISOString().slice(0, 10)})`,
+            html: injectBlackletterMasthead(extracted.html, notebookRuntime.hermesHome || ""),
+            source: "hermes-morning-brief"
           });
           send(res, 200, JSON.stringify({ ok: true, edition: saved.edition, topics: saved.topics, editions: saved.editions }));
           return;
         }
       } catch {
-        /* fallback cleanly to deterministic NYT broadsheet already compiled above */
+        /* fallback cleanly to deterministic blackletter broadsheet already compiled above */
       }
-      send(res, 200, JSON.stringify({ ok: true, edition: baseRefreshed.edition, topics: baseRefreshed.topics, editions: baseRefreshed.editions }));
+      send(res, 200, JSON.stringify({ ok: true, edition: localRefreshed.edition, topics: localRefreshed.topics, editions: localRefreshed.editions }));
       return;
     }
 
