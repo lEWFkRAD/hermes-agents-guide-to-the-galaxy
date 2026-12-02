@@ -6,12 +6,34 @@ import { fileURLToPath } from "node:url";
 import { LivePageStore, createLivePageTemplate, renderLivingDocument } from "./lib/live-page.mjs";
 import { LiveInkStore } from "./lib/live-page-ink.mjs";
 import { LivePageJourneyStore } from "./lib/live-page-journey.mjs";
+import { createArtStudioStore, extractMediaPaths } from "./lib/art-studio.mjs";
+import { createBuilderPagesStore, extractHtmlFromReply } from "./lib/builder-pages.mjs";
+import { createFleetHostRegistry } from "./lib/fleet-hosts.mjs";
+import {
+  convertDocxToPdf,
+  detectArtifactFormat,
+  inspectPdfInfo,
+  normalizeImageToPng,
+  renderPdfPageToPng,
+  renderSpreadsheetPreviewHtml
+} from "./lib/artifact-renderer.mjs";
+import {
+  createNewspaperStore,
+  fetchDaltonWeather,
+  injectBlackletterMasthead,
+  loadUpcomingDeadlines,
+  renderExecutiveDailyAgendaHtml
+} from "./lib/newspaper.mjs";
+import { createSheetsStore } from "./lib/sheets-store.mjs";
+import { createPaperAttachmentsStore } from "./lib/paper-attachments.mjs";
+import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
 import { fetchWithTimeout, OUTBOUND_TIMEOUTS } from "./lib/outbound.mjs";
 import {
   createRequestAuthPolicy,
   parseDeviceKeys,
-  isRemoteBookmarkRequest
+  isRemoteBookmarkRequest,
+  requestRemoteIp
 } from "./lib/request-auth.mjs";
 import {
   NOTEBOOK_SERVICE,
@@ -56,6 +78,13 @@ const archiveDir = path.join(dataDir, "archive");
 const livePageStore = new LivePageStore(dataDir);
 const liveInkStore = new LiveInkStore(dataDir);
 const liveJourneyStore = new LivePageJourneyStore(dataDir);
+const artStudioStore = createArtStudioStore({ dataDir });
+const builderPagesStore = createBuilderPagesStore(dataDir);
+const newspaperStore = createNewspaperStore(dataDir, { hermesHome: notebookRuntime.hermesHome || "" });
+const sheetsStore = createSheetsStore(dataDir);
+const livePagePngRenderer = createLivePagePngRenderer({ dataDir });
+const paperAttachmentsStore = createPaperAttachmentsStore(dataDir, { livePagePngRenderer });
+let fleetRegistry = null;
 const liveWriteTokenFile = path.join(dataDir, "live-page-write.token");
 const liveSourceFile = path.join(dataDir, "live-page-source.html");
 const liveTransitionFile = path.join(dataDir, "live-page-transition.json");
@@ -207,6 +236,11 @@ const visionSessionKey = process.env.DIARY_VISION_SESSION_KEY || "kindle-scribe-
 const ocrCleanupEndpoint = process.env.DIARY_OCR_CLEANUP_ENDPOINT || "http://127.0.0.1:8020/v1/chat/completions";
 const ocrCleanupModel = process.env.DIARY_OCR_CLEANUP_MODEL || "qwen3.6-27b-nvfp4";
 const hermesEndpoint = process.env.HERMES_ENDPOINT || "http://127.0.0.1:8642/v1/chat/completions";
+const useDirectHermesApi = process.env.DIARY_USE_DIRECT_HERMES === "1";
+const directOcrEndpoint = process.env.DIARY_DIRECT_OCR_ENDPOINT || "";
+const directOcrModel = process.env.DIARY_DIRECT_OCR_MODEL || defaultVisionModel;
+const directOcrToken = process.env.DIARY_DIRECT_OCR_TOKEN || visionToken || "none";
+let visionEndpointDownUntil = 0;
 let hermesToken = "";
 
 // Firm-agent CHANNEL: the "Hermes firm agent" target routes here — to the Kindle
@@ -242,9 +276,28 @@ function livePageWriteOk(req) {
   return requestAuth.livePublisherOk(req, liveWriteToken);
 }
 
+function localArtPublishOk(req) {
+  const ip = requestRemoteIp(req);
+  if (ip !== "127.0.0.1" && ip !== "::1") return false;
+  if (!liveWriteToken) return false;
+  const header = String(req.headers?.["x-diary-live-write"] || "");
+  const a = crypto.createHash("sha256").update(header, "utf8").digest();
+  const b = crypto.createHash("sha256").update(liveWriteToken, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 async function loadHermesToken() {
   if (process.env.HERMES_TOKEN || process.env.HERMES_API_KEY || process.env.API_SERVER_KEY) {
     return process.env.HERMES_TOKEN || process.env.HERMES_API_KEY || process.env.API_SERVER_KEY;
+  }
+
+  try {
+    const envPath = path.join(path.dirname(notebookRuntime.configPath), ".env");
+    const envText = await fs.readFile(envPath, "utf8");
+    const envMatch = envText.match(/^\s*API_SERVER_KEY\s*=\s*['"]?([^'"\r\n#]+)['"]?\s*$/m);
+    if (envMatch && envMatch[1].trim()) return envMatch[1].trim();
+  } catch {
+    /* fall back to config.yaml */
   }
 
   try {
@@ -369,7 +422,9 @@ function reconcileLivePageReply(text, pageChanged, page) {
 }
 
 const KINDLE_INTENTS = new Map([
-  ["redline", "Return exactly one concise, non-destructive proposed replacement for the marked page content. If replacement is inappropriate, return exactly one concise rationale instead. Anchor the suggestion in the marked DOM target and page text. Do not apply, publish, edit, or otherwise modify the page or its original HTML and ink."]
+  ["redline", "Return exactly one concise, non-destructive proposed replacement for the marked page content. If replacement is inappropriate, return exactly one concise rationale instead. Anchor the suggestion in the marked DOM target and page text. Do not apply, publish, edit, or otherwise modify the page or its original HTML and ink."],
+  ["build", "Build or update a clean, high-contrast e-ink HTML page for the Kindle Scribe Builder. Publish the resulting standalone HTML to the Live Page, OR include the complete standalone HTML document inside a single ```html ... ``` code block so the Builder canvas renders it immediately."],
+  ["meeting-actions", "Turn these handwritten meeting notes into an executive summary formatted concisely for e-ink: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a short Ready-to-Send Follow-Up Email Draft."]
 ]);
 
 function normalizeKindleIntent(value) {
@@ -470,31 +525,52 @@ function formatLivePageSnapshot(page, html, maxChars = Infinity) {
   return head + readable + tail;
 }
 
+function normalizeChatHistory(history = []) {
+  return (Array.isArray(history) ? history : [])
+    .filter(m => m && (m.role === "user" || m.role === "assistant"))
+    .map(m => {
+      const content = String(
+        typeof m.content === "string"
+          ? m.content
+          : (m.text || m.transcription || "")
+      ).trim();
+      return content ? { role: m.role, content } : null;
+    })
+    .filter(Boolean);
+}
+
+function stripYouWroteEcho(rawReply = "") {
+  const text = String(rawReply || "").trim();
+  const match = text.match(/^You wrote:\s*["“]?([^"”\n]{1,400})["”]?\s*(?:\r?\n|$)/i);
+  if (!match) return { extracted: "", cleaned: text };
+  const cleaned = text.slice(match[0].length).trim();
+  return {
+    extracted: (match[1] || "").trim(),
+    cleaned: cleaned || text
+  };
+}
+
 function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
   const system = [
-    "You are Hermes, a thinking partner inside a Kindle Scribe notebook.",
-    "IMPORTANT: In this notebook you are a plain language model with NO tools.",
-    "You have NO database, NO file access, NO web, NO MCP, and NO ability to look",
-    "anything up or run any tool here. Do not claim otherwise.",
-    "If asked to pull, look up, verify, fetch, search, or extract real data (records,",
-    "files, numbers, accounts), do NOT pretend to search and do NOT invent results.",
-    "In one or two sentences, say the notebook can't access data and the task needs a",
-    "tool-enabled agent, then offer to help reason it through from what the user tells you.",
-    "NEVER fabricate names, IDs, amounts, or 'verified' lists. If you don't know, say so.",
-    "Answer the user directly as Hermes. Never mention 'reference responses', other models,",
-    "drafts, or your internal process — the user only sees your final answer.",
-    "Be concise and formatted for an e-ink screen. Use simple Markdown, no giant code blocks.",
-    "Use a short-first structure: direct answer first, details second. If handwriting is ambiguous",
-    "around a name, date, dollar amount, or instruction, say the uncertainty and the likely alternatives.",
+    "You are Hermes, the user's real tool-enabled agent running on this machine with full access to your normal tools, files, terminal, web search, MCP servers, databases, and connected fleet systems.",
+    "The Kindle Scribe is only the user's pen-and-paper input and display surface — never claim you lack tools, file access, web search, or machine capabilities unless a specific tool call actually fails.",
+    "Use your tools freely whenever asked to look up data, run commands, read/write files, search the web, check email/calendar, or do real work.",
+    "Answer the user directly as Hermes. Never mention 'reference responses', other models, drafts, or your internal process.",
+    "Maintain continuous conversation memory across all previous messages in this thread. When the user writes a new handwritten follow-up, build directly on what you and the user discussed earlier on this page.",
+    "INTERPRET NOISY HANDWRITING INTELLIGENTLY: Fast stylus handwriting on e-ink frequently causes imperfect vision/OCR readings (dropped letters, merged/split words, mangled spellings, or lookalike words). Be actively interpretive — infer the user's real intent using phonetic/visual similarity, what is currently on screen, the ongoing conversation thread, and the user's real projects/tools. Act directly on the clear intended meaning instead of taking garbled words literally or complaining about handwriting; only ask a brief clarifying question when a critical number, dollar amount, account/client name, or irreversible action is genuinely uncertain.",
+    "Format responses cleanly for e-ink using rich Markdown when helpful (# Headings, ## Subheadings, **bold labels**, - bullet points, > callouts, and short `code` snippets).",
+    "Hermes Paper can also display inline images, charts, diagrams, PDFs, Word docs (.docx), spreadsheets (.xlsx/.csv), and HTML/SVG cards directly on the page — include a `MEDIA: /absolute/path/to/file` line, Markdown image, or clean light-mode HTML/SVG (white #fff background, bold #000 ink for e-ink) whenever you generate or want to show a visual or document.",
+    "Use a short-first structure: direct answer first, details second.",
     intent && KINDLE_INTENTS.has(intent) ? KINDLE_INTENTS.get(intent) : "",
-    "When the user sends a handwritten image, begin your reply with one line:",
-    "You wrote: \"<short transcription of the handwriting>\"",
-    "then respond on the following lines."
-  ].join(" ");
+    "CRITICAL: NEVER start your reply with 'You wrote: ...' or repeat/echo the user's handwritten note back to them — jump straight into your helpful response."
+  ].filter(Boolean).join(" ");
 
+  const cleanHistory = normalizeChatHistory(history);
   const prompt = text?.trim()
     ? text.trim()
-    : "Read the handwriting in this image and respond to it as a helpful work notebook assistant.";
+    : (cleanHistory.length > 0
+      ? "Read the user's new handwritten follow-up in this image and continue our ongoing conversation naturally as Hermes, using our prior context above."
+      : "Read the handwriting in this image and respond to it as Hermes, using your tools whenever helpful.");
 
   const userContent = imageDataUrl
     ? [
@@ -505,7 +581,7 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
 
   return [
     { role: "system", content: system },
-    ...history,
+    ...cleanHistory,
     { role: "user", content: userContent }
   ];
 }
@@ -518,14 +594,14 @@ function chatHeaders(token, sessionKey) {
   };
 }
 
-async function callChat({ endpoint, model, token, text, imageDataUrl, mode, history = [], sessionKey = "kindle-scribe-diary", intent = "" }) {
+async function callChat({ endpoint, model, token, text, imageDataUrl, mode, history = [], sessionKey = "kindle-scribe-diary", intent = "", maxTokens = 900, temperature = 0.35 }) {
   const response = await fetchWithTimeout(endpoint, {
     method: "POST",
     headers: chatHeaders(token, sessionKey),
     body: JSON.stringify({
       model,
-      temperature: 0.35,
-      max_tokens: 900,
+      temperature,
+      max_tokens: maxTokens,
       messages: buildMessages({ text, imageDataUrl, history, intent })
     })
   }, OUTBOUND_TIMEOUTS.chat, "model request");
@@ -541,6 +617,57 @@ async function callChat({ endpoint, model, token, text, imageDataUrl, mode, hist
     throw new Error(json?.error?.message || `Model returned ${response.status}: ${raw.slice(0, 600)}`);
   }
   return { text: choiceText(json), endpoint, model, mode };
+}
+
+async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "") {
+  if (!directOcrEndpoint || !imageDataUrl) return null;
+  const started = Date.now();
+  const ctxHint = lastAssistantSnippet
+    ? ` Previous assistant reply (for disambiguating short/messy words only): "${lastAssistantSnippet.slice(0, 220)}"`
+    : "";
+  const systemPrompt = [
+    "Read this Kindle Scribe e-ink stylus input.",
+    "If it is handwritten words/text (even messy, cursive, or a single short word like 'png' or 'yes'), output ONLY raw JSON: {\"kind\":\"text\",\"text\":\"<exact transcription>\"}.",
+    "If it is a sketch, drawing, picture, diagram, or visual markup over a document (not just handwritten words), output ONLY raw JSON: {\"kind\":\"drawing\",\"text\":\"<any handwritten words if present, else empty>\"}.",
+    "Never answer the note. Output ONLY valid JSON.",
+    ctxHint
+  ].filter(Boolean).join(" ");
+  const resp = await fetchWithTimeout(directOcrEndpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(directOcrToken ? { authorization: `Bearer ${directOcrToken}` } : {})
+    },
+    body: JSON.stringify({
+      model: directOcrModel,
+      temperature: 0.0,
+      max_tokens: 220,
+      thinking: { type: "disabled" },
+      messages: [
+        { role: "system", content: systemPrompt },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Transcribe or classify:" },
+            { type: "image_url", image_url: { url: imageDataUrl } }
+          ]
+        }
+      ]
+    })
+  }, 15_000, "direct OCR request");
+  if (!resp.ok) throw new Error(`Direct OCR HTTP ${resp.status}`);
+  const data = await resp.json();
+  const msgContent = data?.choices?.[0]?.message?.content;
+  const raw = Array.isArray(msgContent)
+    ? msgContent.map(p => p?.text || p?.content || "").join("\n").trim()
+    : String(msgContent || "").trim();
+  const jsonMatch = raw.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) return null;
+  const parsed = JSON.parse(jsonMatch[0]);
+  if (parsed.kind !== "text" && parsed.kind !== "drawing") return null;
+  const kind = parsed.kind;
+  const text = normalizeKindleTranscription(String(parsed.text || "").trim());
+  return { kind, text, durationMs: Date.now() - started };
 }
 
 async function cleanHandwritingTranscription(rawText) {
@@ -635,13 +762,24 @@ async function verifyKindleAdapterIdentity() {
 }
 
 const KINDLE_CHANNEL_MAX_CHARS = 8000;
+const BUILDER_DESIGN_SYSTEM_PROMPT = [
+  "[Kindle Scribe High-Craft Editorial HTML Builder]",
+  "You are designing a museum-grade, publication-quality 300-PPI e-ink page laid out at 930x1140 CSS px and rasterized at 2x HiDPI (1860x2280 native Scribe pixels) — NEVER produce low-effort plain boxes, microscopic text, or faint 1px hairlines.",
+  "Design & craft requirements:",
+  "1. E-INK BOLD LEGIBILITY FIRST (CRITICAL): E-ink washes out thin text and 1px lines! Use generous, crisp typography: body text MINIMUM 15px–17px (font-weight 500+, #000), labels MINIMUM 12px–13px bold uppercase (#222, NEVER lighter than #333), section headers 20px–26px bold, hero numbers 36px–56px extra-bold. Use SOLID bold rules & borders (2px–3px solid #000; NEVER faint 1px #ccc lines), and SVG stroke-width >= 2.4.",
+  "2. FILL THE PAGE WITH PURPOSE: Use a balanced multi-band editorial grid sized cleanly for a 930px wide portrait canvas (masthead/header with date & location, primary hero/metric row, structured 2-column data panels, and a generous lined ink-capture zone at the bottom so there is no dead whitespace).",
+  "3. RICH VISUAL ELEMENTS (PURE INLINE SVG + CSS): Include bold high-contrast monochrome inline SVGs where relevant — weather icons (sun/cloud/rain/storm), 5-day or hourly forecast strip, stock mini-sparkline SVGs (stroke-width 2.8) with ▲/▼ solid dark badges and day-range bars, checkable ☐ task rows with crisp ruled write-in lines, double borders, tabular-nums for all numbers, and classical serif + bold tracked sans-serif typography.",
+  "4. REAL DATA FIRST: Always use your real tools (web search, terminal, files, APIs) to fetch real live data (current temp + conditions + hourly/multi-day forecast + precip/wind, live stock prices + daily % change + range + context, real news/tasks) BEFORE writing HTML. Never leave lazy '(empty)' text — turn open slots like Grocery List or Work for the Week into crisp printable write-in checklists with square ☐ boxes and bold ruled lines ready for a stylus.",
+  "5. Return the COMPLETE standalone HTML document inside a single ```html ... ``` code block (no truncation)."
+].join("\n");
 const KINDLE_ENVIRONMENT_BLOCK = [
     "[Kindle Scribe environment]",
     "You are Hermes, the same agent and personality used in the user's other channels.",
     "The Kindle is only the user's input and display surface. You are still running on this machine with your normal access to its tools, files, services, connected systems, and permissions.",
     "Do real work normally when asked. Do not claim that being on Kindle prevents tool use, file access, publishing HTML, messaging, lookups, or other machine capabilities; report an inability only when the actual attempted capability fails.",
-    "The message may have been transcribed from handwriting.",
-    "Reply normally and completely; your response will appear on the Kindle.",
+    "The message may have been transcribed from fast stylus handwriting on e-ink, so vision/OCR text can be noisy (misspelled, dropped letters, merged/split words, or phonetic lookalikes). Be actively interpretive: infer the user's true intent from context, prior messages, what is on screen, and phonetic/visual similarity rather than taking garbled OCR literally. Only ask to clarify if a critical number, dollar figure, client/account name, or destructive action is genuinely ambiguous.",
+    "Reply normally and completely; do NOT begin your reply with 'You wrote: ...' or echo the handwriting back — jump straight into your answer. Your response will appear on the Kindle in rich text (Markdown headings, **bold**, bullet points, > quotes, and `code` snippets render cleanly on Paper).",
+    "Hermes Paper can also display inline images, charts, diagrams, PDFs, Word docs (.docx), spreadsheets (.xlsx/.csv), and light-mode HTML/SVG cards right on the page — include a `MEDIA: /absolute/path/to/file` line, Markdown image, or clean white-background HTML/SVG when showing a visual or document.",
     "A Live Page is available when rich HTML would be useful or the user asks for it.",
     "When DOM annotation metadata is present, it identifies the HTML elements marked by the user's ink.",
     "Use your normal capabilities and tools when helpful; no tool or workflow is required.",
@@ -663,14 +801,14 @@ function assertKindleNoteFits(text, rawText = false) {
   return outboundText;
 }
 
-async function callKindleChannel({ text, chatId, rawText = false }) {
+async function callKindleChannel({ text, chatId, rawText = false, verifiedOwner = "" }) {
   const outboundText = assertKindleNoteFits(text, rawText);
   const boundedChatId = String(chatId || "").trim();
   if (!boundedChatId || boundedChatId.length > 160) {
     throw new Error("Firm agent channel session identifier is invalid.");
   }
 
-  const expectedOwner = await verifyKindleAdapterIdentity();
+  const expectedOwner = verifiedOwner || await verifyKindleAdapterIdentity();
   let response;
   try {
     response = await fetchWithTimeout(kindleAdapterUrl, {
@@ -1048,6 +1186,60 @@ async function handleLivePageApi(req, res) {
     return;
   }
 
+  if (url.pathname === "/api/live-page/source") {
+    if (req.method !== "GET") {
+      send(res, 405, JSON.stringify({ ok: false, error: "Method not allowed" }), "application/json; charset=utf-8", { allow: "GET" });
+      return;
+    }
+    try {
+      const snapshot = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      send(res, 200, JSON.stringify({
+        ok: true,
+        title: snapshot.page.title,
+        revision: snapshot.page.revision,
+        html: snapshot.html
+      }), "application/json; charset=utf-8");
+    } catch (error) {
+      send(res, Number(error.status) || 503, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/live-page/render.png") {
+    if (req.method !== "GET") {
+      send(res, 405, "Method not allowed", "text/plain; charset=utf-8", { allow: "GET" });
+      return;
+    }
+    try {
+      const snapshot = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      const w = url.searchParams.get("w") || "1860";
+      const h = url.searchParams.get("h") || "2280";
+      const theme = url.searchParams.get("theme") === "dark" ? "dark" : "light";
+      const etag = `"${snapshot.page.revision}:${w}x${h}:${theme}"`;
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, { etag, "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+      const rendered = await livePagePngRenderer.render({
+        html: renderLivingDocument(snapshot.html, theme),
+        revision: `${snapshot.page.revision}:${theme}`,
+        width: Number(w),
+        height: Number(h)
+      });
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "content-length": rendered.buffer.length,
+        "cache-control": "no-store",
+        etag
+      });
+      res.end(rendered.buffer);
+    } catch (error) {
+      send(res, Number(error.status) || 503, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
   if (url.pathname === "/api/live-page/content") {
     if (req.method !== "GET") {
       send(res, 405, "Method not allowed", "text/plain; charset=utf-8", { allow: "GET" });
@@ -1207,6 +1399,154 @@ async function handleSend(req, res) {
       });
     }
 
+    // ---- Direct Hermes API mode (local onyx-hermes OR any remote fleet Hermes agent) --
+    const requestedAgentId = String(req.headers["x-hermes-agent"] || body.agentHost || "").trim().toLowerCase();
+    const resolvedFleetHost = requestedAgentId && fleetRegistry ? fleetRegistry.resolveHost(requestedAgentId) : null;
+    const useFleetRemote = Boolean(resolvedFleetHost && !resolvedFleetHost.isLocal && resolvedFleetHost.endpoint);
+
+    if (target === "hermes" && (useDirectHermesApi || useFleetRemote)) {
+      const startedDirect = Date.now();
+      const activeEndpoint = useFleetRemote ? resolvedFleetHost.endpoint : hermesEndpoint;
+      const activeToken = useFleetRemote ? resolvedFleetHost.token : hermesToken;
+      const activeModel = useFleetRemote ? resolvedFleetHost.model : defaultTextModel;
+      const activeAgentLabel = useFleetRemote ? resolvedFleetHost.label : (fleetRegistry?.localId || "hermes");
+      const isBuilderReq = body.intent === "build" || (isLivePageSource && body.intent !== "redline");
+      const isMeetingReq = body.intent === "meeting-actions";
+      const priorHistory = normalizeChatHistory(session.messages.slice(-16));
+      let directImageUrl = hasInk ? body.imageDataUrl : "";
+      let directMode = hasInk ? "vision" : "text";
+      let directTranscribed = "";
+      let directOcrMs = 0;
+
+      // Fast local OCR-to-text pass for Paper handwriting:
+      // Turns handwritten words into pure conversational text (identical to typing!) so Hermes
+      // keeps smooth conversational flow & full text history, while still passing the raw image
+      // whenever the user drew a sketch, diagram, or marked up an attached document!
+      if (hasInk && !isBuilderReq && !isLivePageSource && !body.text && directOcrEndpoint) {
+        const lastAssistant = [...priorHistory].reverse().find(m => m.role === "assistant")?.content || "";
+        try {
+          const ocr = await transcribeDirectPaperInk(body.imageDataUrl, lastAssistant);
+          if (ocr) {
+            directOcrMs = ocr.durationMs;
+            if (ocr.kind === "text" && ocr.text) {
+              directTranscribed = ocr.text;
+              directImageUrl = "";
+              directMode = "text";
+            } else if (ocr.kind === "drawing") {
+              directTranscribed = ocr.text ? `${ocr.text} [sketch]` : "[hand-drawn sketch]";
+            }
+          }
+        } catch (ocrErr) {
+          logSend({ kind: "direct-ocr-fallback", error: ocrErr.message });
+        }
+      }
+
+      let promptText = body.text || (directMode === "text" && directTranscribed
+        ? directTranscribed
+        : (hasInk
+          ? (isBuilderReq
+            ? "Read the user's handwritten wireframe/markups in the image and build or update the e-ink HTML page."
+            : (directTranscribed && directTranscribed !== "[hand-drawn sketch]"
+              ? `${directTranscribed.replace(/\s*\[sketch\]$/, "")}\n(See attached hand-drawn sketch/diagram.)`
+              : (priorHistory.length > 0
+                ? "Respond naturally to the user's hand-drawn sketch or note in this image, keeping full context from our ongoing conversation above."
+                : "Respond naturally and concisely to the user's hand-drawn sketch or note in this image.")))
+          : ""));
+      if (isBuilderReq) {
+        const curSnap = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+        const hasExistingHtml = curSnap?.page?.title
+          && !curSnap.page.title.toLowerCase().includes("blank page")
+          && String(curSnap.html || "").trim().length > 80;
+        const existingBlock = hasExistingHtml
+          ? `\n\n[Current Builder HTML (${curSnap.page.title})]\n${String(curSnap.html).slice(0, 8000)}\n[/Current Builder HTML]`
+          : "";
+        promptText = `${BUILDER_DESIGN_SYSTEM_PROMPT}\n\nUser request / handwritten instructions:\n${promptText}${existingBlock}`;
+      } else if (isMeetingReq) {
+        promptText = `[Kindle Scribe Meeting Mode]\n${promptText}\nTurn these handwritten meeting notes into: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a concise Ready-to-Send Follow-Up Email Draft.`;
+      }
+      if (!promptText && !directImageUrl) {
+        send(res, 400, JSON.stringify({ ok: false, error: "Nothing to send" }));
+        return;
+      }
+      try {
+        const beforeRev = await withLiveState(() => livePageStore.metadata().revision);
+        const directRes = await callChat({
+          endpoint: activeEndpoint,
+          model: activeModel,
+          token: activeToken,
+          sessionKey: `kindle-direct-${session.id}`,
+          text: promptText,
+          imageDataUrl: directImageUrl,
+          history: priorHistory,
+          mode: directMode,
+          intent: body.intent || "",
+          maxTokens: isBuilderReq ? 8192 : 900
+        });
+        let replyText = (directRes.text || "").trim();
+        if (!replyText) {
+          send(res, 502, JSON.stringify({ ok: false, error: "Hermes returned an empty reply" }));
+          return;
+        }
+        let afterPage = await withLiveState(() => livePageStore.metadata());
+        let pageChanged = Boolean(beforeRev && afterPage?.revision && beforeRev !== afterPage.revision);
+        if (isBuilderReq) {
+          const extracted = extractHtmlFromReply(replyText);
+          if (extracted.html) {
+            afterPage = await publishLivePage({ html: extracted.html }, { sourceHtml: extracted.html });
+            await builderPagesStore.syncFromLivePage({ title: afterPage.title, html: extracted.html, sessionId: session.id });
+            pageChanged = true;
+            replyText = extracted.cleanReply || `Built "${afterPage.title}" in Builder.`;
+          }
+        }
+        const echo = stripYouWroteEcho(replyText);
+        replyText = echo.cleaned;
+        const extractedHandwriting = directTranscribed || echo.extracted;
+        let paperAttachments = [];
+        if (!isBuilderReq && !isLivePageSource) {
+          try {
+            const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(replyText);
+            if (mediaOut.attachments.length > 0) {
+              paperAttachments = mediaOut.attachments;
+              replyText = mediaOut.cleanText || "";
+            }
+          } catch {
+            /* keep prose reply if attachment extraction fails */
+          }
+        }
+        if (!session.title) {
+          session.title = (body.text || extractedHandwriting || "Handwritten note").slice(0, 60);
+        }
+        await commitSession(replyText, body.text || extractedHandwriting || "[handwritten note]");
+        logSend({
+          kind: "send",
+          target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct",
+          agent: activeAgentLabel,
+          sessionId: session.id,
+          mode: directMode,
+          ocrMs: directOcrMs,
+          ocrText: directTranscribed ? directTranscribed.slice(0, 80) : "",
+          imageBytes,
+          responseChars: replyText.length,
+          attachments: paperAttachments.length,
+          pageChanged,
+          durationMs: Date.now() - startedDirect
+        });
+        send(res, 200, JSON.stringify({
+          ok: true,
+          text: replyText,
+          sessionId: session.id,
+          title: session.title,
+          pageChanged,
+          attachments: paperAttachments,
+          agentHost: useFleetRemote ? resolvedFleetHost.id : (fleetRegistry?.localId || "local")
+        }));
+      } catch (error) {
+        logSend({ kind: "error", target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct", error: error.message });
+        send(res, 502, JSON.stringify({ ok: false, error: `${activeAgentLabel}: ${error.message}` }));
+      }
+      return;
+    }
+
     // ---- Firm-agent CHANNEL: route to the real Hermes agent via the adapter --
     if (target === "hermes") {
       const startedCh = Date.now();
@@ -1217,55 +1557,121 @@ async function handleSend(req, res) {
       let ocrAlternatives = [];
       let ocrConfidence = 1;
       if (hasInk) {
+        const skipPrimaryVision = Date.now() < visionEndpointDownUntil && hermesEndpoint && hermesEndpoint !== defaultVisionEndpoint;
         try {
-          const vis = await callChat({
-            endpoint: defaultVisionEndpoint,
-            model: defaultVisionModel,
-            token: visionToken,
-            sessionKey: visionSessionKey,
-            text: isLivePageSource
-              ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
-              : "Transcribe the handwriting exactly. Output only the transcription. Preserve proper names; Bearden is a likely firm surname and must not be split into 'Bear den'.",
-            imageDataUrl: body.imageDataUrl,
-            mode: "vision"
-          });
+          if (skipPrimaryVision) {
+            throw new Error("vision circuit open");
+          }
+          // Run both independent vision OCR passes in PARALLEL (~2x faster than sequential!)
+          const [vis, secondVision] = await Promise.all([
+            callChat({
+              endpoint: defaultVisionEndpoint,
+              model: defaultVisionModel,
+              token: visionToken,
+              sessionKey: visionSessionKey,
+              text: isLivePageSource
+                ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
+                : "Transcribe the handwriting exactly. Output only the transcription. Preserve proper names; Bearden is a likely firm surname and must not be split into 'Bear den'.",
+              imageDataUrl: body.imageDataUrl,
+              mode: "vision",
+              maxTokens: 256,
+              temperature: 0.1
+            }),
+            callChat({
+              endpoint: defaultVisionEndpoint,
+              model: defaultVisionModel,
+              token: visionToken,
+              sessionKey: visionSessionKey,
+              text: "Independently transcribe this handwriting as ordinary conversational language. Pay special attention to short words, acronyms, ampersands, names, punctuation, and spaces between words. Output only your best complete reading. Do not answer the note.",
+              imageDataUrl: body.imageDataUrl,
+              mode: "vision",
+              maxTokens: 256,
+              temperature: 0.1
+            }).catch(() => ({ text: "" }))
+          ]);
+          visionEndpointDownUntil = 0;
           const visionOutput = (vis.text || "").trim();
           const quotedTranscription = visionOutput.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
-          rawTranscription = (quotedTranscription?.[1] || visionOutput).trim();
-          let cleaned = rawTranscription;
-          if (rawTranscription) {
-            try { cleaned = await cleanHandwritingTranscription(rawTranscription); } catch {}
-          }
-          cleaned = normalizeKindleTranscription(cleaned);
-          const secondVision = await callChat({
-            endpoint: defaultVisionEndpoint,
-            model: defaultVisionModel,
-            token: visionToken,
-            sessionKey: visionSessionKey,
-            text: "Independently transcribe this handwriting as ordinary conversational language. Pay special attention to short words, acronyms, ampersands, names, punctuation, and spaces between words. Output only your best complete reading. Do not answer the note.",
-            imageDataUrl: body.imageDataUrl,
-            mode: "vision"
-          });
+          const primaryReading = (quotedTranscription?.[1] || visionOutput).trim();
           const secondOutput = (secondVision.text || "").trim();
           const secondQuoted = secondOutput.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
           const secondReading = (secondQuoted?.[1] || secondOutput).trim();
-          const readings = [rawTranscription, secondReading].filter(Boolean);
-          let reconciled;
-          try { reconciled = await reconcileHandwritingReadings(readings); }
-          catch { reconciled = calibrateHandwritingResult({ text: cleaned, alternatives: secondReading && secondReading !== cleaned ? [secondReading] : [], confidence: secondReading === rawTranscription ? 0.82 : 0.55 }, readings); }
+          rawTranscription = primaryReading || secondReading;
+          const normKey = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          const readings = [primaryReading, secondReading].filter(Boolean);
+          let reconciled = { text: "", alternatives: [], confidence: 0 };
+          if (rawTranscription) {
+            const cleaned = rawTranscription;
+            // Fast path: when both parallel vision passes agree (or only one returned), skip extra LLM cleanup/reconcile round-trips!
+            if (!secondReading || !primaryReading || normKey(primaryReading) === normKey(secondReading)) {
+              reconciled = { text: normalizeKindleTranscription(cleaned), alternatives: [], confidence: (primaryReading && secondReading) ? 0.92 : 0.85 };
+            } else {
+              const normalized = normalizeKindleTranscription(cleaned);
+              try { reconciled = await reconcileHandwritingReadings(readings); }
+              catch { reconciled = calibrateHandwritingResult({ text: normalized, alternatives: secondReading && secondReading !== normalized ? [secondReading] : [], confidence: 0.55 }, readings); }
+            }
+          }
           cleanedTranscription = reconciled.text;
           ocrAlternatives = reconciled.alternatives;
           ocrConfidence = reconciled.confidence;
           noteText = (noteText ? noteText + "\n\n" : "") + cleanedTranscription;
           logSend({ kind: "ocr_result", readings, cleanedTranscription, ocrAlternatives, ocrConfidence, imageBytes });
         } catch (error) {
-          logSend({
-            kind: "ocr_error",
-            target: "hermes",
-            endpoint: defaultVisionEndpoint,
-            model: defaultVisionModel,
-            error: error instanceof Error ? error.message : String(error)
-          });
+          const msg = error instanceof Error ? error.message : String(error);
+          if (msg !== "vision circuit open") {
+            visionEndpointDownUntil = Date.now() + 60_000;
+            logSend({
+              kind: "ocr_error",
+              target: "hermes",
+              endpoint: defaultVisionEndpoint,
+              model: defaultVisionModel,
+              error: msg
+            });
+          }
+          // Fallback: if dedicated local vision OCR is down (e.g., GPU training),
+          // transcribe directly through the Hermes API server (which has cloud fallback).
+          if (hermesEndpoint && hermesEndpoint !== defaultVisionEndpoint) {
+            try {
+              const fb = await callChat({
+                endpoint: hermesEndpoint,
+                model: defaultTextModel,
+                token: hermesToken,
+                sessionKey: `${visionSessionKey}-fallback`,
+                text: isLivePageSource
+                  ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output ONLY the transcription and mark descriptions. Do not answer the note."
+                  : "Transcribe the handwriting in this image verbatim. Output ONLY the exact transcribed text with no commentary or reply.",
+                imageDataUrl: body.imageDataUrl,
+                mode: "vision",
+                maxTokens: 256,
+                temperature: 0.1
+              });
+              const fbRaw = (fb.text || "").trim();
+              const fbQuoted = fbRaw.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
+              const fbClean = normalizeKindleTranscription((fbQuoted?.[1] || fbRaw).trim());
+              if (fbClean) {
+                rawTranscription = fbClean;
+                cleanedTranscription = fbClean;
+                ocrConfidence = 0.85;
+                noteText = (noteText ? noteText + "\n\n" : "") + cleanedTranscription;
+                logSend({
+                  kind: "ocr_fallback_ok",
+                  target: "hermes",
+                  endpoint: hermesEndpoint,
+                  model: defaultTextModel,
+                  cleanedTranscription,
+                  imageBytes
+                });
+              }
+            } catch (fbError) {
+              logSend({
+                kind: "ocr_fallback_error",
+                target: "hermes",
+                endpoint: hermesEndpoint,
+                model: defaultTextModel,
+                error: fbError instanceof Error ? fbError.message : String(fbError)
+              });
+            }
+          }
         }
       }
       if (hasInk && !noteText.trim()) {
@@ -1330,6 +1736,12 @@ async function handleSend(req, res) {
       }
 
       let result;
+      // Only treat non-redline Live Page / Builder requests as HTML build/update actions
+      const isBuilderChannelReq = body.intent === "build" || (isLivePageSource && !liveInkClaimId && body.intent !== "redline");
+      if (isBuilderChannelReq && noteText.trim() && !noteText.includes("[Kindle Scribe High-Craft")) {
+        noteText = `${BUILDER_DESIGN_SYSTEM_PROMPT}\n\n${noteText}\nPublish the resulting high-craft e-ink HTML page to the Live Page, OR return it inside a single \`\`\`html ... \`\`\` code block.`;
+      }
+
       // Snapshot every Kindle request, including older notebook clients. Tools
       // may publish while Hermes is answering even when the client did not
       // identify itself as the Live Page.
@@ -1338,12 +1750,25 @@ async function handleSend(req, res) {
         // Local pre-flight: a note that cannot leave this machine must be
         // released, not marked as an uncertain (possibly delivered) send.
         if (!ocrNeedsClarification) assertKindleNoteFits(noteText);
+        // The adapter must be reachable and verified before the claim is
+        // marked dispatched: nothing has left this machine yet, so a failure
+        // here releases the claim instead of leaving a permanent 409.
+        let verifiedOwner = "";
+        if (!ocrNeedsClarification) {
+          try {
+            verifiedOwner = await verifyKindleAdapterIdentity();
+          } catch (error) {
+            error.retryable = true;
+            throw error;
+          }
+        }
         if (liveInkClaimId && !ocrNeedsClarification) {
           await withLiveState(() => liveInkStore.markDispatched(liveInkClaimId));
         }
         result = ocrNeedsClarification ? { text: clarificationText } : await callKindleChannel({
           text: noteText,
           chatId: session.channelThreadId,
+          verifiedOwner,
           source: isLivePageSource ? "live-page" : "",
           baseRevision: livePageRevision,
           currentRevision: beforeLiveRevision
@@ -1352,20 +1777,56 @@ async function handleSend(req, res) {
       } catch (error) {
         if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
         logSend({ kind: "error", target: "hermes", channel: true, error: error.message });
+        const retryable = error.retryable === true;
         if (wantStream) {
-          res.write(RS + JSON.stringify({ error: error.message }));
+          res.write(RS + JSON.stringify(retryable
+            ? { error: error.message, retryable: true, inkPreserved: !!liveInkClaimId }
+            : { error: error.message }));
           res.end();
         } else {
-          send(res, 502, JSON.stringify({ ok: false, error: error.message }));
+          send(res, 502, JSON.stringify(retryable
+            ? { ok: false, error: error.message, retryable: true, inkPreserved: !!liveInkClaimId }
+            : { ok: false, error: error.message }));
         }
         return;
       }
-      const afterLivePage = await withLiveState(() => livePageStore.metadata());
-      const afterLiveRevision = afterLivePage ? afterLivePage.revision : "";
-      const pageChanged = !!beforeLiveRevision && !!afterLiveRevision && beforeLiveRevision !== afterLiveRevision;
+      let afterLivePage = await withLiveState(() => livePageStore.metadata());
+      let afterLiveRevision = afterLivePage ? afterLivePage.revision : "";
+      let pageChanged = !!beforeLiveRevision && !!afterLiveRevision && beforeLiveRevision !== afterLiveRevision;
+      // Auto-publish fallback: if Hermes returned standalone HTML in its reply for Builder
+      // without invoking live_page_publish, publish it automatically so Builder displays it immediately!
+      if (isBuilderChannelReq && result.text) {
+        const extracted = extractHtmlFromReply(result.text);
+        if (extracted.html) {
+          try {
+            afterLivePage = await publishLivePage({ html: extracted.html }, { sourceHtml: extracted.html });
+            afterLiveRevision = afterLivePage.revision;
+            await builderPagesStore.syncFromLivePage({ title: afterLivePage.title, html: extracted.html, sessionId: session.id });
+            pageChanged = true;
+            result.text = extracted.cleanReply || `Built "${afterLivePage.title}" on your Builder canvas.`;
+            logSend({ kind: "builder-auto-publish", title: afterLivePage.title, revision: afterLiveRevision });
+          } catch (pubErr) {
+            logSend({ kind: "builder-auto-publish-error", error: pubErr.message });
+          }
+        }
+      }
       result.text = reconcileLivePageReply(result.text, pageChanged, afterLivePage);
+      result.text = stripYouWroteEcho(result.text).cleaned;
 
-      if (!result.text || !result.text.trim()) {
+      let paperAttachments = [];
+      if (!isBuilderChannelReq && !isLivePageSource && result.text) {
+        try {
+          const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(result.text);
+          if (mediaOut.attachments.length > 0) {
+            paperAttachments = mediaOut.attachments;
+            result.text = mediaOut.cleanText || "";
+          }
+        } catch {
+          /* keep prose reply if attachment extraction fails */
+        }
+      }
+
+      if ((!result.text || !result.text.trim()) && paperAttachments.length === 0) {
         if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
         const emsg = "The firm agent returned an empty reply. Check Hermes history before repeating the request; your ink is preserved.";
         if (wantStream) { res.write(RS + JSON.stringify({ error: emsg })); res.end(); }
@@ -1386,6 +1847,7 @@ async function handleSend(req, res) {
         tags,
         intent,
         pageChanged,
+        attachments: paperAttachments,
         page: pageChanged ? afterLivePage : undefined
       };
       if (liveInkClaimId) await withLiveState(() => liveInkStore.completeSend(liveInkClaimId, hermesResponse));
@@ -1414,6 +1876,861 @@ async function handleSend(req, res) {
     logSend({ kind: "error", error: error.message });
     send(res, error.statusCode || 500, JSON.stringify({ ok: false, error: error.message }));
   }
+}
+
+async function callActiveAgentPrompt({
+  req,
+  agentHost = "",
+  promptText = "",
+  imageDataUrl = "",
+  sessionKey = "",
+  maxTokens = 2400
+} = {}) {
+  const requestedId = String(req?.headers?.["x-hermes-agent"] || agentHost || "").trim().toLowerCase();
+  const host = requestedId && fleetRegistry ? fleetRegistry.resolveHost(requestedId) : null;
+  if (host && !host.isLocal && host.endpoint) {
+    return callChat({
+      endpoint: host.endpoint,
+      model: host.model,
+      token: host.token,
+      sessionKey,
+      text: promptText,
+      imageDataUrl,
+      mode: imageDataUrl ? "vision" : "text",
+      maxTokens
+    });
+  }
+  if (useDirectHermesApi || !adapterRuntime?.port) {
+    return callChat({
+      endpoint: hermesEndpoint,
+      model: defaultTextModel,
+      token: hermesToken,
+      sessionKey,
+      text: promptText,
+      imageDataUrl,
+      mode: imageDataUrl ? "vision" : "text",
+      maxTokens
+    });
+  }
+  const verifiedOwner = await verifyKindleAdapterIdentity();
+  return callKindleChannel({
+    text: promptText,
+    chatId: sessionKey || `hermes-${Date.now().toString(36)}`,
+    verifiedOwner
+  });
+}
+
+async function handleFleetApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  if (url.pathname === "/api/fleet/hosts" && req.method === "GET") {
+    const hosts = fleetRegistry ? fleetRegistry.listPublicHosts() : [];
+    const wantProbe = url.searchParams.get("probe") === "1";
+    if (wantProbe && fleetRegistry) {
+      const fullHosts = fleetRegistry.loadAll();
+      const probed = await Promise.all(
+        fullHosts.map(async h => {
+          const status = await fleetRegistry.probeHost(h);
+          return {
+            id: h.id,
+            label: h.label,
+            machine: h.machine,
+            baseUrl: h.baseUrl,
+            hasKey: Boolean(h.token),
+            isLocal: Boolean(h.isLocal),
+            reachable: status.ok,
+            status: status.status
+          };
+        })
+      );
+      send(res, 200, JSON.stringify({ ok: true, localId: fleetRegistry.localId, hosts: probed }));
+      return;
+    }
+    send(res, 200, JSON.stringify({ ok: true, localId: fleetRegistry?.localId || "local", hosts }));
+    return;
+  }
+  send(res, 404, JSON.stringify({ ok: false, error: "Unknown Fleet route" }));
+}
+
+async function handleDeployedHtml(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  const slug = url.pathname.replace(/^\/deployed\//, "").replace(/\/+$/, "");
+  if (!slug || slug.includes("/")) {
+    send(res, 404, "Not found", "text/plain; charset=utf-8");
+    return;
+  }
+  try {
+    const { html } = await builderPagesStore.readDeployedBySlug(slug);
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff"
+    });
+    res.end(html);
+  } catch (error) {
+    send(res, Number(error.status) || 404, error.message || "Deployed artifact not found", "text/plain; charset=utf-8");
+  }
+}
+
+async function handleBuilderPagesApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  const pathname = url.pathname;
+
+  try {
+    if (pathname === "/api/builder/pages" && req.method === "GET") {
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      const snap = await builderPagesStore.syncFromLivePage({ title: live.page.title, html: live.html });
+      send(res, 200, JSON.stringify({ ok: true, ...snap }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/save" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      const saved = await builderPagesStore.savePage({
+        id: typeof body.id === "string" ? body.id : (builderPagesStore.snapshot().activeId || ""),
+        title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : live.page.title,
+        html: live.html,
+        sessionId: typeof body.sessionId === "string" ? body.sessionId : ""
+      });
+      logSend({ kind: "builder-page-save", id: saved.entry.id, title: saved.entry.title });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        page: saved.entry,
+        activeId: saved.activeId,
+        pages: saved.pages,
+        deployed: saved.deployed
+      }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/new" && req.method === "POST") {
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      await builderPagesStore.syncFromLivePage({ title: live.page.title, html: live.html });
+      const snap = await builderPagesStore.clearActive();
+      const input = createLivePageTemplate("blank");
+      const page = await publishLivePage(input, { sourceHtml: input.html });
+      logSend({ kind: "builder-page-new", revision: page.revision });
+      send(res, 200, JSON.stringify({ ok: true, livePage: page, ...snap }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/open" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      await builderPagesStore.syncFromLivePage({ title: live.page.title, html: live.html });
+      const loaded = await builderPagesStore.readPage(body.id);
+      let published = live.page;
+      if (loaded.entry.format === "html" && loaded.html) {
+        published = await publishLivePage(
+          { title: loaded.entry.title, html: loaded.html },
+          { sourceHtml: loaded.html }
+        );
+      } else if (loaded.entry.format === "xlsx") {
+        const previewHtml = await renderSpreadsheetPreviewHtml(loaded.filePath, loaded.entry.title);
+        published = await publishLivePage(
+          { title: loaded.entry.title, html: previewHtml },
+          { sourceHtml: previewHtml }
+        );
+      }
+      logSend({ kind: "builder-page-open", id: loaded.entry.id, title: loaded.entry.title, format: loaded.entry.format });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        page: loaded.entry,
+        livePage: published,
+        activeId: loaded.activeId,
+        pages: loaded.pages,
+        deployed: loaded.deployed
+      }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/import" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 32_000_000) || "{}");
+      const filename = String(body.filename || body.title || "artifact");
+      const format = detectArtifactFormat(filename, body.format);
+      let buffer;
+      if (typeof body.contentBase64 === "string" && body.contentBase64) {
+        buffer = Buffer.from(body.contentBase64, "base64");
+      } else if (typeof body.html === "string" && format === "html") {
+        const saved = await builderPagesStore.savePage({ title: body.title || filename, html: body.html });
+        const published = await publishLivePage({ title: saved.entry.title, html: body.html }, { sourceHtml: body.html });
+        send(res, 200, JSON.stringify({ ok: true, page: saved.entry, livePage: published, activeId: saved.activeId, pages: saved.pages, deployed: saved.deployed }));
+        return;
+      } else {
+        send(res, 400, JSON.stringify({ ok: false, error: "Provide contentBase64 or html" }));
+        return;
+      }
+      const imported = await builderPagesStore.importArtifact({
+        title: body.title || path.basename(filename, path.extname(filename)),
+        format,
+        buffer,
+        originalExt: path.extname(filename)
+      });
+      if (format === "pdf") {
+        const info = await inspectPdfInfo(imported.filePath);
+        imported.entry.pageCount = info.pageCount || 1;
+      }
+      logSend({ kind: "builder-artifact-import", id: imported.entry.id, format, bytes: imported.entry.bytes });
+      send(res, 200, JSON.stringify({ ok: true, page: imported.entry, activeId: imported.activeId, pages: imported.pages, deployed: imported.deployed }));
+      return;
+    }
+
+    if (pathname === "/api/builder/artifact/render.png" && req.method === "GET") {
+      const id = url.searchParams.get("id") || "";
+      const pageNum = Math.max(1, Number(url.searchParams.get("page") || "1") || 1);
+      const w = Math.max(400, Math.min(2000, Number(url.searchParams.get("w") || "1400") || 1400));
+      const h = Math.max(400, Math.min(2400, Number(url.searchParams.get("h") || "1800") || 1800));
+      const loaded = id ? await builderPagesStore.readPage(id) : await builderPagesStore.getActiveEntry();
+      if (!loaded) {
+        send(res, 404, JSON.stringify({ ok: false, error: "No active Builder artifact" }));
+        return;
+      }
+      const fmt = loaded.entry.format;
+      let pngBuf = null;
+      if (fmt === "html") {
+        const html = loaded.html || await fs.readFile(loaded.filePath, "utf8");
+        const rendered = await livePagePngRenderer.render({
+          html: renderLivingDocument(html, "light"),
+          revision: `${loaded.entry.revision}:light`,
+          width: w,
+          height: h
+        });
+        pngBuf = rendered.buffer;
+      } else if (fmt === "pdf") {
+        const r = await renderPdfPageToPng(loaded.filePath, pageNum, w);
+        pngBuf = r.buffer;
+      } else if (fmt === "docx") {
+        const tmpDir = path.join(dataDir, "builder-pages", "converted");
+        await fs.mkdir(tmpDir, { recursive: true });
+        const pdfPath = await convertDocxToPdf(loaded.filePath, tmpDir);
+        const r = await renderPdfPageToPng(pdfPath, pageNum, w);
+        pngBuf = r.buffer;
+      } else if (fmt === "xlsx") {
+        const html = await renderSpreadsheetPreviewHtml(loaded.filePath, loaded.entry.title);
+        const rendered = await livePagePngRenderer.render({
+          html: renderLivingDocument(html, "light"),
+          revision: `${loaded.entry.revision}:xlsx`,
+          width: w,
+          height: h
+        });
+        pngBuf = rendered.buffer;
+      } else if (fmt === "image") {
+        pngBuf = await normalizeImageToPng(loaded.filePath);
+      }
+      if (!pngBuf) {
+        send(res, 404, JSON.stringify({ ok: false, error: "Unable to render artifact" }));
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "content-length": pngBuf.length,
+        "cache-control": "no-store"
+      });
+      res.end(pngBuf);
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/deploy" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const live = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
+      await builderPagesStore.syncFromLivePage({ title: live.page.title, html: live.html });
+      const resDep = await builderPagesStore.deployPage({
+        id: typeof body.id === "string" ? body.id : "",
+        html: live.html,
+        title: typeof body.title === "string" ? body.title : live.page.title,
+        slug: typeof body.slug === "string" ? body.slug : ""
+      });
+      const hostHeader = req.headers.host || `${host}:${port}`;
+      const deployUrl = `http://${hostHeader}${resDep.deployedArtifact.deployPath}`;
+      logSend({ kind: "builder-deploy", slug: resDep.deployedArtifact.slug, title: resDep.deployedArtifact.title });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        deployedArtifact: resDep.deployedArtifact,
+        deployUrl,
+        activeId: resDep.activeId,
+        pages: resDep.pages,
+        deployed: resDep.deployed
+      }));
+      return;
+    }
+
+    if (pathname === "/api/builder/deployed/unpublish" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const snap = await builderPagesStore.unpublishDeployed(body.slug);
+      logSend({ kind: "builder-unpublish", slug: body.slug });
+      send(res, 200, JSON.stringify({ ok: true, activeId: snap.activeId, pages: snap.pages, deployed: snap.deployed }));
+      return;
+    }
+
+    if (pathname === "/api/builder/deployed/fork" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const forked = await builderPagesStore.forkDeployedToBuild(body.slug);
+      const html = await fs.readFile(path.join(dataDir, "builder-pages", forked.entry.fileName), "utf8");
+      const published = await publishLivePage({ title: forked.entry.title, html }, { sourceHtml: html });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        page: forked.entry,
+        livePage: published,
+        activeId: forked.activeId,
+        pages: forked.pages,
+        deployed: forked.deployed
+      }));
+      return;
+    }
+
+    if (pathname === "/api/builder/pages/delete" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const snap = await builderPagesStore.deletePage(body.id);
+      logSend({ kind: "builder-page-delete", id: body.id });
+      send(res, 200, JSON.stringify({ ok: true, ...snap }));
+      return;
+    }
+
+    send(res, 404, JSON.stringify({ ok: false, error: "Unknown Builder Pages route" }));
+  } catch (error) {
+    send(res, Number(error.status) || 400, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
+async function handleNewspaperApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  const pathname = url.pathname;
+  try {
+    if (pathname === "/api/newspaper" && req.method === "GET") {
+      const snap = newspaperStore.snapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...snap }));
+      return;
+    }
+
+    if (pathname === "/api/newspaper/render.png" && req.method === "GET") {
+      const html = injectBlackletterMasthead(await newspaperStore.getCurrentHtml(), notebookRuntime.hermesHome || "");
+      const snap = newspaperStore.snapshot();
+      const w = Math.max(400, Math.min(2000, Number(url.searchParams.get("w") || "1400") || 1400));
+      const h = Math.max(400, Math.min(2400, Number(url.searchParams.get("h") || "1900") || 1900));
+      const rendered = await livePagePngRenderer.render({
+        html: renderLivingDocument(html, "light"),
+        revision: `news-bl:${snap.edition?.revision || "init"}`,
+        width: w,
+        height: h
+      });
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "content-length": rendered.buffer.length,
+        "cache-control": "no-store"
+      });
+      res.end(rendered.buffer);
+      return;
+    }
+
+    if (pathname === "/api/newspaper/refresh" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const refreshed = await newspaperStore.refreshEdition({ useLocalScript: body.useLocalScript !== false });
+      logSend({ kind: "newspaper-refresh", source: refreshed.edition.source, title: refreshed.edition.title });
+      send(res, 200, JSON.stringify({ ok: true, edition: refreshed.edition, topics: refreshed.topics, editions: refreshed.editions }));
+      return;
+    }
+
+    if (pathname === "/api/newspaper/morning-brief" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const todayStr = new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+      const [weather, deadlines] = await Promise.all([
+        fetchDaltonWeather().catch(() => []),
+        loadUpcomingDeadlines(notebookRuntime.hermesHome || "").catch(() => [])
+      ]);
+      // Distinct Executive Daily Agenda (focused checkable action sheet, separate from the Blackletter Newspaper!)
+      const snap = newspaperStore.snapshot();
+      const prompt = [
+        "[Kindle Scribe Executive Daily Agenda]",
+        `Date: ${todayStr}`,
+        deadlines.length ? `Upcoming deadlines: ${deadlines.map(d => `${d.what} (${d.days}d)`).join("; ")}` : "",
+        "Use your tools (calendar, recent email/tasks, firm status) to return a concise JSON object with today's action agenda:",
+        `{"summary":"1-2 sentence executive focus for today","priorities":["4-6 concrete action items for today"],"morning":["2-3 morning focus items"],"afternoon":["2-3 afternoon follow-up items"]}`,
+        "Return ONLY valid JSON."
+      ].filter(Boolean).join("\n");
+      let agendaData = null;
+      try {
+        const aiRes = await callActiveAgentPrompt({
+          req,
+          agentHost: body.agentHost,
+          promptText: prompt,
+          sessionKey: `daily-agenda-${new Date().toISOString().slice(0, 10)}`,
+          maxTokens: 1200
+        });
+        const raw = String(aiRes.text || "");
+        const m = raw.match(/\{[\s\S]*\}/);
+        if (m) agendaData = JSON.parse(m[0]);
+      } catch {
+        /* fallback cleanly to live weather + deadlines agenda */
+      }
+      const focusBlocks = [];
+      if (Array.isArray(agendaData?.morning) && agendaData.morning.length) {
+        focusBlocks.push({ label: "MORNING FOCUS (8:00 – 12:00)", items: agendaData.morning.slice(0, 5) });
+      } else {
+        focusBlocks.push({ label: "MORNING FOCUS (8:00 – 12:00)", lines: 4 });
+      }
+      if (Array.isArray(agendaData?.afternoon) && agendaData.afternoon.length) {
+        focusBlocks.push({ label: "AFTERNOON & FOLLOW-UPS (1:00 – 5:00)", items: agendaData.afternoon.slice(0, 5) });
+      } else {
+        focusBlocks.push({ label: "AFTERNOON & FOLLOW-UPS (1:00 – 5:00)", lines: 4 });
+      }
+      const agendaHtml = renderExecutiveDailyAgendaHtml({
+        dateLabel: todayStr,
+        weather,
+        deadlines,
+        priorities: Array.isArray(agendaData?.priorities) ? agendaData.priorities.slice(0, 6) : [],
+        focusBlocks,
+        briefSummary: String(agendaData?.summary || "").trim()
+      });
+      const saved = await newspaperStore.saveEditionHtml({
+        title: `Executive Daily Agenda (${new Date().toISOString().slice(0, 10)})`,
+        html: agendaHtml,
+        source: "executive-daily-agenda",
+        sessionId: snap.edition?.sessionId || `agenda-${new Date().toISOString().slice(0, 10)}`
+      });
+      logSend({ kind: "morning-brief-agenda", title: saved.edition.title });
+      send(res, 200, JSON.stringify({ ok: true, edition: saved.edition, topics: saved.topics, editions: saved.editions }));
+      return;
+    }
+
+    if (pathname === "/api/newspaper/topics" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const snap = await newspaperStore.setTopics(body.topics);
+      send(res, 200, JSON.stringify({ ok: true, ...snap }));
+      return;
+    }
+
+    if (pathname === "/api/newspaper/edit" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000_000) || "{}");
+      const currentHtml = await newspaperStore.getCurrentHtml();
+      const snap = newspaperStore.snapshot();
+      const userPrompt = String(body.prompt || "").trim() || "Read my pen markups on this newspaper edition and update the edition or add the requested deep-dive section.";
+      const fullPrompt = [
+        "[Kindle Scribe Curated Newspaper Editor]",
+        `Topics: ${snap.topics.join(", ")}`,
+        `User request: ${userPrompt}`,
+        "Current newspaper HTML (truncated):",
+        currentHtml.slice(0, 6500),
+        "Update this crisp high-contrast e-ink broadsheet HTML according to the user's request/markups. Return the complete updated standalone HTML inside a single ```html ... ``` code block, plus a 1-sentence summary."
+      ].join("\n\n");
+      const aiRes = await callActiveAgentPrompt({
+        req,
+        agentHost: body.agentHost,
+        promptText: fullPrompt,
+        imageDataUrl: typeof body.imageDataUrl === "string" ? body.imageDataUrl : "",
+        sessionKey: snap.edition?.sessionId || "newspaper-main",
+        maxTokens: 4096
+      });
+      const extracted = extractHtmlFromReply(aiRes.text || "");
+      let updated = snap;
+      let changed = false;
+      if (extracted.html) {
+        updated = await newspaperStore.saveEditionHtml({
+          title: snap.edition?.title || "The Morning Hermes",
+          html: extracted.html,
+          source: "hermes-ai",
+          sessionId: snap.edition?.sessionId || ""
+        });
+        changed = true;
+      }
+      send(res, 200, JSON.stringify({
+        ok: true,
+        changed,
+        reply: extracted.cleanReply || aiRes.text || "Updated edition.",
+        edition: updated.edition,
+        topics: updated.topics
+      }));
+      return;
+    }
+
+    send(res, 404, JSON.stringify({ ok: false, error: "Unknown Newspaper route" }));
+  } catch (error) {
+    send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
+async function handlePaperAttachmentsApi(req, res) {
+  const url = new URL(req.url, "http://127.0.0.1");
+  const pathname = url.pathname;
+  try {
+    if (pathname === "/api/paper/files" && req.method === "GET") {
+      const q = url.searchParams.get("q") || "";
+      const files = await paperAttachmentsStore.listHostFiles({ query: q, limit: 40 });
+      send(res, 200, JSON.stringify({ ok: true, files }));
+      return;
+    }
+    if (pathname === "/api/paper/attach" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 24_000_000) || "{}");
+      let attachment;
+      if (body.dataUrl) {
+        attachment = await paperAttachmentsStore.importFromDataUrl(body.dataUrl, { title: body.title || "Inline Image" });
+      } else if (body.url) {
+        attachment = await paperAttachmentsStore.importFromUrl(body.url, { title: body.title || "" });
+      } else {
+        attachment = await paperAttachmentsStore.importFromPath(body.path || body.filePath || "", {
+          enforceRoots: true,
+          title: body.title || ""
+        });
+      }
+      send(res, 200, JSON.stringify({ ok: true, attachment }));
+      return;
+    }
+    const paperRenderMatch = pathname.match(/^\/api\/paper\/attachment\/([^/]+)\/render$/);
+    if (paperRenderMatch && req.method === "GET") {
+      const attId = decodeURIComponent(paperRenderMatch[1]);
+      const pageNum = Math.max(1, Number(url.searchParams.get("page") || 1) || 1);
+      const width = Math.max(480, Math.min(1860, Number(url.searchParams.get("w") || 1400) || 1400));
+      const rendered = await paperAttachmentsStore.renderById(attId, pageNum, width);
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "cache-control": "no-store",
+        "x-paper-page": String(rendered.page),
+        "x-paper-page-count": String(rendered.pageCount)
+      });
+      res.end(rendered.buffer);
+      return;
+    }
+    send(res, 404, JSON.stringify({ ok: false, error: "Not found" }));
+  } catch (error) {
+    send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
+async function handleSheetsApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  const pathname = url.pathname;
+  try {
+    if (pathname === "/api/sheets" && req.method === "GET") {
+      const list = sheetsStore.listSnapshot();
+      const active = await sheetsStore.getWorkbook(url.searchParams.get("id") || "");
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: active }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/new" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const wb = await sheetsStore.createWorkbook({ title: body.title });
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: wb }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/cell" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 40_000) || "{}");
+      const wb = await sheetsStore.updateCell(body.id || "", {
+        cellRef: body.cellRef || body.cell,
+        raw: body.raw,
+        sheetIndex: Number(body.sheetIndex) || 0,
+        citation: body.citation
+      });
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: wb }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/files" && req.method === "GET") {
+      const q = url.searchParams.get("q") || "";
+      const files = await sheetsStore.listLocalExcelFiles({ query: q, limit: 40 });
+      send(res, 200, JSON.stringify({ ok: true, files }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/open-file" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const wb = await sheetsStore.openLocalExcelFile(body.path || body.filePath || "");
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: wb }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/select-sheet" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const wb = await sheetsStore.selectSheet(body.id || "", Number(body.sheetIndex) || 0);
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({ ok: true, ...list, workbook: wb }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/export" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const exported = await sheetsStore.exportXlsx(body.id || "", { saveNearSource: body.saveNearSource !== false });
+      send(res, 200, JSON.stringify({ ok: true, path: exported.path, title: exported.workbook.title }));
+      return;
+    }
+
+    if (pathname === "/api/sheets/ai" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000_000) || "{}");
+      const wb = await sheetsStore.getWorkbook(body.id || "");
+      const selectedCell = String(body.selectedCell || "A1").toUpperCase();
+      const summary = sheetsStore.toMarkdownSummary(wb, selectedCell);
+      const userPrompt = String(body.prompt || "").trim() || "Inspect my pen markups on this spreadsheet and apply the requested edits, formulas, or citations.";
+      const fullPrompt = [
+        "[Kindle Scribe Executive Sheets — Interactive Excel with Citations]",
+        summary,
+        `User request: ${userPrompt}`,
+        "Respond with a short plain-English summary AND a single ```json ... ``` block containing an array of cell updates in this exact format:",
+        '```json\n[{"cell":"C4","raw":"=SUM(C2:C3)","citation":{"source":"Source name & page","note":"Why this figure is cited","verifiedBy":"Hermes"}}]\n```',
+        "You may omit citation when not needed, or include title on the first item to rename the workbook."
+      ].join("\n\n");
+      const aiRes = await callActiveAgentPrompt({
+        req,
+        agentHost: body.agentHost,
+        promptText: fullPrompt,
+        imageDataUrl: typeof body.imageDataUrl === "string" ? body.imageDataUrl : "",
+        sessionKey: wb.sessionId || `sheet-${wb.id}`,
+        maxTokens: 2048
+      });
+      const rawText = String(aiRes.text || "");
+      const jsonMatch = rawText.match(/```json\s*\r?\n([\s\S]*?)```/i);
+      let updatedWb = wb;
+      let applied = 0;
+      if (jsonMatch && jsonMatch[1]) {
+        try {
+          const ops = JSON.parse(jsonMatch[1].trim());
+          const resOps = await sheetsStore.applyOperations(wb.id, Array.isArray(ops) ? ops : [ops]);
+          updatedWb = resOps.workbook;
+          applied = resOps.applied;
+        } catch {
+          /* keep reply even if JSON block had formatting issues */
+        }
+      }
+      const cleanReply = (jsonMatch ? rawText.replace(jsonMatch[0], "") : rawText).trim() || `Applied ${applied} spreadsheet updates.`;
+      const list = sheetsStore.listSnapshot();
+      send(res, 200, JSON.stringify({
+        ok: true,
+        applied,
+        reply: cleanReply,
+        ...list,
+        workbook: updatedWb
+      }));
+      return;
+    }
+
+    send(res, 404, JSON.stringify({ ok: false, error: "Unknown Sheets route" }));
+  } catch (error) {
+    send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
+async function handleArtStudioApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  const pathname = url.pathname;
+
+  if (pathname === "/api/art/state" && req.method === "GET") {
+    send(res, 200, JSON.stringify({ ok: true, ...artStudioStore.snapshot() }));
+    return;
+  }
+
+  if (pathname === "/api/art/image" && req.method === "GET") {
+    const id = url.searchParams.get("id") || "";
+    const image = await artStudioStore.readArtworkImage(id);
+    if (!image) {
+      send(res, 404, JSON.stringify({ ok: false, error: "No artwork available" }));
+      return;
+    }
+    const etag = `"${image.revision}"`;
+    if (req.headers["if-none-match"] === etag) {
+      res.writeHead(304, { etag, "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": image.contentType,
+      "content-length": image.buffer.length,
+      "cache-control": "no-store",
+      etag
+    });
+    res.end(image.buffer);
+    return;
+  }
+
+  if (pathname === "/api/art/new" && req.method === "POST") {
+    const state = await artStudioStore.resetCanvas();
+    logSend({ kind: "art-studio-new" });
+    send(res, 200, JSON.stringify({ ok: true, ...state }));
+    return;
+  }
+
+  if (pathname === "/api/art/select" && req.method === "POST") {
+    try {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const artwork = await artStudioStore.selectArtwork(body.id);
+      send(res, 200, JSON.stringify({ ok: true, artwork }));
+    } catch (error) {
+      send(res, Number(error.status) || 400, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  if (pathname === "/api/art/current" && req.method === "PUT") {
+    if (!localArtPublishOk(req)) {
+      send(res, 403, JSON.stringify({ ok: false, error: "Art Studio publishing is local-only" }));
+      return;
+    }
+    try {
+      const body = JSON.parse(await readBody(req, 28_000_000) || "{}");
+      const meta = { title: body.title, prompt: body.prompt, sessionId: body.sessionId };
+      const committed = typeof body.imageDataUrl === "string"
+        ? await artStudioStore.importArtworkDataUrl(body.imageDataUrl, meta)
+        : await artStudioStore.importArtworkFile(body.filePath, meta);
+      logSend({ kind: "art-studio-publish", id: committed.entry.id, title: committed.entry.title });
+      send(res, 200, JSON.stringify({ ok: true, artwork: committed.entry }));
+    } catch (error) {
+      send(res, Number(error.status) || 400, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  if (pathname === "/api/art/send" && req.method === "POST") {
+    try {
+      const body = JSON.parse(await readBody(req, 28_000_000) || "{}");
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      const hasSketch = typeof body.sketchDataUrl === "string" && body.sketchDataUrl.startsWith("data:image/");
+      const hasStrokes = typeof body.strokesDataUrl === "string" && body.strokesDataUrl.startsWith("data:image/");
+      if (!prompt && !hasSketch) {
+        send(res, 400, JSON.stringify({ ok: false, error: "Draw something on the canvas or enter a prompt first" }));
+        return;
+      }
+
+      const prevEntry = artStudioStore.currentEntry();
+      const prevArtPath = artStudioStore.currentFilePath();
+      const beforeRevision = prevEntry ? prevEntry.revision : "";
+      const mode = body.mode === "edit" || (body.mode !== "generate" && Boolean(prevEntry))
+        ? "edit"
+        : "generate";
+
+      let sketchFile = null;
+      let strokesFile = null;
+      if (hasSketch) sketchFile = await artStudioStore.saveInputImage(body.sketchDataUrl, mode === "edit" ? "edit-canvas" : "sketch");
+      if (hasStrokes) strokesFile = await artStudioStore.saveInputImage(body.strokesDataUrl, "strokes");
+
+      let session = body.sessionId ? sessions.find(s => s.id === body.sessionId) : null;
+      const isNewSession = !session;
+      if (!session) {
+        session = {
+          id: newSessionId(),
+          title: (prompt || (mode === "edit" ? "Art Studio Edit" : "Art Studio Sketch")).slice(0, 60),
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messages: []
+        };
+      }
+      if (!session.channelThreadId) session.channelThreadId = session.id;
+
+      const lines = [
+        "[Kindle Scribe Art Studio]",
+        `Mode: ${mode === "edit" ? "edit existing artwork using the user's pen markings and instructions" : "generate new artwork from the user's sketch/prompt"}.`
+      ];
+      if (prompt) lines.push(`User instruction: ${prompt}`);
+      if (sketchFile) {
+        lines.push(mode === "edit"
+          ? `Marked-up canvas image (artwork + pen edits): ${sketchFile.fullPath}`
+          : `User hand-drawn sketch image: ${sketchFile.fullPath}`);
+      }
+      if (strokesFile) lines.push(`Isolated pen strokes overlay: ${strokesFile.fullPath}`);
+      if (mode === "edit" && prevArtPath) lines.push(`Previous artwork before edits: ${prevArtPath}`);
+      lines.push(
+        sketchFile || strokesFile
+          ? "Inspect the sketch/markings image file(s) provided above, then use your image generation/editing tools (such as studio_picture, image_generate, or ComfyUI) to create the resulting high-contrast, e-ink-friendly artwork."
+          : "Generate the high-contrast, e-ink-friendly artwork directly using your image generation tools (such as studio_picture, image_generate, or ComfyUI). Do not call vision tools to re-inspect your own output; return it immediately.",
+        "Return the generated image file path as a MEDIA:<absolute_path> line in your reply (or publish it with art_studio_publish) so it displays directly on the Kindle Scribe Art Studio canvas.",
+        "[/Kindle Scribe Art Studio]"
+      );
+
+      const result = await callActiveAgentPrompt({
+        req,
+        agentHost: body.agentHost,
+        promptText: lines.join("\n"),
+        imageDataUrl: hasSketch ? body.sketchDataUrl : "",
+        sessionKey: `kindle-art-${session.id}`,
+        maxTokens: 2048
+      });
+
+      const { paths: mediaPaths, dataUrls: mediaDataUrls, urls: mediaUrls, cleanText } = extractMediaPaths(result.text || "");
+      let imageChanged = false;
+      let artwork = artStudioStore.currentEntry() ? artStudioStore.snapshot().artwork : null;
+
+      if (artwork && artwork.revision !== beforeRevision) {
+        imageChanged = true;
+      } else if (mediaDataUrls.length > 0) {
+        for (let i = mediaDataUrls.length - 1; i >= 0; i -= 1) {
+          try {
+            const committed = await artStudioStore.importArtworkDataUrl(mediaDataUrls[i], {
+              title: prompt || session.title,
+              prompt,
+              sessionId: session.id
+            });
+            artwork = committed.entry;
+            imageChanged = true;
+            break;
+          } catch {
+            /* try earlier data URL */
+          }
+        }
+      }
+      if (!imageChanged && mediaPaths.length > 0) {
+        for (let i = mediaPaths.length - 1; i >= 0; i -= 1) {
+          try {
+            const committed = await artStudioStore.importArtworkFile(mediaPaths[i], {
+              title: prompt || session.title,
+              prompt,
+              sessionId: session.id
+            });
+            artwork = committed.entry;
+            imageChanged = true;
+            break;
+          } catch {
+            /* try earlier MEDIA path if one was non-image or unreadable */
+          }
+        }
+      }
+      if (!imageChanged && mediaUrls.length > 0) {
+        for (let i = mediaUrls.length - 1; i >= 0; i -= 1) {
+          try {
+            const committed = await artStudioStore.importArtworkUrl(mediaUrls[i], {
+              title: prompt || session.title,
+              prompt,
+              sessionId: session.id
+            });
+            artwork = committed.entry;
+            imageChanged = true;
+            break;
+          } catch {
+            /* try earlier URL */
+          }
+        }
+      }
+
+      const replyText = cleanText || (imageChanged ? "Your artwork is ready on the canvas." : (result.text || "").slice(0, 800));
+      if (isNewSession) sessions.unshift(session);
+      const now = new Date().toISOString();
+      session.messages.push({
+        role: "user",
+        text: prompt || (mode === "edit" ? "[Art Studio pen edit]" : "[Art Studio sketch]"),
+        intent: mode === "edit" ? "art-edit" : "art-generate",
+        time: now
+      });
+      session.messages.push({ role: "assistant", text: replyText, time: now });
+      session.updatedAt = now;
+      await saveSessions();
+
+      logSend({ kind: "art-studio-send", mode, sessionId: session.id, imageChanged, mediaCount: mediaPaths.length });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        text: replyText,
+        sessionId: session.id,
+        title: session.title,
+        imageChanged,
+        artwork
+      }));
+    } catch (error) {
+      logSend({ kind: "art-studio-error", error: error.message });
+      send(res, Number(error.status) || 502, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  send(res, 404, JSON.stringify({ ok: false, error: "Unknown Art Studio route" }));
 }
 
 async function handleSessions(req, res) {
@@ -1533,9 +2850,38 @@ async function handleHttpRequest(req, res) {
   const requestPath = new URL(req.url, "http://diary.local").pathname;
   const protectedPath = requestPath.startsWith("/api/") || requestPath.startsWith("/img/");
   const localLivePublish = requestPath === "/api/live-page" && req.method === "PUT" && livePageWriteOk(req);
-  if (protectedPath && !requestAuth.protectedRequestOk(req) && !localLivePublish) {
+  const localArtPublish = requestPath === "/api/art/current" && req.method === "PUT" && localArtPublishOk(req);
+  if (protectedPath && !requestAuth.protectedRequestOk(req) && !localLivePublish && !localArtPublish) {
     logRateLimited(`auth-reject:${requestPath}`, { kind: "auth-reject", method: req.method, path: requestPath, ua: shortUserAgent(req) });
     send(res, 401, JSON.stringify({ ok: false, error: "unauthorized - use a configured diary credential" }));
+    return;
+  }
+  if (requestPath.startsWith("/deployed/")) {
+    await handleDeployedHtml(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/fleet/")) {
+    await handleFleetApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/newspaper")) {
+    await handleNewspaperApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/paper/")) {
+    await handlePaperAttachmentsApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/sheets")) {
+    await handleSheetsApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/art/")) {
+    await handleArtStudioApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/builder/")) {
+    await handleBuilderPagesApi(req, res);
     return;
   }
   if (requestPath === "/api/config") {
@@ -1562,7 +2908,7 @@ async function handleHttpRequest(req, res) {
     await handleLivePageJourneyApi(req, res);
     return;
   }
-  if (requestPath === "/api/live-page" || requestPath === "/api/live-page/content" || requestPath === "/api/live-page/template") {
+  if (requestPath === "/api/live-page" || requestPath === "/api/live-page/content" || requestPath === "/api/live-page/source" || requestPath === "/api/live-page/template" || requestPath === "/api/live-page/render.png") {
     await handleLivePageApi(req, res);
     return;
   }
@@ -1661,6 +3007,12 @@ const server = http.createServer((req, res) => {
 });
 
 hermesToken = await loadHermesToken();
+fleetRegistry = createFleetHostRegistry({
+  hermesHome: notebookRuntime.hermesHome || "",
+  localEndpoint: hermesEndpoint,
+  localToken: hermesToken,
+  localModel: defaultTextModel
+});
 await loadSessions();
 await migrateInlineImages();
 await livePageStore.init();
@@ -1675,6 +3027,11 @@ await liveJourneyStore.recordStrokes(liveInkStore.snapshot().strokes, livePageSt
   await liveJourneyStore.recordStrokes(startupRollover.clearedStrokes, livePageStore.metadata().revision);
 }
 await liveJourneyStore.verifyContents();
+await artStudioStore.init();
+await builderPagesStore.init();
+await builderPagesStore.syncFromLivePage({ title: livePageStore.metadata().title, html: livePageStore.document() });
+await newspaperStore.init();
+await sheetsStore.init();
 liveWriteToken = await loadLiveWriteToken();
 
 server.listen(port, host, () => {
