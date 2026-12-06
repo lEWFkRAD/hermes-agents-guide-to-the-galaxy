@@ -4,12 +4,317 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct MangaSeriesSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, rename = "chapterCount")]
+    pub chapter_count: usize,
+    #[serde(default, rename = "readCount")]
+    pub read_count: usize,
+    #[serde(default, rename = "hasCover")]
+    pub has_cover: bool,
+    #[serde(default, rename = "lastChapterId")]
+    pub last_chapter_id: String,
+    #[serde(default, rename = "lastChapterLabel")]
+    pub last_chapter_label: String,
+    #[serde(default, rename = "lastPage")]
+    pub last_page: usize,
+    #[serde(default)]
+    pub started: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct MangaChapterSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, rename = "seriesId")]
+    pub series_id: String,
+    #[serde(default)]
+    pub num: f64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, rename = "pageCount")]
+    pub page_count: usize,
+    #[serde(default, rename = "lastPage")]
+    pub last_page: usize,
+    #[serde(default)]
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct MangaSeriesDetail {
+    #[serde(default)]
+    pub series: MangaSeriesSummary,
+    #[serde(default)]
+    pub page: usize,
+    #[serde(default, rename = "totalPages")]
+    pub total_pages: usize,
+    #[serde(default)]
+    pub chapters: Vec<MangaChapterSummary>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct MangaPageResponse {
+    pub bytes: Vec<u8>,
+    pub page: usize,
+    pub page_count: usize,
+    pub series_id: String,
+    pub series_title: String,
+    pub chapter_label: String,
+    pub prev_chapter_id: String,
+    pub next_chapter_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct ReaderFileEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub size: usize,
+    #[serde(default, rename = "lastPage")]
+    pub last_page: usize,
+    #[serde(default, rename = "pageCount")]
+    pub page_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct ReaderDoc {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default, rename = "pageCount")]
+    pub page_count: usize,
+    #[serde(default, rename = "lastPage")]
+    pub last_page: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct FleetOpsGpu {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "utilPct")]
+    pub util_pct: u32,
+    #[serde(default, rename = "memUsedMb")]
+    pub mem_used_mb: u32,
+    #[serde(default, rename = "memTotalMb")]
+    pub mem_total_mb: u32,
+    #[serde(default, rename = "tempC")]
+    pub temp_c: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct FleetOpsDisk {
+    #[serde(default, rename = "totalGb")]
+    pub total_gb: f32,
+    #[serde(default, rename = "usedGb")]
+    pub used_gb: f32,
+    #[serde(default, rename = "availGb")]
+    pub avail_gb: f32,
+    #[serde(default, rename = "usedPct")]
+    pub used_pct: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FleetOpsVitals {
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default, rename = "cpuCount")]
+    pub cpu_count: u32,
+    #[serde(default)]
+    pub load1: f32,
+    #[serde(default)]
+    pub load5: f32,
+    #[serde(default, rename = "memUsedGb")]
+    pub mem_used_gb: f32,
+    #[serde(default, rename = "memTotalGb")]
+    pub mem_total_gb: f32,
+    #[serde(default, rename = "memPct")]
+    pub mem_pct: u32,
+    #[serde(default, rename = "uptimeSec")]
+    pub uptime_sec: u64,
+    #[serde(default)]
+    pub disk: Option<FleetOpsDisk>,
+    #[serde(default)]
+    pub gpus: Vec<FleetOpsGpu>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct FleetOpsHost {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub machine: String,
+    #[serde(default, rename = "isLocal")]
+    pub is_local: bool,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, rename = "latencyMs")]
+    pub latency_ms: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct FleetOpsSession {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, rename = "messageCount")]
+    pub message_count: usize,
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct FleetOpsSnapshot {
+    #[serde(default, rename = "localId")]
+    pub local_id: String,
+    #[serde(default, rename = "bridgeUptimeSec")]
+    pub bridge_uptime_sec: u64,
+    #[serde(default, rename = "sessionCount")]
+    pub session_count: usize,
+    #[serde(default, rename = "onlineCount")]
+    pub online_count: usize,
+    #[serde(default, rename = "totalCount")]
+    pub total_count: usize,
+    #[serde(default)]
+    pub vitals: FleetOpsVitals,
+    #[serde(default)]
+    pub hosts: Vec<FleetOpsHost>,
+    #[serde(default, rename = "recentSessions")]
+    pub recent_sessions: Vec<FleetOpsSession>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FleetDispatchResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default, rename = "latencyMs")]
+    pub latency_ms: u32,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LivePageOrigin {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, rename = "sessionId")]
+    pub session_id: String,
+    #[serde(default, rename = "sessionTitle")]
+    pub session_title: String,
+}
+
+impl LivePageOrigin {
+    pub fn is_present(&self) -> bool {
+        !self.source.trim().is_empty() || !self.session_id.trim().is_empty()
+    }
+
+    pub fn display_source(&self) -> String {
+        let s = self.source.trim();
+        if s.is_empty() {
+            return "Chat".to_string();
+        }
+        match s.to_ascii_lowercase().as_str() {
+            "modesty" => "Modesty".to_string(),
+            "hermes" => "Hermes".to_string(),
+            "onyx" => "Onyx".to_string(),
+            "shatner" => "Shatner".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => "Chat".to_string(),
+                }
+            }
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let src = self.display_source();
+        let title = self.session_title.trim();
+        if !title.is_empty() {
+            let clipped: String = title.chars().take(28).collect();
+            if title.chars().count() > 28 {
+                format!("{src} · {clipped}…")
+            } else {
+                format!("{src} · {clipped}")
+            }
+        } else if !self.session_id.trim().is_empty() {
+            let short: String = self.session_id.trim().chars().take(8).collect();
+            format!("{src} ({short})")
+        } else {
+            src
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct LivePageMeta {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub revision: String,
+    #[serde(default)]
+    pub origin: Option<LivePageOrigin>,
+    #[allow(dead_code)]
+    #[serde(default, rename = "sourceUrl")]
+    pub source_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopHostMeta {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default, rename = "isLocal")]
+    pub is_local: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +430,28 @@ pub struct NewspaperStateResp {
     #[serde(default)]
     pub topics: Vec<String>,
     pub edition: Option<NewspaperEdition>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct XFeedPost {
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub time: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct XFeedResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub posts: Vec<XFeedPost>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub auth: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -277,6 +604,8 @@ pub struct SendReply {
     pub page_changed: bool,
     #[serde(default)]
     pub attachments: Vec<PaperAttachmentMeta>,
+    #[serde(default, rename = "routedOrigin")]
+    pub routed_origin: Option<LivePageOrigin>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -442,6 +771,99 @@ impl BridgeClient {
             return Err(format!("HTML render HTTP {}", resp.status));
         }
         Ok(resp.body)
+    }
+
+    pub fn publish_live_page_url(
+        &mut self,
+        cfg: &ShellConfig,
+        url: &str,
+        mode: &str,
+    ) -> Result<LivePageMeta, String> {
+        let body = json!({
+            "url": url,
+            "mode": mode,
+        });
+        let val = self.call_json(cfg, "POST", "/api/live-page/url", Some(&body), 45)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("Web page capture failed")
+                .to_string());
+        }
+        serde_json::from_value(val.get("page").cloned().unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    pub fn desktop_hosts(&mut self, cfg: &ShellConfig) -> Result<Vec<DesktopHostMeta>, String> {
+        let val = self.call_json(cfg, "GET", "/api/desktop/hosts", None, 8)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("Desktop hosts unavailable")
+                .to_string());
+        }
+        serde_json::from_value(val.get("hosts").cloned().unwrap_or_else(|| json!([])))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn desktop_frame(
+        &mut self,
+        cfg: &ShellConfig,
+        host: &str,
+        w: i32,
+        h: i32,
+    ) -> Result<Vec<u8>, String> {
+        let base = self.resolve_base(cfg)?;
+        let encoded_host = url_encode_simple(host);
+        let url = format!("{base}/api/desktop/frame?host={encoded_host}&w={w}&h={h}");
+        let hdrs = [
+            ("accept", "image/png"),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
+        ];
+        let resp = http::request("GET", &url, &hdrs, None, 20)?;
+        if resp.status != 200 || resp.body.is_empty() {
+            let msg = String::from_utf8_lossy(&resp.body);
+            return Err(format!("Desktop HTTP {}: {}", resp.status, msg.chars().take(120).collect::<String>()));
+        }
+        Ok(resp.body)
+    }
+
+    pub fn desktop_input(
+        &mut self,
+        cfg: &ShellConfig,
+        host: &str,
+        action: &str,
+        x: Option<f32>,
+        y: Option<f32>,
+        text: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<(), String> {
+        let mut body = json!({
+            "host": host,
+            "action": action,
+        });
+        if let Some(nx) = x {
+            body["x"] = json!(nx);
+        }
+        if let Some(ny) = y {
+            body["y"] = json!(ny);
+        }
+        if let Some(t) = text {
+            body["text"] = json!(t);
+        }
+        if let Some(k) = key {
+            body["key"] = json!(k);
+        }
+        let val = self.call_json(cfg, "POST", "/api/desktop/input", Some(&body), 15)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("Desktop input failed")
+                .to_string());
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -620,6 +1042,15 @@ impl BridgeClient {
         let val = self.call_json(cfg, "POST", "/api/newspaper/topics", Some(&json!({ "topics": topics })), 10)?;
         serde_json::from_value(val).map_err(|e| e.to_string())
     }
+    pub fn xfeed_state(&mut self, cfg: &ShellConfig) -> Result<XFeedResp, String> {
+        let val = self.call_json(cfg, "GET", "/api/xfeed", None, 10)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn xfeed_refresh(&mut self, cfg: &ShellConfig) -> Result<XFeedResp, String> {
+        let val = self.call_json(cfg, "POST", "/api/xfeed/refresh", Some(&json!({})), 15)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
 
     pub fn newspaper_edit(
         &mut self,
@@ -790,14 +1221,33 @@ impl BridgeClient {
         intent: Option<&str>,
         live_rev: &str,
     ) -> Result<SendReply, String> {
+        self.send_note_with_origin(cfg, session_id, text, png_bytes, intent, live_rev, None)
+    }
+
+    pub fn send_note_with_origin(
+        &mut self,
+        cfg: &ShellConfig,
+        session_id: &str,
+        text: Option<&str>,
+        png_bytes: Option<&[u8]>,
+        intent: Option<&str>,
+        live_rev: &str,
+        origin: Option<&LivePageOrigin>,
+    ) -> Result<SendReply, String> {
+        let is_live = matches!(intent, Some("build") | Some("redline") | Some("page-reply"))
+            || origin.is_some_and(LivePageOrigin::is_present);
         let mut body = json!({
-            "source": if matches!(intent, Some("build") | Some("redline")) { "live-page" } else { "paper" }
+            "source": if is_live { "live-page" } else { "paper" }
         });
         if !session_id.is_empty() {
             body["sessionId"] = json!(session_id);
         }
         if !live_rev.is_empty() {
             body["livePageRevision"] = json!(live_rev);
+        }
+        if let Some(orig) = origin.filter(|o| o.is_present()) {
+            body["usePageOrigin"] = json!(true);
+            body["origin"] = json!(orig);
         }
         if let Some(t) = text {
             if !t.trim().is_empty() {
@@ -902,6 +1352,276 @@ impl BridgeClient {
         }
         Ok(resp)
     }
+
+    // ---- Reader (PDF / EPUB / MD / arXiv + Margin AI) ---------------------
+
+    pub fn reader_list_files(&mut self, cfg: &ShellConfig, query: &str) -> Result<Vec<ReaderFileEntry>, String> {
+        let path = if query.trim().is_empty() {
+            "/api/reader/files".to_string()
+        } else {
+            format!("/api/reader/files?q={}", url_encode_simple(query.trim()))
+        };
+        let val = self.call_json(cfg, "GET", &path, None, 15)?;
+        let list = val.get("files").cloned().unwrap_or_else(|| json!([]));
+        serde_json::from_value(list).map_err(|e| e.to_string())
+    }
+
+    pub fn reader_open(&mut self, cfg: &ShellConfig, file_path: &str) -> Result<ReaderDoc, String> {
+        let val = self.call_json(cfg, "POST", "/api/reader/open", Some(&json!({ "path": file_path })), 30)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Open failed").to_string());
+        }
+        serde_json::from_value(val.get("doc").cloned().unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    pub fn reader_arxiv(&mut self, cfg: &ShellConfig, id_or_url: &str) -> Result<ReaderDoc, String> {
+        let val = self.call_json(cfg, "POST", "/api/reader/arxiv", Some(&json!({ "id": id_or_url })), 45)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("arXiv fetch failed").to_string());
+        }
+        serde_json::from_value(val.get("doc").cloned().unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    pub fn reader_render_page(&mut self, cfg: &ShellConfig, doc_id: &str, page: usize, width: i32) -> Result<Vec<u8>, String> {
+        let base = self.resolve_base(cfg)?;
+        let url = format!(
+            "{base}/api/reader/doc/{}/render?page={}&w={}",
+            url_encode_simple(doc_id),
+            page.max(1),
+            width.clamp(600, 1860)
+        );
+        let hdrs = [
+            ("accept", "image/png"),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
+        ];
+        let resp = http::request("GET", &url, &hdrs, None, 40)?;
+        if resp.status != 200 || resp.body.is_empty() {
+            return Err(format!("Reader page render HTTP {}", resp.status));
+        }
+        Ok(resp.body)
+    }
+
+    pub fn reader_ask(
+        &mut self,
+        cfg: &ShellConfig,
+        doc_id: &str,
+        title: &str,
+        page: usize,
+        prompt: &str,
+        png_bytes: Option<&[u8]>,
+    ) -> Result<String, String> {
+        let mut body = json!({
+            "docId": doc_id,
+            "title": title,
+            "page": page,
+            "prompt": prompt
+        });
+        if let Some(bytes) = png_bytes {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            body["imageDataUrl"] = json!(format!("data:image/png;base64,{b64}"));
+        }
+        let val = self.call_json(cfg, "POST", "/api/reader/ask", Some(&body), 180)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Margin AI failed").to_string());
+        }
+        Ok(val.get("reply").and_then(|v| v.as_str()).unwrap_or("").to_string())
+    }
+
+    // ---- Fleet Ops Mission Control ----------------------------------------
+
+    pub fn fleet_ops_snapshot(&mut self, cfg: &ShellConfig) -> Result<FleetOpsSnapshot, String> {
+        let val = self.call_json(cfg, "GET", "/api/fleet/ops", None, 15)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Fleet Ops failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn fleet_ops_dispatch(
+        &mut self,
+        cfg: &ShellConfig,
+        target_host: &str,
+        prompt: &str,
+    ) -> Result<FleetDispatchResp, String> {
+        let body = json!({
+            "agentHost": target_host,
+            "prompt": prompt
+        });
+        let val = self.call_json(cfg, "POST", "/api/fleet/ops/dispatch", Some(&body), 180)?;
+        let resp: FleetDispatchResp = serde_json::from_value(val).map_err(|e| e.to_string())?;
+        if !resp.ok {
+            return Err(if resp.error.is_empty() { "Dispatch failed".to_string() } else { resp.error });
+        }
+        Ok(resp)
+    }
+
+    // ---- Games AI Generator (Connections & Mini Crossword) ----------------
+
+    pub fn games_generate_connections(
+        &mut self,
+        cfg: &ShellConfig,
+        theme: &str,
+    ) -> Result<crate::games::ConnectionsPuzzle, String> {
+        let val = self.call_json(
+            cfg,
+            "POST",
+            "/api/games/generate",
+            Some(&json!({ "kind": "connections", "theme": theme })),
+            120,
+        )?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Generate failed").to_string());
+        }
+        serde_json::from_value(val.get("puzzle").cloned().unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    pub fn games_generate_crossword(
+        &mut self,
+        cfg: &ShellConfig,
+        theme: &str,
+    ) -> Result<crate::games::CrosswordPuzzle, String> {
+        let val = self.call_json(
+            cfg,
+            "POST",
+            "/api/games/generate",
+            Some(&json!({ "kind": "crossword", "theme": theme })),
+            120,
+        )?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Generate failed").to_string());
+        }
+        serde_json::from_value(val.get("puzzle").cloned().unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    // ---- Manga Reader (Series-Sorted Library, Covers & Full-Bleed Pages) --
+
+    pub fn manga_list_series(
+        &mut self,
+        cfg: &ShellConfig,
+        query: &str,
+        sort: &str,
+    ) -> Result<Vec<MangaSeriesSummary>, String> {
+        let mut path = format!("/api/manga/series?sort={}", url_encode_simple(sort));
+        if !query.trim().is_empty() {
+            path.push_str(&format!("&q={}", url_encode_simple(query.trim())));
+        }
+        let val = self.call_json(cfg, "GET", &path, None, 20)?;
+        let list = val.get("series").cloned().unwrap_or_else(|| json!([]));
+        serde_json::from_value(list).map_err(|e| e.to_string())
+    }
+
+    pub fn manga_series_detail(
+        &mut self,
+        cfg: &ShellConfig,
+        series_id: &str,
+        page: usize,
+        limit: usize,
+    ) -> Result<MangaSeriesDetail, String> {
+        let path = format!(
+            "/api/manga/series/{}/chapters?page={}&limit={}",
+            url_encode_simple(series_id),
+            page.max(1),
+            limit.clamp(6, 60)
+        );
+        let val = self.call_json(cfg, "GET", &path, None, 20)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Series load failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn manga_jump_chapter(
+        &mut self,
+        cfg: &ShellConfig,
+        series_id: &str,
+        ch_query: &str,
+    ) -> Result<MangaChapterSummary, String> {
+        let path = format!(
+            "/api/manga/series/{}/jump?ch={}",
+            url_encode_simple(series_id),
+            url_encode_simple(ch_query.trim())
+        );
+        let val = self.call_json(cfg, "GET", &path, None, 15)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Jump failed").to_string());
+        }
+        serde_json::from_value(val.get("chapter").cloned().unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    pub fn manga_fetch_cover(&mut self, cfg: &ShellConfig, series_id: &str, width: i32) -> Result<Vec<u8>, String> {
+        let base = self.resolve_base(cfg)?;
+        let url = format!(
+            "{base}/api/manga/series/{}/cover?w={}",
+            url_encode_simple(series_id),
+            width.clamp(180, 600)
+        );
+        let hdrs = [
+            ("accept", "image/png"),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
+        ];
+        let resp = http::request("GET", &url, &hdrs, None, 25)?;
+        if resp.status != 200 || resp.body.is_empty() {
+            return Err(format!("Cover HTTP {}", resp.status));
+        }
+        Ok(resp.body)
+    }
+
+    pub fn manga_fetch_page(
+        &mut self,
+        cfg: &ShellConfig,
+        chapter_id: &str,
+        page: usize,
+        w: i32,
+        h: i32,
+    ) -> Result<MangaPageResponse, String> {
+        let base = self.resolve_base(cfg)?;
+        let url = format!(
+            "{base}/api/manga/chapter/{}/page/{}?w={}&h={}",
+            url_encode_simple(chapter_id),
+            page.max(1),
+            w.clamp(600, 1860),
+            h.clamp(800, 2480)
+        );
+        let hdrs = [
+            ("accept", "image/png"),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
+        ];
+        let resp = http::request("GET", &url, &hdrs, None, 35)?;
+        if resp.status != 200 || resp.body.is_empty() {
+            return Err(format!("Manga page HTTP {}", resp.status));
+        }
+        let get_h = |k: &str| resp.headers.get(k).cloned().unwrap_or_default();
+        Ok(MangaPageResponse {
+            bytes: resp.body,
+            page: get_h("x-manga-page").parse::<usize>().unwrap_or(page.max(1)),
+            page_count: get_h("x-manga-page-count").parse::<usize>().unwrap_or(1),
+            series_id: get_h("x-manga-series-id"),
+            series_title: url_decode_simple(&get_h("x-manga-series-title")),
+            chapter_label: url_decode_simple(&get_h("x-manga-chapter-label")),
+            prev_chapter_id: get_h("x-manga-prev-chapter"),
+            next_chapter_id: get_h("x-manga-next-chapter"),
+        })
+    }
+}
+
+fn url_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 fn url_encode_simple(s: &str) -> String {

@@ -74,7 +74,7 @@ def _request(path: str, *, method: str = "GET", body: dict[str, Any] | None = No
     if body is not None:
         payload = json.dumps(body).encode("utf-8")
         headers["content-type"] = "application/json; charset=utf-8"
-    if method == "PUT":
+    if method == "PUT" or path == "/api/live-page/url":
         token = os.environ.get("DIARY_LIVE_WRITE_TOKEN", "").strip()
         if not token:
             token = TOKEN_FILE.read_text(encoding="utf-8").strip()
@@ -92,14 +92,36 @@ def _request(path: str, *, method: str = "GET", body: dict[str, Any] | None = No
         raise RuntimeError(f"Live Page returned HTTP {error.code}: {message}") from error
 
 
-def _publish(html: str) -> dict[str, Any]:
+def _publish(
+    html: str,
+    *,
+    source: str = "",
+    session_id: str = "",
+    session_title: str = "",
+    preserve_origin: bool = False,
+) -> dict[str, Any]:
     if not isinstance(html, str) or not html.strip():
         raise ValueError("html must be a non-empty string")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     temp = SOURCE_FILE.with_suffix(".html.tmp")
     temp.write_text(html, encoding="utf-8")
+    body: dict[str, Any] = {"html": html}
+    src = (source or os.environ.get("LIVE_PAGE_SOURCE") or "").strip()
+    sid = (session_id or os.environ.get("HERMES_SESSION_ID") or os.environ.get("LIVE_PAGE_SESSION_ID") or "").strip()
+    stitle = (session_title or os.environ.get("LIVE_PAGE_SESSION_TITLE") or "").strip()
+    if src or sid:
+        origin: dict[str, str] = {}
+        if src:
+            origin["source"] = src
+        if sid:
+            origin["sessionId"] = sid
+        if stitle:
+            origin["sessionTitle"] = stitle
+        body["origin"] = origin
+    elif preserve_origin:
+        body["preserveOrigin"] = True
     try:
-        result = _request("/api/live-page", method="PUT", body={"html": html})
+        result = _request("/api/live-page", method="PUT", body=body)
         os.replace(temp, SOURCE_FILE)
     finally:
         if temp.exists():
@@ -110,6 +132,7 @@ def _publish(html: str) -> dict[str, Any]:
         "title": page["title"],
         "revision": page["revision"],
         "updated_at": page["updatedAt"],
+        "origin": page.get("origin"),
         "message": "The living HTML page was published and will appear on the Kindle automatically.",
     }
 
@@ -123,22 +146,37 @@ def live_page_read() -> dict[str, Any]:
 
 
 @mcp.tool()
-def live_page_publish(html: str) -> dict[str, Any]:
+def live_page_publish(
+    html: str,
+    source: str = "",
+    session_id: str = "",
+    session_title: str = "",
+) -> dict[str, Any]:
     """Publish a complete self-contained HTML/CSS document to the Kindle Live Page.
 
     Use this when creating the page or substantially changing its structure. Scripts,
     forms, embedded frames, event handlers, and external network URLs are stripped by
     the server. The editable source is retained so later turns can evolve the same page.
+    Optional `source` (e.g. 'hermes', 'modesty'), `session_id`, and `session_title`
+    tag the page so Kindle send-backs route straight back to this chat session.
     """
-    return _publish(html)
+    return _publish(html, source=source, session_id=session_id, session_title=session_title)
 
 
 @mcp.tool()
-def live_page_patch(find: str, replace: str, count: int = 1) -> dict[str, Any]:
+def live_page_patch(
+    find: str,
+    replace: str,
+    count: int = 1,
+    source: str = "",
+    session_id: str = "",
+    session_title: str = "",
+) -> dict[str, Any]:
     """Evolve the existing Live Page by replacing exact source text and republishing.
 
     Read the source first. Use a specific `find` string. With the default count of 1,
     the string must occur exactly once so an ambiguous edit cannot damage the page.
+    Preserves the existing page origin unless a new `source`/`session_id` is provided.
     """
     if not SOURCE_FILE.exists():
         raise FileNotFoundError("No editable Live Page source exists; use live_page_publish first")
@@ -154,7 +192,57 @@ def live_page_patch(find: str, replace: str, count: int = 1) -> dict[str, Any]:
         raise ValueError(f"find text occurs {occurrences} times, fewer than requested count {count}")
     if count == 1 and occurrences != 1:
         raise ValueError(f"find text occurs {occurrences} times; make it more specific")
-    return _publish(html.replace(find, replace, count))
+    return _publish(
+        html.replace(find, replace, count),
+        source=source,
+        session_id=session_id,
+        session_title=session_title,
+        preserve_origin=True,
+    )
+
+
+@mcp.tool()
+def live_page_publish_url(
+    url: str,
+    title: str = "",
+    mode: str = "snapshot",
+    source: str = "",
+    session_id: str = "",
+    session_title: str = "",
+) -> dict[str, Any]:
+    """Capture a live web page URL (http/https) and publish it to the Kindle Live Page.
+
+    Use mode='snapshot' (default) for a full rendered e-ink screenshot of the webpage,
+    or mode='reader' for clean article typography. Optional origin fields tag the page
+    so Kindle stylus markups route straight back to this chat session.
+    """
+    clean_url = (url or "").strip()
+    if not clean_url:
+        raise ValueError("url must be a non-empty http/https URL")
+    body: dict[str, Any] = {"url": clean_url, "title": title, "mode": mode or "snapshot"}
+    src = (source or os.environ.get("LIVE_PAGE_SOURCE") or "").strip()
+    sid = (session_id or os.environ.get("HERMES_SESSION_ID") or os.environ.get("LIVE_PAGE_SESSION_ID") or "").strip()
+    stitle = (session_title or os.environ.get("LIVE_PAGE_SESSION_TITLE") or "").strip()
+    if src or sid:
+        origin: dict[str, str] = {}
+        if src:
+            origin["source"] = src
+        if sid:
+            origin["sessionId"] = sid
+        if stitle:
+            origin["sessionTitle"] = stitle
+        body["origin"] = origin
+    result = _request("/api/live-page/url", method="POST", body=body)
+    page = result.get("page", {})
+    return {
+        "ok": True,
+        "title": page.get("title"),
+        "revision": page.get("revision"),
+        "url": page.get("sourceUrl") or clean_url,
+        "mode": result.get("mode"),
+        "origin": page.get("origin"),
+        "message": "The web page was captured and published to the Kindle Live Page.",
+    }
 
 
 @mcp.tool()

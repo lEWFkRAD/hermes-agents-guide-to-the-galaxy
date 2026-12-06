@@ -1,8 +1,10 @@
 use crate::bridge::{
-    ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, ExcelFileEntry, FleetHostMeta,
-    NewspaperEdition, PaperAttachmentMeta, PaperHostFile, SendReply, SessionSummary, Workbook,
-    WorkbookSummary,
+    ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, DesktopHostMeta,
+    ExcelFileEntry, FleetHostMeta, FleetOpsSnapshot, LivePageOrigin, MangaChapterSummary,
+    MangaSeriesSummary, NewspaperEdition, PaperAttachmentMeta, PaperHostFile, ReaderDoc,
+    ReaderFileEntry, SendReply, SessionSummary, Workbook, WorkbookSummary,
 };
+use crate::games::{GameCommand, GamesState};
 use crate::config::{
     adjust_frontlight, frontlight_percent, read_battery_percent, read_clock_hhmm, read_frontlight,
     read_wifi_radio, set_wifi_radio, write_frontlight, ShellConfig,
@@ -21,12 +23,18 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 const NOUS_SLEEP_SEAL_PNG: &[u8] = include_bytes!("../assets/nous-sleep-seal.png");
+const HOME_ART_PNG: &[u8] = include_bytes!("../assets/home-art.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Home,
     Paper,
     PaperFiles,
+    Reader,
+    ReaderFiles,
+    MangaSeries,
+    MangaChapters,
+    MangaPage,
     Newspaper,
     Builder,
     BuilderPages,
@@ -34,13 +42,80 @@ pub enum Screen {
     Sheets,
     SheetFiles,
     Art,
+    FleetOps,
+    GamesHub,
+    GamePlay,
     ChatList,
     ChatView,
     Reply,
     Gallery,
+    XFeed,
+    RemoteDesktop,
     Outbox,
     Settings,
     PinLock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopClickMode {
+    Click,
+    RightClick,
+    DoubleClick,
+}
+
+impl DesktopClickMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            DesktopClickMode::Click => "Click",
+            DesktopClickMode::RightClick => "R-Click",
+            DesktopClickMode::DoubleClick => "2xClick",
+        }
+    }
+
+    pub fn api_action(self) -> &'static str {
+        match self {
+            DesktopClickMode::Click => "click",
+            DesktopClickMode::RightClick => "right_click",
+            DesktopClickMode::DoubleClick => "double_click",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DesktopClickMode::Click => DesktopClickMode::RightClick,
+            DesktopClickMode::RightClick => DesktopClickMode::DoubleClick,
+            DesktopClickMode::DoubleClick => DesktopClickMode::Click,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopRotation {
+    Portrait,
+    LandscapeCw,
+    LandscapeCcw,
+}
+
+impl DesktopRotation {
+    pub fn label(self) -> &'static str {
+        match self {
+            DesktopRotation::Portrait => "Rot 0°",
+            DesktopRotation::LandscapeCw => "Rot 90°",
+            DesktopRotation::LandscapeCcw => "Rot 270°",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DesktopRotation::Portrait => DesktopRotation::LandscapeCw,
+            DesktopRotation::LandscapeCw => DesktopRotation::LandscapeCcw,
+            DesktopRotation::LandscapeCcw => DesktopRotation::Portrait,
+        }
+    }
+
+    pub fn is_landscape(self) -> bool {
+        !matches!(self, DesktopRotation::Portrait)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +138,39 @@ pub struct BrushSpec {
     pub label: &'static str,
     pub base_size: i32,
     pub color: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedPost {
+    pub handle: String,
+    pub text: String,
+}
+
+fn parse_feed(raw: &str) -> Vec<FeedPost> {
+    let mut posts = Vec::new();
+    for chunk in raw.split("---") {
+        let chunk = chunk.trim();
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut lines = chunk.lines();
+        let first = lines.next().unwrap_or("").trim().to_string();
+        let rest = lines.collect::<Vec<_>>().join("
+").trim().to_string();
+        if first.is_empty() && rest.is_empty() {
+            continue;
+        }
+        if first.starts_with('@') {
+            posts.push(FeedPost { handle: first, text: rest });
+        } else if rest.is_empty() {
+            posts.push(FeedPost { handle: "@x.com".to_string(), text: first });
+        } else {
+            posts.push(FeedPost { handle: "@x.com".to_string(), text: format!("{first}
+{rest}") });
+        }
+    }
+
+    posts
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -157,6 +265,15 @@ pub enum KeyboardTarget {
     SheetNewTitle,
     SheetFileSearch,
     ArtPrompt,
+    ReaderSearch,
+    ReaderArxiv,
+    ReaderAsk,
+    MangaSearch,
+    MangaJumpChapter,
+    FleetDispatch,
+    DesktopType,
+    GamesAiConnectionsTheme,
+    GamesAiCrosswordTheme,
     SettingBridgeUrl,
     SettingOnyxUrl,
     SettingLanUrl,
@@ -174,11 +291,36 @@ struct HitButton {
 enum BtnAction {
     GoHome,
     OpenNewPaper,
+    OpenReader,
+    OpenManga,
     OpenNewspaper,
     OpenCurrentPage,
     OpenSheets,
     OpenArtStudio,
+    OpenFleetOps,
+    OpenGames,
     OpenChatHistory,
+    OpenXFeed,
+    OpenRemoteDesktop,
+    DesktopRefresh,
+    DesktopRotate,
+    DesktopNextHost,
+    DesktopCycleClickMode,
+    DesktopScrollUp,
+    DesktopScrollDown,
+    DesktopOpenKeyboard,
+    DesktopToggleKeys,
+    DesktopToggleAuto,
+    DesktopKey(String),
+    ArtSetHome,
+    CloseQuickShade,
+    QuickShadeLightDelta(i32),
+    QuickShadeLightMax,
+    QuickShadeToggleWifi,
+    QuickShadeToggleAirGap,
+    FeedScrollUp,
+    FeedScrollDown,
+    FeedRefresh,
     OpenSettings,
     OpenMorningBrief,
     OpenMeetingPad,
@@ -270,6 +412,46 @@ enum BtnAction {
     ArtMake,
     ArtGallery,
     ArtRefresh,
+    // Reader (PDF / EPUB / MD / arXiv + Margin AI)
+    ReaderOpenFiles,
+    ReaderSearchFiles,
+    ReaderFetchArxiv,
+    ReaderOpenFilePath(String),
+    ReaderBackToPage,
+    ReaderPrevPage,
+    ReaderNextPage,
+    ReaderUndo,
+    ReaderClear,
+    ReaderAskInk,
+    ReaderAskType,
+    ReaderToggleDrawer,
+    ReaderDrawerScrollUp,
+    ReaderDrawerScrollDown,
+    // Fleet Ops Mission Control
+    FleetRefresh,
+    FleetSelectNode(String, String),
+    FleetDispatchNode(String),
+    // Manga Reader (Series Shelf -> Chapters -> Full-Bleed Reader)
+    MangaRefresh,
+    MangaSearchBtn,
+    MangaToggleSort,
+    MangaShelfPrev,
+    MangaShelfNext,
+    MangaOpenSeries(String),
+    MangaContinueSeries(String, String, usize),
+    MangaBackToSeries,
+    MangaBackToChapters,
+    MangaChaptersPrev,
+    MangaChaptersNext,
+    MangaJumpBtn,
+    MangaOpenChapter(String, usize),
+    MangaPagePrev,
+    MangaPageNext,
+    MangaPrevChapter,
+    MangaNextChapter,
+    MangaToggleRtl,
+    MangaToggleHud,
+    MangaFlashRefresh,
     // Lists / overlays
     SelectSession(String),
     SelectArtwork(String),
@@ -392,7 +574,21 @@ pub struct App {
     // Dedicated Multi-Format Builder (Build Artifacts vs Deployed Artifacts)
     pub live_title: String,
     pub live_revision: String,
+    pub live_origin: Option<LivePageOrigin>,
     pub live_image: Option<Canvas>,
+    // Remote Desktop (view & control PCs over e-ink)
+    pub desktop_hosts: Vec<DesktopHostMeta>,
+    pub desktop_host_idx: usize,
+    pub desktop_image: Option<Canvas>,
+    pub desktop_fit_rect: Rect,
+    pub desktop_click_mode: DesktopClickMode,
+    pub desktop_rotation: DesktopRotation,
+    pub desktop_keys_open: bool,
+    pub desktop_live_auto: bool,
+    desktop_last_refresh: Instant,
+    // Home Screen Art & Pull-Down Quick Settings Shade
+    pub home_art: Option<Canvas>,
+    pub quick_shade_open: bool,
     pub live_html_source: String,
     pub builder_strokes: Vec<Stroke>,
     pub builder_labels: Vec<BuilderLabel>,
@@ -440,6 +636,56 @@ pub struct App {
     pub viewer_session_id: String,
     pub reply_page_updated: bool,
 
+    // X.com Feed state
+    pub feed_posts: Vec<FeedPost>,
+    pub feed_scroll: i32,
+    pub feed_loaded: bool,
+    pub feed_auth: String,
+
+    // Reader (PDF / EPUB / MD / arXiv + Ink Margin AI)
+    pub reader_doc: Option<ReaderDoc>,
+    pub reader_page: usize,
+    pub reader_image: Option<Canvas>,
+    pub reader_files: Vec<ReaderFileEntry>,
+    pub reader_file_query: String,
+    pub reader_strokes: Vec<Stroke>,
+    active_reader_stroke: Option<Stroke>,
+    pub reader_view: CanvasView,
+    pub reader_margin_reply: String,
+    pub reader_drawer_open: bool,
+    pub reader_drawer_scroll: usize,
+
+    // Fleet Ops Mission Control
+    pub fleet_ops: Option<FleetOpsSnapshot>,
+    pub fleet_dispatch_target: String,
+    pub fleet_dispatch_reply: String,
+    pub fleet_dispatch_host: String,
+
+    // Native Offline + AI Games Arcade (8 Games!)
+    pub games: GamesState,
+
+    // Manga Reader (Series-Sorted Library, Covers & Full-Bleed RTL Reader)
+    pub manga_series: Vec<MangaSeriesSummary>,
+    pub manga_query: String,
+    pub manga_sort_recent: bool,
+    pub manga_shelf_page: usize,
+    pub manga_cover_cache: HashMap<String, Canvas>,
+    pub manga_active_series: Option<MangaSeriesSummary>,
+    pub manga_chapters: Vec<MangaChapterSummary>,
+    pub manga_chapters_page: usize,
+    pub manga_chapters_total_pages: usize,
+    pub manga_chapter_id: String,
+    pub manga_chapter_label: String,
+    pub manga_series_title: String,
+    pub manga_prev_chapter_id: String,
+    pub manga_next_chapter_id: String,
+    pub manga_page_num: usize,
+    pub manga_page_count: usize,
+    pub manga_page_image: Option<Canvas>,
+    pub manga_view: CanvasView,
+    pub manga_rtl: bool,
+    pub manga_hud_open: bool,
+
     // On-screen keyboard overlay
     pub keyboard: Option<(OnScreenKeyboard, KeyboardTarget)>,
 
@@ -480,6 +726,7 @@ impl App {
         let live_html_source = store.load_cached_html();
         let (news_title, news_image) = store.load_cached_newspaper();
         let (art_meta, art_image) = store.load_cached_art();
+        let game_stats = store.load_game_stats();
         let outbox_items = store.list_outbox();
         let bridge_status = if cfg.air_gap {
             "Air-Gapped".to_string()
@@ -489,6 +736,7 @@ impl App {
         let default_fleet = vec![
             FleetHostMeta { id: "shatner".into(), label: "Shatner (Primary)".into(), machine: "shatner".into(), is_local: true, reachable: None },
             FleetHostMeta { id: "onyx".into(), label: "Onyx Linux".into(), machine: "onyx-linux".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "modesty".into(), label: "Modesty".into(), machine: "Onyx-Linux · Basalt TIR".into(), is_local: false, reachable: None },
             FleetHostMeta { id: "onyx-coding".into(), label: "Onyx Coding".into(), machine: "onyx-linux".into(), is_local: false, reachable: None },
             FleetHostMeta { id: "jude".into(), label: "Jude".into(), machine: "shatner".into(), is_local: false, reachable: None },
             FleetHostMeta { id: "mini".into(), label: "Mac Mini".into(), machine: "mac-mini".into(), is_local: false, reachable: None },
@@ -498,6 +746,7 @@ impl App {
             FleetHostMeta { id: "susan".into(), label: "Susan Work".into(), machine: "susan-work".into(), is_local: false, reachable: None },
         ];
 
+        let home_art = load_home_art(&cfg_path);
         Self {
             cfg,
             cfg_path,
@@ -543,7 +792,19 @@ impl App {
             active_news_stroke: None,
             live_title,
             live_revision,
+            live_origin: None,
             live_image,
+            desktop_hosts: Vec::new(),
+            desktop_host_idx: 0,
+            desktop_image: None,
+            desktop_fit_rect: Rect::new(0, 0, 0, 0),
+            desktop_click_mode: DesktopClickMode::Click,
+            desktop_rotation: DesktopRotation::Portrait,
+            desktop_keys_open: false,
+            desktop_live_auto: false,
+            desktop_last_refresh: Instant::now(),
+            home_art,
+            quick_shade_open: false,
             live_html_source,
             builder_strokes,
             builder_labels: Vec::new(),
@@ -584,6 +845,46 @@ impl App {
             viewer_scroll: 0,
             viewer_session_id: String::new(),
             reply_page_updated: false,
+            feed_posts: Vec::new(),
+            feed_scroll: 0,
+            feed_loaded: false,
+            feed_auth: String::new(),
+            reader_doc: None,
+            reader_page: 1,
+            reader_image: None,
+            reader_files: Vec::new(),
+            reader_file_query: String::new(),
+            reader_strokes: Vec::new(),
+            active_reader_stroke: None,
+            reader_view: CanvasView::default(),
+            reader_margin_reply: String::new(),
+            reader_drawer_open: false,
+            reader_drawer_scroll: 0,
+            fleet_ops: None,
+            fleet_dispatch_target: String::new(),
+            fleet_dispatch_reply: String::new(),
+            fleet_dispatch_host: String::new(),
+            games: GamesState::new(game_stats),
+            manga_series: Vec::new(),
+            manga_query: String::new(),
+            manga_sort_recent: false,
+            manga_shelf_page: 0,
+            manga_cover_cache: HashMap::new(),
+            manga_active_series: None,
+            manga_chapters: Vec::new(),
+            manga_chapters_page: 1,
+            manga_chapters_total_pages: 1,
+            manga_chapter_id: String::new(),
+            manga_chapter_label: String::new(),
+            manga_series_title: String::new(),
+            manga_prev_chapter_id: String::new(),
+            manga_next_chapter_id: String::new(),
+            manga_page_num: 1,
+            manga_page_count: 1,
+            manga_page_image: None,
+            manga_view: CanvasView::default(),
+            manga_rtl: true,
+            manga_hud_open: true,
             keyboard: None,
             buttons: Vec::new(),
             canvas_rect: Rect::new(0, 240, 1860, 2240),
@@ -591,6 +892,7 @@ impl App {
             pending_paper_job: None,
         }
     }
+
 
     pub fn save_cfg(&self) {
         let _ = self.cfg.save(&self.cfg_path);
@@ -649,8 +951,22 @@ impl App {
         match self.bridge.probe(&self.cfg) {
             Ok(_) => {
                 self.bridge_status = "Online".to_string();
-                if let Ok(hosts) = self.bridge.fetch_fleet_hosts(&self.cfg) {
+                if let Ok(mut hosts) = self.bridge.fetch_fleet_hosts(&self.cfg) {
                     if !hosts.is_empty() {
+                        if !self.cfg.onyx_bridge_url.trim().is_empty()
+                            && !hosts.iter().any(|h| h.id.eq_ignore_ascii_case("modesty"))
+                        {
+                            hosts.insert(
+                                hosts.len().min(1),
+                                FleetHostMeta {
+                                    id: "modesty".into(),
+                                    label: "Modesty".into(),
+                                    machine: "Onyx-Linux · Basalt TIR".into(),
+                                    is_local: false,
+                                    reachable: None,
+                                },
+                            );
+                        }
                         self.fleet_hosts = hosts;
                     }
                 }
@@ -658,6 +974,7 @@ impl App {
             Err(_) => self.bridge_status = "Offline".to_string(),
         }
     }
+
 
     pub fn enter_sleep(&mut self, display: &mut Display) {
         self.flush_all_drafts();
@@ -793,6 +1110,11 @@ impl App {
             Screen::Home => self.draw_home(&mut display.canvas, w, h),
             Screen::Paper => self.draw_paper(&mut display.canvas, w, h),
             Screen::PaperFiles => self.draw_paper_files(&mut display.canvas, w, h),
+            Screen::Reader => self.draw_reader(&mut display.canvas, w, h),
+            Screen::ReaderFiles => self.draw_reader_files(&mut display.canvas, w, h),
+            Screen::MangaSeries => self.draw_manga_series(&mut display.canvas, w, h),
+            Screen::MangaChapters => self.draw_manga_chapters(&mut display.canvas, w, h),
+            Screen::MangaPage => self.draw_manga_page(&mut display.canvas, w, h),
             Screen::Newspaper => self.draw_newspaper(&mut display.canvas, w, h),
             Screen::Builder => self.draw_builder(&mut display.canvas, w, h),
             Screen::BuilderPages => self.draw_builder_pages(&mut display.canvas, w, h),
@@ -800,10 +1122,15 @@ impl App {
             Screen::Sheets => self.draw_sheets(&mut display.canvas, w, h),
             Screen::SheetFiles => self.draw_sheet_files(&mut display.canvas, w, h),
             Screen::Art => self.draw_art(&mut display.canvas, w, h),
+            Screen::FleetOps => self.draw_fleet_ops(&mut display.canvas, w, h),
+            Screen::GamesHub => self.games.draw_hub(&mut display.canvas, &self.fonts, w, h),
+            Screen::GamePlay => self.games.draw_active(&mut display.canvas, &self.fonts, w, h),
             Screen::ChatList => self.draw_chat_list(&mut display.canvas, w, h),
             Screen::ChatView => self.draw_text_viewer(&mut display.canvas, w, h, false),
             Screen::Reply => self.draw_text_viewer(&mut display.canvas, w, h, true),
             Screen::Gallery => self.draw_gallery(&mut display.canvas, w, h),
+            Screen::XFeed => self.draw_xfeed(&mut display.canvas, w, h),
+            Screen::RemoteDesktop => self.draw_remote_desktop(&mut display.canvas, w, h),
             Screen::Outbox => self.draw_outbox(&mut display.canvas, w, h),
             Screen::Settings => self.draw_settings(&mut display.canvas, w, h),
             Screen::PinLock => self.draw_pin_lock(&mut display.canvas, w, h),
@@ -813,6 +1140,8 @@ impl App {
             self.draw_host_dropdown(&mut display.canvas, w, h);
         } else if let Some((ref mut kb, _)) = self.keyboard {
             kb.draw(&mut display.canvas, &self.fonts);
+        } else if self.quick_shade_open {
+            self.draw_quick_shade(&mut display.canvas, w, h);
         } else if !self.status_log.is_empty() {
             self.paint_terminal_status_strip(&mut display.canvas, w, h);
         } else if self.toast.is_some() {
@@ -882,6 +1211,7 @@ impl App {
             );
         }
     }
+
 
     /// Single unified black bottom bar for live Hermes progress (never draws a white box over the black bar!)
     fn draw_busy_banner(&mut self, display: &mut Display, text: &str) {
@@ -1076,6 +1406,129 @@ impl App {
                 }
             }
         }
+        if self.screen == Screen::RemoteDesktop
+            && self.desktop_live_auto
+            && self.keyboard.is_none()
+            && !self.host_dropdown_open
+            && !self.cfg.air_gap
+            && self.desktop_last_refresh.elapsed().as_millis() >= 2500
+        {
+            self.refresh_remote_desktop(display, true);
+        }
+    }
+
+
+    fn draw_quick_shade(&mut self, canvas: &mut Canvas, w: i32, _h: i32) {
+        self.buttons.clear();
+        let shade_h = 650;
+        let panel = Rect::new(0, 0, w, shade_h);
+        canvas.fill_rect(panel, WHITE);
+        canvas.fill_rect(Rect::new(0, shade_h - 6, w, 6), BLACK);
+        // Subtle drag handle centered near the bottom edge
+        canvas.fill_rounded_rect(Rect::new(w / 2 - 70, shade_h - 28, 140, 10), 5, DARK_GRAY, None);
+
+        let clock = read_clock_hhmm();
+        let batt = read_battery_percent()
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "Scribe".to_string());
+        let fl_pct = frontlight_percent();
+        let wifi_on = read_wifi_radio().unwrap_or(true);
+        let wifi_txt = if wifi_on { "Wi-Fi ON" } else { "Wi-Fi OFF" };
+        let status_line = format!("{clock}  ·  Battery {batt}  ·  Light {fl_pct}%  ·  {wifi_txt}");
+
+        let pad = 36;
+        self.fonts.draw_text(canvas, pad, 34, "Quick Settings", 40.0, true, BLACK, Some(w - 340));
+        self.fonts.draw_text(canvas, pad, 90, &status_line, 26.0, false, DARK_GRAY, Some(w - 340));
+        self.draw_button(
+            canvas,
+            Rect::new(w - 260, 28, 224, 86),
+            "Close ▲",
+            true,
+            BtnAction::CloseQuickShade,
+        );
+        canvas.fill_rect(Rect::new(pad, 138, w - pad * 2, 3), RULE_GRAY);
+
+        // Row 1: Frontlight brightness controls
+        let r1_y = 160;
+        self.fonts.draw_text(
+            canvas,
+            pad,
+            r1_y + 24,
+            &format!("Frontlight ({fl_pct}%)"),
+            28.0,
+            true,
+            BLACK,
+            Some(360),
+        );
+        let light_x = 400;
+        let light_gap = 14;
+        let light_w = (w - light_x - pad - light_gap * 5) / 6;
+        let light_specs: [(&str, BtnAction); 6] = [
+            ("Off", BtnAction::LightOff),
+            ("-20%", BtnAction::QuickShadeLightDelta(-20)),
+            ("-5%", BtnAction::QuickShadeLightDelta(-5)),
+            ("+5%", BtnAction::QuickShadeLightDelta(5)),
+            ("+20%", BtnAction::QuickShadeLightDelta(20)),
+            ("Max", BtnAction::QuickShadeLightMax),
+        ];
+        for (i, (lbl, act)) in light_specs.into_iter().enumerate() {
+            let r = Rect::new(light_x + i as i32 * (light_w + light_gap), r1_y, light_w, 88);
+            self.draw_button(canvas, r, lbl, false, act);
+        }
+
+        // Row 2: Connectivity & Host switcher
+        let r2_y = 282;
+        let gap = 20;
+        let c3_w = (w - pad * 2 - gap * 2) / 3;
+        let wifi_btn = if wifi_on { "Wi-Fi: ON" } else { "Wi-Fi: OFF" };
+        let ag_btn = if self.cfg.air_gap { "Air-Gap: ON" } else { "Air-Gap: OFF" };
+        let host_btn = format!("Host: {} v", self.cfg.active_host_label());
+        self.draw_button(
+            canvas,
+            Rect::new(pad, r2_y, c3_w, 102),
+            wifi_btn,
+            wifi_on,
+            BtnAction::QuickShadeToggleWifi,
+        );
+        self.draw_button(
+            canvas,
+            Rect::new(pad + c3_w + gap, r2_y, c3_w, 102),
+            ag_btn,
+            self.cfg.air_gap,
+            BtnAction::QuickShadeToggleAirGap,
+        );
+        self.draw_button(
+            canvas,
+            Rect::new(pad + (c3_w + gap) * 2, r2_y, c3_w, 102),
+            &host_btn,
+            false,
+            BtnAction::OpenHostDropdown,
+        );
+
+        // Row 3: Quick Navigation & System
+        let r3_y = 416;
+        let c4_w = (w - pad * 2 - gap * 3) / 4;
+        let nav_specs: [(&str, bool, BtnAction); 4] = [
+            ("Home", false, BtnAction::GoHome),
+            ("Full Settings", false, BtnAction::OpenSettings),
+            ("Sleep", false, BtnAction::EnterSleep),
+            ("Exit to Kindle", false, BtnAction::ExitToKindle),
+        ];
+        for (i, (lbl, prim, act)) in nav_specs.into_iter().enumerate() {
+            let r = Rect::new(pad + i as i32 * (c4_w + gap), r3_y, c4_w, 104);
+            self.draw_button(canvas, r, lbl, prim, act);
+        }
+
+        self.fonts.draw_centered(
+            canvas,
+            w / 2,
+            568,
+            "Swipe up or tap below to dismiss",
+            24.0,
+            false,
+            DARK_GRAY,
+            Some(w - 120),
+        );
     }
 
     fn draw_host_dropdown(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
@@ -1133,6 +1586,7 @@ impl App {
             ry += row_h;
         }
     }
+
 
     fn draw_button(&mut self, canvas: &mut Canvas, rect: Rect, label: &str, primary: bool, action: BtnAction) {
         let (fill, fg) = if primary { (BLACK, WHITE) } else { (WHITE, BLACK) };
@@ -1199,30 +1653,39 @@ impl App {
         let host_lbl = format!("Host: {host} v");
         self.draw_button(canvas, host_pill, &host_lbl, false, BtnAction::OpenHostDropdown);
 
-        // Sleek 4x2 minimalist App Icon grid (rounded squircles + bespoke vector glyphs!)
+        // Sleek 4-column minimalist App Icon grid (rounded squircles + bespoke vector glyphs!)
         let cols = 4;
-        let icon_sz = 310;
-        let col_gap = 92;
-        let row_gap = 180;
-        let grid_w = cols * icon_sz + (cols - 1) * col_gap;
-        let start_x = (w - grid_w) / 2;
-        let start_y = top + 210;
+        let icon_sz = 232;
+        let col_gap = 108;
+        let row_gap = 148;
+        let start_y = top + 46;
 
-        let apps: [(&str, &str, &str, bool, BtnAction); 8] = [
+        let apps: [(&str, &str, &str, bool, BtnAction); 14] = [
             ("paper", "Paper", "Ink & Rich AI", true, BtnAction::OpenNewPaper),
+            ("reader", "Reader", "PDF & Margin AI", false, BtnAction::OpenReader),
+            ("manga", "Manga", "Series Library", false, BtnAction::OpenManga),
             ("newspaper", "Newspaper", "Hermes Edition", false, BtnAction::OpenNewspaper),
             ("builder", "Builder", "Build & Deploy", false, BtnAction::OpenCurrentPage),
             ("sheets", "Sheets", "Excel & Cites", false, BtnAction::OpenSheets),
             ("brief", "Morning Brief", "Daily Agenda", false, BtnAction::OpenMorningBrief),
             ("meeting", "Meeting Pad", "Notes -> Actions", false, BtnAction::OpenMeetingPad),
             ("art", "Art Studio", "Sketch & AI Art", false, BtnAction::OpenArtStudio),
+            ("fleet", "Fleet Ops", "Live Machines", false, BtnAction::OpenFleetOps),
+            ("games", "Games", "Wordle, Chess+", true, BtnAction::OpenGames),
             ("chats", "Chats", "Fleet Threads", false, BtnAction::OpenChatHistory),
+            ("xfeed", "X Feed", "X.com Posts", false, BtnAction::OpenXFeed),
+            ("desktop", "Desktop", "Remote PC", false, BtnAction::OpenRemoteDesktop),
         ];
 
+        let total_apps = apps.len();
         for (idx, (icon_kind, title, caption, primary, action)) in apps.into_iter().enumerate() {
-            let r_i = (idx / 4) as i32;
-            let c_i = (idx % 4) as i32;
-            let ix = start_x + c_i * (icon_sz + col_gap);
+            let r_i = (idx / cols as usize) as i32;
+            let c_i = (idx % cols as usize) as i32;
+            let row_start = (r_i as usize) * (cols as usize);
+            let row_count = (total_apps - row_start).min(cols as usize) as i32;
+            let row_w = row_count * icon_sz + (row_count - 1) * col_gap;
+            let row_x = (w - row_w) / 2;
+            let ix = row_x + c_i * (icon_sz + col_gap);
             let iy = start_y + r_i * (icon_sz + row_gap);
             let icon_rect = Rect::new(ix, iy, icon_sz, icon_sz);
 
@@ -1257,10 +1720,50 @@ impl App {
             });
         }
 
-        // Contextual Air-Gap / Offline Outbox dock at bottom
+        // Contextual Air-Gap / Offline Outbox dock at bottom + Museum-Grade Home Screen Art Showcase!
         let queued = self.outbox_items.len();
         let pad = 72;
-        if self.cfg.air_gap || queued > 0 {
+        let show_dock = self.cfg.air_gap || queued > 0;
+        let art_top = start_y + 4 * (icon_sz + row_gap) - 34;
+        let art_bottom = if show_dock { h - 210 } else { h - 42 };
+        let art_h = art_bottom - art_top;
+        if art_h >= 240 {
+            let frame_r = Rect::new(pad, art_top, w - pad * 2, art_h);
+            canvas.fill_rounded_rect(frame_r, 24, WHITE, Some((4, BLACK)));
+            let inner = Rect::new(
+                frame_r.x + 14,
+                frame_r.y + 14,
+                (frame_r.w - 28).max(1),
+                (frame_r.h - 28).max(1),
+            );
+            canvas.stroke_rect(inner, 2, MID_GRAY);
+            if let Some(ref art) = self.home_art {
+                let pic_pad = 6;
+                let pic_area = Rect::new(
+                    inner.x + pic_pad,
+                    inner.y + pic_pad,
+                    (inner.w - pic_pad * 2).max(1),
+                    (inner.h - pic_pad * 2).max(1),
+                );
+                let scale = (pic_area.w as f32 / art.width.max(1) as f32)
+                    .min(pic_area.h as f32 / art.height.max(1) as f32);
+                let fit_w = ((art.width as f32 * scale).round() as i32).max(1);
+                let fit_h = ((art.height as f32 * scale).round() as i32).max(1);
+                let fit_r = Rect::new(
+                    pic_area.x + (pic_area.w - fit_w) / 2,
+                    pic_area.y + (pic_area.h - fit_h) / 2,
+                    fit_w,
+                    fit_h,
+                );
+                canvas.blit_scaled_clipped_gray(art, fit_r, pic_area);
+            }
+            self.buttons.push(HitButton {
+                rect: frame_r,
+                action: BtnAction::OpenArtStudio,
+            });
+        }
+
+        if show_dock {
             let bar_r = Rect::new(pad, h - 188, w - pad * 2, 128);
             let fill = if self.cfg.air_gap { LIGHT_BG } else { WHITE };
             canvas.fill_rounded_rect(bar_r, 18, fill, Some((4, BLACK)));
@@ -1308,6 +1811,7 @@ impl App {
         }
     }
 
+
     fn draw_app_icon_glyph(&self, canvas: &mut Canvas, r: Rect, kind: &str) {
         let cx = r.x + r.w / 2;
         let cy = r.y + r.h / 2;
@@ -1322,6 +1826,78 @@ impl App {
                 }
                 canvas.draw_thick_line(cx + 12, cy + 54, cx + 82, cy - 42, 12, BLACK);
                 canvas.fill_circle(cx + 8, cy + 58, 7, BLACK);
+            }
+            "reader" => {
+                // Open book with crisp spine + margin bookmark ribbon
+                let left_pg = Rect::new(cx - 94, cy - 72, 92, 144);
+                let right_pg = Rect::new(cx + 2, cy - 72, 92, 144);
+                canvas.fill_rounded_rect(left_pg, 10, WHITE, Some((5, BLACK)));
+                canvas.fill_rounded_rect(right_pg, 10, WHITE, Some((5, BLACK)));
+                canvas.fill_rect(Rect::new(cx - 3, cy - 72, 6, 144), BLACK);
+                for i in 0..4 {
+                    let ly = cy - 42 + i * 26;
+                    canvas.fill_rect(Rect::new(left_pg.x + 18, ly, 56, 5), DARK_GRAY);
+                    canvas.fill_rect(Rect::new(right_pg.x + 18, ly, 56, 5), if i == 1 { BLACK } else { MID_GRAY });
+                }
+                // Bookmark tab at top right
+                canvas.fill_rect(Rect::new(right_pg.x + 56, right_pg.y - 4, 22, 36), BLACK);
+            }
+            "manga" => {
+                // Classic Japanese 3-panel manga page with action lines & speech bubble!
+                let frame = Rect::new(cx - 76, cy - 82, 152, 164);
+                canvas.fill_rounded_rect(frame, 10, WHITE, Some((5, BLACK)));
+                // Top wide action panel (shaded with speed lines)
+                let p1 = Rect::new(frame.x + 12, frame.y + 12, frame.w - 24, 62);
+                canvas.fill_rect(p1, LIGHT_BG);
+                canvas.stroke_rect(p1, 4, BLACK);
+                canvas.draw_thick_line(p1.x + 8, p1.y + 14, p1.x + p1.w - 10, p1.y + 44, 5, BLACK);
+                canvas.draw_thick_line(p1.x + 16, p1.y + 52, p1.x + p1.w - 20, p1.y + 18, 4, DARK_GRAY);
+                // Bottom-left dramatic panel
+                let p2 = Rect::new(frame.x + 12, frame.y + 84, 56, 68);
+                canvas.fill_rect(p2, BLACK);
+                canvas.fill_circle(p2.x + 28, p2.y + 34, 16, WHITE);
+                // Bottom-right speech bubble panel
+                let p3 = Rect::new(frame.x + 76, frame.y + 84, 64, 68);
+                canvas.fill_rect(p3, WHITE);
+                canvas.stroke_rect(p3, 4, BLACK);
+                canvas.fill_rounded_rect(Rect::new(p3.x + 10, p3.y + 12, 44, 34), 14, WHITE, Some((3, BLACK)));
+                canvas.fill_rect(Rect::new(p3.x + 20, p3.y + 24, 24, 5), BLACK);
+                canvas.fill_rect(Rect::new(p3.x + 24, p3.y + 34, 16, 4), DARK_GRAY);
+            }
+            "fleet" => {
+                // Live Mission Control radar hub + 4 satellite nodes
+                canvas.draw_thick_line(cx, cy, cx - 64, cy - 52, 6, DARK_GRAY);
+                canvas.draw_thick_line(cx, cy, cx + 64, cy - 52, 6, DARK_GRAY);
+                canvas.draw_thick_line(cx, cy, cx - 64, cy + 52, 6, DARK_GRAY);
+                canvas.draw_thick_line(cx, cy, cx + 64, cy + 52, 6, DARK_GRAY);
+                canvas.fill_circle(cx, cy, 30, BLACK);
+                canvas.fill_circle(cx, cy, 14, WHITE);
+                canvas.fill_circle(cx - 64, cy - 52, 18, BLACK);
+                canvas.fill_circle(cx + 64, cy - 52, 18, BLACK);
+                canvas.fill_circle(cx - 64, cy + 52, 18, DARK_GRAY);
+                canvas.fill_circle(cx + 64, cy + 52, 18, BLACK);
+                canvas.fill_circle(cx + 64, cy + 52, 8, WHITE);
+            }
+            "games" => {
+                // 2x2 e-ink arcade emblem (Wordle tile + Chess Knight + Crossword + Die)
+                let sq = 76;
+                let g = 14;
+                let ox = cx - sq - g / 2;
+                let oy = cy - sq - g / 2;
+                let q1 = Rect::new(ox, oy, sq, sq);
+                let q2 = Rect::new(ox + sq + g, oy, sq, sq);
+                let q3 = Rect::new(ox, oy + sq + g, sq, sq);
+                let q4 = Rect::new(ox + sq + g, oy + sq + g, sq, sq);
+                canvas.fill_rounded_rect(q1, 14, BLACK, None);
+                self.fonts.draw_centered(canvas, q1.x + sq / 2, q1.y + sq / 2, "W", 44.0, true, WHITE, Some(sq));
+                canvas.fill_rounded_rect(q2, 14, WHITE, Some((4, BLACK)));
+                self.fonts.draw_centered(canvas, q2.x + sq / 2, q2.y + sq / 2, "♞", 50.0, false, BLACK, Some(sq));
+                canvas.fill_rounded_rect(q3, 14, RULE_GRAY, Some((4, BLACK)));
+                self.fonts.draw_centered(canvas, q3.x + sq / 2, q3.y + sq / 2, "9", 42.0, true, BLACK, Some(sq));
+                canvas.fill_rounded_rect(q4, 14, WHITE, Some((4, BLACK)));
+                canvas.fill_circle(q4.x + 24, q4.y + 24, 8, BLACK);
+                canvas.fill_circle(q4.x + sq - 24, q4.y + sq - 24, 8, BLACK);
+                canvas.fill_circle(q4.x + sq / 2, q4.y + sq / 2, 8, BLACK);
             }
             "newspaper" => {
                 // Classic NYT front-page broadsheet icon
@@ -1400,6 +1976,21 @@ impl App {
                 canvas.draw_thick_line(frame.x + 96, frame.y + 92, frame.x + 124, frame.y + 70, 7, BLACK);
                 canvas.draw_thick_line(frame.x + 124, frame.y + 70, frame.x + 150, frame.y + 126, 7, BLACK);
             }
+            "xfeed" => {
+                // Bold X lettermark for the X.com feed
+                canvas.draw_thick_line(cx - 58, cy - 58, cx + 58, cy + 58, 20, BLACK);
+                canvas.draw_thick_line(cx + 58, cy - 58, cx - 58, cy + 58, 20, BLACK);
+            }
+            "desktop" => {
+                // Crisp desktop monitor + stand + cursor arrow
+                let screen_r = Rect::new(cx - 84, cy - 72, 168, 114);
+                canvas.fill_rounded_rect(screen_r, 14, WHITE, Some((6, BLACK)));
+                canvas.fill_rect(Rect::new(screen_r.x + 14, screen_r.y + 14, screen_r.w - 28, 18), LIGHT_BG);
+                canvas.fill_rect(Rect::new(cx - 12, cy + 42, 24, 24), BLACK);
+                canvas.fill_rounded_rect(Rect::new(cx - 48, cy + 64, 96, 12), 4, BLACK, None);
+                canvas.draw_thick_line(cx - 14, cy - 18, cx + 22, cy + 16, 8, BLACK);
+                canvas.fill_circle(cx - 14, cy - 18, 9, BLACK);
+            }
             _ => {
                 // Overlapping chat bubbles
                 let b1 = Rect::new(cx - 84, cy - 72, 128, 92);
@@ -1413,6 +2004,7 @@ impl App {
             }
         }
     }
+
 
     fn draw_paper(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let mode_str = if self.cfg.ruled_paper { "Ruled" } else { "Blank" };
@@ -1518,6 +2110,7 @@ impl App {
         }
     }
 
+
     fn paint_paper_strokes(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
         for s in &self.paper_strokes {
             draw_stroke_view(canvas, crect, s, view, None);
@@ -1526,6 +2119,7 @@ impl App {
             draw_stroke_view(canvas, crect, s, view, None);
         }
     }
+
 
     fn paper_content_bottom_world_y(&self, crect: Rect) -> i32 {
         let max_stroke_y = self
@@ -1737,6 +2331,7 @@ impl App {
         }
     }
 
+
     fn draw_paper_files(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let host = self.cfg.active_host_label();
         let sub = if self.paper_file_query.is_empty() {
@@ -1805,6 +2400,7 @@ impl App {
             y += row_h;
         }
     }
+
 
     fn reply_bottom_world_y(&self, reply: &PaperReply, crect: Rect) -> i32 {
         let mut wy = reply.start_y.max(80);
@@ -2111,6 +2707,274 @@ impl App {
         self.draw_button(canvas, fr, "Full", false, BtnAction::PaperReplyExpand);
     }
 
+    fn active_desktop_host_id(&self) -> String {
+        self.desktop_hosts
+            .get(self.desktop_host_idx)
+            .map(|h| h.id.clone())
+            .unwrap_or_else(|| "local".to_string())
+    }
+
+    fn active_desktop_host_label(&self) -> String {
+        self.desktop_hosts
+            .get(self.desktop_host_idx)
+            .map(|h| {
+                if h.label.trim().is_empty() {
+                    h.id.clone()
+                } else {
+                    h.label.clone()
+                }
+            })
+            .unwrap_or_else(|| self.cfg.active_host_label())
+    }
+
+    fn draw_remote_desktop(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let pc_label = self.active_desktop_host_label();
+        let title = format!("Desktop · {pc_label}");
+        let auto_lbl = if self.desktop_live_auto { "Auto ON" } else { "Manual" };
+        let pc_count = self.desktop_hosts.len().max(1);
+        let sub = format!(
+            "Tap screen to {}  ·  {auto_lbl}  ·  PC {}/{pc_count}",
+            self.desktop_click_mode.label(),
+            (self.desktop_host_idx + 1).min(pc_count)
+        );
+        let right_btn = if self.desktop_hosts.len() > 1 {
+            Some(("Switch PC", BtnAction::DesktopNextHost))
+        } else {
+            Some(("Refresh", BtnAction::DesktopRefresh))
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            &title,
+            &sub,
+            right_btn,
+        );
+
+        let bar_h = 98;
+        let bar_y = top + 6;
+        let mode_lbl = self.desktop_click_mode.label();
+        let rot_lbl = self.desktop_rotation.label();
+        let live_lbl = if self.desktop_live_auto { "Auto*" } else { "Auto" };
+        let specs: [(&str, bool, BtnAction); 8] = [
+            ("Refresh", false, BtnAction::DesktopRefresh),
+            (rot_lbl, self.desktop_rotation.is_landscape(), BtnAction::DesktopRotate),
+            (mode_lbl, true, BtnAction::DesktopCycleClickMode),
+            ("Scr ▲", false, BtnAction::DesktopScrollUp),
+            ("Scr ▼", false, BtnAction::DesktopScrollDown),
+            ("Type", false, BtnAction::DesktopOpenKeyboard),
+            ("Keys", self.desktop_keys_open, BtnAction::DesktopToggleKeys),
+            (live_lbl, self.desktop_live_auto, BtnAction::DesktopToggleAuto),
+        ];
+        let pad_x = 18;
+        let gap = 10;
+        let btn_w = (w - pad_x * 2 - gap * 7) / 8;
+        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 14);
+            self.draw_button(canvas, r, lbl, prim, act);
+        }
+
+        let mut vp_top = bar_y + bar_h;
+        if self.desktop_keys_open {
+            let key_h = 78;
+            let keys: [(&str, &str); 8] = [
+                ("Enter", "return"),
+                ("Esc", "escape"),
+                ("Tab", "tab"),
+                ("Back", "backspace"),
+                ("Ctrl+C", "ctrl+c"),
+                ("Ctrl+V", "ctrl+v"),
+                ("Alt+Tab", "alt+tab"),
+                ("Win", "super"),
+            ];
+            let kw = (w - pad_x * 2 - gap * 7) / 8;
+            for (i, (lbl, code)) in keys.into_iter().enumerate() {
+                let r = Rect::new(pad_x + i as i32 * (kw + gap), vp_top, kw, key_h - 10);
+                self.draw_button(canvas, r, lbl, false, BtnAction::DesktopKey(code.to_string()));
+            }
+            vp_top += key_h + 4;
+        }
+
+        let margin = 18;
+        let vp = Rect::new(margin, vp_top + 4, w - margin * 2, (h - vp_top - 24).max(200));
+        canvas.fill_rounded_rect(vp, 12, LIGHT_BG, Some((3, BLACK)));
+
+        if let Some(ref raw_img) = self.desktop_image {
+            let rotated_storage;
+            let img = match self.desktop_rotation {
+                DesktopRotation::Portrait => raw_img,
+                DesktopRotation::LandscapeCw => {
+                    rotated_storage = raw_img.rotate_90_cw();
+                    &rotated_storage
+                }
+                DesktopRotation::LandscapeCcw => {
+                    rotated_storage = raw_img.rotate_90_ccw();
+                    &rotated_storage
+                }
+            };
+            let pad = 6;
+            let inner = Rect::new(vp.x + pad, vp.y + pad, (vp.w - pad * 2).max(1), (vp.h - pad * 2).max(1));
+            let scale = (inner.w as f32 / img.width.max(1) as f32)
+                .min(inner.h as f32 / img.height.max(1) as f32);
+            let fit_w = ((img.width as f32 * scale).round() as i32).max(1);
+            let fit_h = ((img.height as f32 * scale).round() as i32).max(1);
+            let fit_rect = Rect::new(
+                inner.x + (inner.w - fit_w) / 2,
+                inner.y + (inner.h - fit_h) / 2,
+                fit_w,
+                fit_h,
+            );
+            canvas.blit_scaled_clipped_gray(img, fit_rect, inner);
+            canvas.stroke_rect(fit_rect, 2, BLACK);
+            self.desktop_fit_rect = fit_rect;
+        } else {
+            self.desktop_fit_rect = Rect::new(0, 0, 0, 0);
+            self.fonts.draw_centered(
+                canvas,
+                vp.x + vp.w / 2,
+                vp.y + vp.h / 2 - 28,
+                "Connecting to Remote PC…",
+                36.0,
+                true,
+                BLACK,
+                Some(vp.w - 80),
+            );
+            self.fonts.draw_centered(
+                canvas,
+                vp.x + vp.w / 2,
+                vp.y + vp.h / 2 + 28,
+                "Tap Refresh to capture the desktop screen.",
+                26.0,
+                false,
+                DARK_GRAY,
+                Some(vp.w - 80),
+            );
+        }
+    }
+
+    fn open_remote_desktop(&mut self, display: &mut Display) {
+        self.screen = Screen::RemoteDesktop;
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to control your PC.");
+            self.render(display, Waveform::Gl16);
+            return;
+        }
+        self.render(display, Waveform::Gl16);
+        self.draw_busy_banner(display, "Connecting to PC desktop…");
+        if let Ok(hosts) = self.bridge.desktop_hosts(&self.cfg) {
+            if !hosts.is_empty() {
+                self.desktop_hosts = hosts;
+                if self.desktop_host_idx >= self.desktop_hosts.len() {
+                    self.desktop_host_idx = 0;
+                }
+            }
+        }
+        self.refresh_remote_desktop(display, false);
+    }
+
+    fn refresh_remote_desktop(&mut self, display: &mut Display, quiet: bool) {
+        if self.cfg.air_gap {
+            if !quiet {
+                self.set_toast("Air-Gap ON · Cannot refresh remote desktop.");
+                self.render(display, Waveform::Du);
+            }
+            return;
+        }
+        let host_id = self.active_desktop_host_id();
+        let (w, h) = if self.desktop_rotation.is_landscape() {
+            (
+                (display.height() - 280).clamp(1000, 2200),
+                (display.width() - 48).clamp(800, 1800),
+            )
+        } else {
+            (
+                (display.width() - 48).max(800),
+                (display.height() - 280).max(800),
+            )
+        };
+        if !quiet {
+            let lbl = self.active_desktop_host_label();
+            self.draw_busy_banner(display, &format!("Capturing {lbl}…"));
+        }
+        self.desktop_last_refresh = Instant::now();
+        match self.bridge.desktop_frame(&self.cfg, &host_id, w, h) {
+            Ok(png) => match Canvas::decode_image(&png) {
+                Ok(img) => {
+                    self.desktop_image = Some(img);
+                    self.bridge_status = "Online".to_string();
+                    self.render(display, if quiet { Waveform::Du } else { Waveform::Gl16 });
+                }
+                Err(e) => {
+                    if !quiet {
+                        self.set_toast(format!("Frame decode error: {e}"));
+                        self.render(display, Waveform::Du);
+                    }
+                }
+            },
+            Err(e) => {
+                if !quiet {
+                    self.set_toast(format!("Desktop: {e}"));
+                    self.render(display, Waveform::Du);
+                }
+            }
+        }
+    }
+
+    fn send_desktop_input(
+        &mut self,
+        action: &str,
+        x: Option<f32>,
+        y: Option<f32>,
+        text: Option<&str>,
+        key: Option<&str>,
+        display: &mut Display,
+    ) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Cannot send desktop input.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let host_id = self.active_desktop_host_id();
+        match self.bridge.desktop_input(&self.cfg, &host_id, action, x, y, text, key) {
+            Ok(()) => {
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                self.refresh_remote_desktop(display, true);
+            }
+            Err(e) => {
+                self.set_toast(format!("Input failed: {e}"));
+                self.render(display, Waveform::Du);
+            }
+        }
+    }
+
+    fn open_builder_url(&mut self, url: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to capture web pages.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, &format!("Capturing web page…"));
+        match self.bridge.publish_live_page_url(&self.cfg, url, "snapshot") {
+            Ok(meta) => {
+                self.live_revision = meta.revision;
+                self.live_title = meta.title.clone();
+                self.live_origin = meta.origin.filter(|o| o.is_present());
+                self.builder_strokes.clear();
+                self.builder_labels.clear();
+                self.store.save_strokes("builder", &self.builder_strokes);
+                self.sync_builder_render_and_source(display);
+                self.set_toast(format!("Loaded web page: {}", self.live_title));
+                self.screen = Screen::Builder;
+                self.render(display, Waveform::Gc16Full);
+            }
+            Err(e) => {
+                self.set_toast(format!("Web page failed: {e}"));
+                self.screen = Screen::Builder;
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
     fn draw_builder(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let title = if self.live_image.is_some() && !self.live_title.is_empty() {
             self.live_title.clone()
@@ -2129,8 +2993,16 @@ impl App {
         } else {
             format!("{} markups", self.builder_strokes.len())
         };
+        let origin_label = self
+            .live_origin
+            .as_ref()
+            .filter(|o| o.is_present())
+            .map(LivePageOrigin::display_label);
         let host = self.cfg.active_host_label();
-        let sub = format!("{state_str}  ·  {markup_str}  ·  {host}");
+        let sub = match &origin_label {
+            Some(lbl) => format!("{state_str}  ·  {markup_str}  ·  from: {lbl}"),
+            None => format!("{state_str}  ·  {markup_str}  ·  {host}"),
+        };
         let total_artifacts = self.builder_pages.len() + self.builder_deployed.len();
         let pages_lbl = if total_artifacts == 0 {
             "Artifacts".to_string()
@@ -2148,7 +3020,13 @@ impl App {
 
         let bar_h = 104;
         let bar_y = top + 6;
-        let action_lbl = if self.live_image.is_some() { "Apply" } else { "Build" };
+        let action_lbl = if origin_label.is_some() {
+            "Send"
+        } else if self.live_image.is_some() {
+            "Apply"
+        } else {
+            "Build"
+        };
         let specs: [(&str, bool, BtnAction); 7] = [
             ("New", false, BtnAction::BuilderNewPage),
             ("Undo", false, BtnAction::BuilderUndo),
@@ -2213,6 +3091,7 @@ impl App {
             self.draw_zoom_pill(canvas, crect, view);
         }
     }
+
 
     fn draw_builder_prompt_pad(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         // Clear underlying canvas buttons so taps target the Prompt Pad cleanly
@@ -2286,6 +3165,7 @@ impl App {
             draw_stroke_on(canvas, write_rect, s, None);
         }
     }
+
 
     fn paint_builder_canvas(&self, canvas: &mut Canvas, crect: Rect, view: CanvasView) {
         if let Some(ref img) = self.live_image {
@@ -2362,6 +3242,7 @@ impl App {
             );
         }
     }
+
 
     fn draw_builder_pages(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let build_count = self.builder_pages.len();
@@ -2494,6 +3375,7 @@ impl App {
         }
     }
 
+
     fn draw_newspaper(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let ed_title = self
             .news_edition
@@ -2567,6 +3449,844 @@ impl App {
             draw_stroke_view(canvas, crect, s, view, None);
         }
         self.draw_zoom_pill(canvas, crect, view);
+    }
+
+    fn draw_reader(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let doc_title = self
+            .reader_doc
+            .as_ref()
+            .filter(|d| !d.title.is_empty())
+            .map(|d| d.title.clone())
+            .unwrap_or_else(|| "Hermes Reader".to_string());
+        let page_total = self.reader_doc.as_ref().map(|d| d.page_count.max(1)).unwrap_or(1);
+        let fmt = self
+            .reader_doc
+            .as_ref()
+            .map(|d| d.format.to_uppercase())
+            .unwrap_or_else(|| "PDF/EPUB".to_string());
+        let sub = if self.reader_doc.is_some() {
+            format!("{fmt}  ·  Page {} of {page_total}  ·  Circle or underline to ask Margin AI", self.reader_page)
+        } else {
+            "PDF, EPUB, Markdown & arXiv  ·  Tap Library or arXiv to open a document".to_string()
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            &doc_title,
+            &sub,
+            Some(("Library", BtnAction::ReaderOpenFiles)),
+        );
+
+        let bar_h = 108;
+        let bar_y = top + 8;
+        let has_drawer = !self.reader_margin_reply.trim().is_empty();
+        let specs: [(&str, bool, BtnAction); 7] = [
+            ("< Prev", false, BtnAction::ReaderPrevPage),
+            ("Next >", false, BtnAction::ReaderNextPage),
+            ("arXiv", false, BtnAction::ReaderFetchArxiv),
+            ("Undo", false, BtnAction::ReaderUndo),
+            ("Clear", false, BtnAction::ReaderClear),
+            ("Ask AI", false, BtnAction::ReaderAskType),
+            (
+                if has_drawer && self.reader_drawer_open { "Hide AI" } else { "Margin AI" },
+                true,
+                if has_drawer && self.reader_strokes.is_empty() {
+                    BtnAction::ReaderToggleDrawer
+                } else {
+                    BtnAction::ReaderAskInk
+                },
+            ),
+        ];
+        let pad_x = 18;
+        let gap = 12;
+        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
+        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 14);
+            self.draw_button(canvas, r, lbl, prim, act);
+        }
+
+        let div_y = bar_y + bar_h - 4;
+        canvas.fill_rect(Rect::new(0, div_y, w, 4), BLACK);
+
+        let drawer_h = if self.reader_drawer_open && has_drawer { 680 } else { 0 };
+        let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4) - drawer_h);
+        self.canvas_rect = crect;
+        let view = self.reader_view;
+
+        if let Some(ref img) = self.reader_image {
+            canvas.blit_viewport_gray(img, crect, view.zoom, view.pan_x, view.pan_y);
+        } else {
+            canvas.fill_rect(crect, WHITE);
+            self.fonts.draw_centered(canvas, w / 2, crect.y + 240, "HERMES READER", 54.0, true, BLACK, Some(w - 160));
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                crect.y + 330,
+                "Open any PDF, EPUB, Markdown, DOCX, or arXiv paper.",
+                32.0,
+                false,
+                DARK_GRAY,
+                Some(w - 180),
+            );
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                crect.y + 390,
+                "Circle an equation or underline a passage with the Scribe pen, then tap Margin AI.",
+                28.0,
+                false,
+                MID_GRAY,
+                Some(w - 180),
+            );
+            let open_r = Rect::new(w / 2 - 420, crect.y + 490, 390, 108);
+            let arxiv_r = Rect::new(w / 2 + 30, crect.y + 490, 390, 108);
+            self.draw_button(canvas, open_r, "Browse Library", true, BtnAction::ReaderOpenFiles);
+            self.draw_button(canvas, arxiv_r, "Fetch arXiv Paper", false, BtnAction::ReaderFetchArxiv);
+        }
+
+        for s in &self.reader_strokes {
+            draw_stroke_view(canvas, crect, s, view, None);
+        }
+        if let Some(ref s) = self.active_reader_stroke {
+            draw_stroke_view(canvas, crect, s, view, None);
+        }
+        self.draw_zoom_pill(canvas, crect, view);
+
+        // Collapsible Margin AI Drawer at bottom
+        if drawer_h > 0 {
+            let dy = h - drawer_h;
+            canvas.fill_rect(Rect::new(0, dy, w, 6), BLACK);
+            canvas.fill_rect(Rect::new(0, dy + 6, w, drawer_h - 6), LIGHT_BG);
+            let hdr_y = dy + 22;
+            self.fonts.draw_text(
+                canvas,
+                36,
+                hdr_y + 12,
+                &format!("MARGIN AI  ·  Page {}", self.reader_page),
+                28.0,
+                true,
+                BLACK,
+                Some(w - 640),
+            );
+            self.draw_button(canvas, Rect::new(w - 580, hdr_y, 136, 62), "Up", false, BtnAction::ReaderDrawerScrollUp);
+            self.draw_button(canvas, Rect::new(w - 428, hdr_y, 152, 62), "Down", false, BtnAction::ReaderDrawerScrollDown);
+            self.draw_button(canvas, Rect::new(w - 260, hdr_y, 224, 62), "Close", true, BtnAction::ReaderToggleDrawer);
+
+            let body_r = Rect::new(32, dy + 100, w - 64, drawer_h - 122);
+            canvas.fill_rounded_rect(body_r, 18, WHITE, Some((3, BLACK)));
+            let lines = self.fonts.wrap_lines(&self.reader_margin_reply, 28.0, false, body_r.w - 48);
+            let mut ly = body_r.y + 24;
+            for line in lines.iter().skip(self.reader_drawer_scroll) {
+                if ly > body_r.y + body_r.h - 44 {
+                    break;
+                }
+                self.fonts.draw_text(canvas, body_r.x + 24, ly, line, 28.0, false, BLACK, Some(body_r.w - 48));
+                ly += 40;
+            }
+        }
+    }
+
+
+    fn draw_reader_files(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let sub = if self.reader_file_query.is_empty() {
+            format!("{} documents across host folders  ·  PDF, EPUB, MD, DOCX", self.reader_files.len())
+        } else {
+            format!("Search: '{}'  ·  {} matches", self.reader_file_query, self.reader_files.len())
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Reader", BtnAction::ReaderBackToPage)),
+            "Document Library",
+            &sub,
+            Some(("arXiv ID", BtnAction::ReaderFetchArxiv)),
+        );
+
+        let bar_y = top + 16;
+        self.draw_button(canvas, Rect::new(40, bar_y, 300, 74), "Search Library", true, BtnAction::ReaderSearchFiles);
+        self.draw_button(canvas, Rect::new(360, bar_y, 320, 74), "Fetch arXiv PDF", false, BtnAction::ReaderFetchArxiv);
+
+        let list_y = bar_y + 102;
+        if self.reader_files.is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                list_y + 180,
+                "No documents found yet. Tap Search Library or Fetch arXiv PDF.",
+                32.0,
+                false,
+                DARK_GRAY,
+                Some(w - 140),
+            );
+            return;
+        }
+
+        let files = self.reader_files.clone();
+        let row_h = 136;
+        let max_rows = ((h - list_y - 40) / (row_h + 16)).max(1) as usize;
+        for (i, f) in files.iter().take(max_rows).enumerate() {
+            let ry = list_y + i as i32 * (row_h + 16);
+            let card = Rect::new(40, ry, w - 80, row_h);
+            canvas.fill_rounded_rect(card, 20, WHITE, Some((3, BLACK)));
+
+            let badge = Rect::new(card.x + 24, card.y + 32, 118, 68);
+            canvas.fill_rounded_rect(badge, 12, BLACK, None);
+            let fmt_lbl = f.format.to_uppercase();
+            self.fonts.draw_centered(canvas, badge.x + 59, badge.y + 34, &fmt_lbl, 25.0, true, WHITE, Some(108));
+
+            let tx = badge.x + badge.w + 28;
+            let tw = card.w - (tx - card.x) - 210;
+            let display_name = if !f.title.is_empty() { &f.title } else { &f.name };
+            self.fonts.draw_text(canvas, tx, card.y + 24, display_name, 33.0, true, BLACK, Some(tw));
+            let kb = (f.size / 1024).max(1);
+            let pg_info = if f.page_count > 0 {
+                format!("p.{}/{}", f.last_page.max(1), f.page_count)
+            } else {
+                format!("{kb} KB")
+            };
+            let meta = format!("{}  ·  {}", f.folder, pg_info);
+            self.fonts.draw_text(canvas, tx, card.y + 74, &meta, 24.0, false, DARK_GRAY, Some(tw));
+
+            self.draw_button(
+                canvas,
+                Rect::new(card.x + card.w - 180, card.y + 30, 152, 74),
+                "Open",
+                i == 0,
+                BtnAction::ReaderOpenFilePath(f.path.clone()),
+            );
+        }
+    }
+
+
+    fn draw_fleet_ops(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let sub = if let Some(ref snap) = self.fleet_ops {
+            format!(
+                "{}/{} hosts online  ·  {} sessions  ·  Bridge up {}m",
+                snap.online_count,
+                snap.total_count,
+                snap.session_count,
+                (snap.bridge_uptime_sec / 60).max(1)
+            )
+        } else {
+            "Live Hermes Fleet Telemetry & Steering".to_string()
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            "FLEET OPS",
+            &sub,
+            Some(("Refresh", BtnAction::FleetRefresh)),
+        );
+
+        let pad = 48;
+        let mut y = top + 30;
+
+        // 1. Local Workstation Vitals Card
+        let v_card_h = 330;
+        let v_rect = Rect::new(pad, y, w - pad * 2, v_card_h);
+        canvas.fill_rounded_rect(v_rect, 26, LIGHT_BG, Some((4, BLACK)));
+        if let Some(ref snap) = self.fleet_ops {
+            let v = &snap.vitals;
+            let up_hrs = v.uptime_sec / 3600;
+            let up_mins = (v.uptime_sec % 3600) / 60;
+            self.fonts.draw_text(
+                canvas,
+                pad + 34,
+                y + 26,
+                &format!("LOCAL WORKSTATION: {}  ({})", v.hostname, v.platform),
+                32.0,
+                true,
+                BLACK,
+                Some(v_rect.w - 380),
+            );
+            self.fonts.draw_text(
+                canvas,
+                v_rect.x + v_rect.w - 320,
+                y + 28,
+                &format!("Up {}h {:02}m", up_hrs, up_mins),
+                27.0,
+                true,
+                DARK_GRAY,
+                Some(290),
+            );
+
+            // 3 metric tiles: CPU, RAM, Disk (or GPU!)
+            let tile_w = (v_rect.w - 68 - 40) / 3;
+            let ty = y + 92;
+            let th = 204;
+
+            // CPU Tile
+            let cpu_r = Rect::new(pad + 34, ty, tile_w, th);
+            canvas.fill_rounded_rect(cpu_r, 18, WHITE, Some((3, BLACK)));
+            self.fonts.draw_text(canvas, cpu_r.x + 24, ty + 20, "CPU LOAD", 24.0, true, DARK_GRAY, Some(tile_w - 40));
+            self.fonts.draw_text(canvas, cpu_r.x + 24, ty + 68, &format!("{:.2}", v.load1), 54.0, true, BLACK, Some(tile_w - 40));
+            self.fonts.draw_text(
+                canvas,
+                cpu_r.x + 24,
+                ty + 144,
+                &format!("{} cores  ·  5m: {:.2}", v.cpu_count, v.load5),
+                24.0,
+                false,
+                DARK_GRAY,
+                Some(tile_w - 40),
+            );
+
+            // RAM Tile
+            let ram_r = Rect::new(pad + 34 + tile_w + 20, ty, tile_w, th);
+            canvas.fill_rounded_rect(ram_r, 18, WHITE, Some((3, BLACK)));
+            self.fonts.draw_text(canvas, ram_r.x + 24, ty + 20, "MEMORY", 24.0, true, DARK_GRAY, Some(tile_w - 40));
+            self.fonts.draw_text(canvas, ram_r.x + 24, ty + 68, &format!("{}%", v.mem_pct), 54.0, true, BLACK, Some(tile_w - 40));
+            self.fonts.draw_text(
+                canvas,
+                ram_r.x + 24,
+                ty + 144,
+                &format!("{:.1} / {:.1} GB", v.mem_used_gb, v.mem_total_gb),
+                24.0,
+                false,
+                DARK_GRAY,
+                Some(tile_w - 40),
+            );
+
+            // GPU or Disk Tile
+            let g_r = Rect::new(pad + 34 + (tile_w + 20) * 2, ty, tile_w, th);
+            canvas.fill_rounded_rect(g_r, 18, WHITE, Some((3, BLACK)));
+            if let Some(gpu) = v.gpus.first() {
+                self.fonts.draw_text(canvas, g_r.x + 24, ty + 20, "GPU PULSE", 24.0, true, DARK_GRAY, Some(tile_w - 40));
+                self.fonts.draw_text(
+                    canvas,
+                    g_r.x + 24,
+                    ty + 68,
+                    &format!("{}% · {}C", gpu.util_pct, gpu.temp_c),
+                    48.0,
+                    true,
+                    BLACK,
+                    Some(tile_w - 40),
+                );
+                let vram = format!(
+                    "{:.1}/{:.1} GB VRAM",
+                    gpu.mem_used_mb as f32 / 1024.0,
+                    gpu.mem_total_mb as f32 / 1024.0
+                );
+                self.fonts.draw_text(canvas, g_r.x + 24, ty + 144, &vram, 23.0, false, DARK_GRAY, Some(tile_w - 40));
+            } else if let Some(ref disk) = v.disk {
+                self.fonts.draw_text(canvas, g_r.x + 24, ty + 20, "DISK ROOT", 24.0, true, DARK_GRAY, Some(tile_w - 40));
+                self.fonts.draw_text(canvas, g_r.x + 24, ty + 68, &format!("{}%", disk.used_pct), 54.0, true, BLACK, Some(tile_w - 40));
+                self.fonts.draw_text(
+                    canvas,
+                    g_r.x + 24,
+                    ty + 144,
+                    &format!("{:.0} GB free / {:.0} GB", disk.avail_gb, disk.total_gb),
+                    23.0,
+                    false,
+                    DARK_GRAY,
+                    Some(tile_w - 40),
+                );
+            } else {
+                self.fonts.draw_text(canvas, g_r.x + 24, ty + 20, "ACTIVE HOST", 24.0, true, DARK_GRAY, Some(tile_w - 40));
+                self.fonts.draw_text(canvas, g_r.x + 24, ty + 76, &self.cfg.active_host_label(), 36.0, true, BLACK, Some(tile_w - 40));
+            }
+        } else {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                y + v_card_h / 2,
+                "Tap Refresh to probe live workstation & fleet vitals.",
+                32.0,
+                false,
+                DARK_GRAY,
+                Some(v_rect.w - 80),
+            );
+        }
+
+        y += v_card_h + 34;
+
+        // 2. Fleet Nodes Grid (2 columns)
+        self.fonts.draw_text(canvas, pad, y, "FLEET NODES  (Tap 'Use' to switch host or 'Directive' to steer)", 28.0, true, BLACK, Some(w - pad * 2));
+        y += 46;
+
+        let hosts_list = self
+            .fleet_ops
+            .as_ref()
+            .map(|s| s.hosts.clone())
+            .unwrap_or_default();
+        let active_id = self.cfg.active_host.clone();
+        let col_w = (w - pad * 2 - 28) / 2;
+        let card_h = 178;
+        let max_nodes = 8;
+
+        for (i, host) in hosts_list.iter().take(max_nodes).enumerate() {
+            let r_i = (i / 2) as i32;
+            let c_i = (i % 2) as i32;
+            let cx = pad + c_i * (col_w + 28);
+            let cy = y + r_i * (card_h + 22);
+            let rect = Rect::new(cx, cy, col_w, card_h);
+            let is_active = host.id == active_id;
+            canvas.fill_rounded_rect(rect, 22, if is_active { LIGHT_BG } else { WHITE }, Some((if is_active { 5 } else { 3 }, BLACK)));
+
+            // Status pill
+            let pill = Rect::new(cx + 24, cy + 24, 152, 46);
+            let (pbg, pfg, plbl) = if host.reachable {
+                (BLACK, WHITE, "ONLINE")
+            } else {
+                (LIGHT_BG, DARK_GRAY, "OFFLINE")
+            };
+            canvas.fill_rounded_rect(pill, 12, pbg, Some((2, BLACK)));
+            self.fonts.draw_centered(canvas, pill.x + 76, pill.y + 23, plbl, 22.0, true, pfg, Some(140));
+
+            self.fonts.draw_text(
+                canvas,
+                cx + 194,
+                cy + 26,
+                &host.label,
+                32.0,
+                true,
+                BLACK,
+                Some(col_w - 220),
+            );
+            let meta = format!(
+                "{}  ·  {}ms{}",
+                host.machine,
+                host.latency_ms,
+                if is_active { "  ·  ACTIVE" } else { "" }
+            );
+            self.fonts.draw_text(canvas, cx + 24, cy + 84, &meta, 23.0, false, DARK_GRAY, Some(col_w - 48));
+
+            let btn_y = cy + card_h - 68;
+            self.draw_button(
+                canvas,
+                Rect::new(cx + 24, btn_y, 200, 52),
+                if is_active { "Active" } else { "Use Host" },
+                is_active,
+                BtnAction::FleetSelectNode(host.id.clone(), host.label.clone()),
+            );
+            self.draw_button(
+                canvas,
+                Rect::new(cx + 242, btn_y, col_w - 266, 52),
+                "Send Directive",
+                false,
+                BtnAction::FleetDispatchNode(host.id.clone()),
+            );
+        }
+
+        let rows_used = ((hosts_list.len().min(max_nodes) + 1) / 2) as i32;
+        y += rows_used.max(1) * (card_h + 22) + 20;
+
+        // 3. Last Directive Reply OR Recent Fleet Threads box
+        let rem_h = (h - y - 48).max(200);
+        let box_r = Rect::new(pad, y, w - pad * 2, rem_h);
+        canvas.fill_rounded_rect(box_r, 22, WHITE, Some((4, BLACK)));
+        if !self.fleet_dispatch_reply.trim().is_empty() {
+            self.fonts.draw_text(
+                canvas,
+                box_r.x + 28,
+                box_r.y + 22,
+                &format!("LAST DIRECTIVE RESPONSE ({})", self.fleet_dispatch_host),
+                26.0,
+                true,
+                BLACK,
+                Some(box_r.w - 56),
+            );
+            let mut ly = box_r.y + 66;
+            for line in self.fonts.wrap_lines(&self.fleet_dispatch_reply, 26.0, false, box_r.w - 56) {
+                if ly > box_r.y + box_r.h - 42 {
+                    break;
+                }
+                self.fonts.draw_text(canvas, box_r.x + 28, ly, &line, 26.0, false, BLACK, Some(box_r.w - 56));
+                ly += 36;
+            }
+        } else if let Some(ref snap) = self.fleet_ops {
+            self.fonts.draw_text(canvas, box_r.x + 28, box_r.y + 22, "RECENT FLEET SESSIONS", 26.0, true, BLACK, Some(box_r.w - 56));
+            let mut ly = box_r.y + 68;
+            if snap.recent_sessions.is_empty() {
+                self.fonts.draw_text(canvas, box_r.x + 28, ly, "No recent sessions logged yet.", 26.0, false, DARK_GRAY, Some(box_r.w - 56));
+            } else {
+                for s in &snap.recent_sessions {
+                    if ly > box_r.y + box_r.h - 44 {
+                        break;
+                    }
+                    let row_txt = format!("• {}  ({} msgs)", s.title, s.message_count);
+                    self.fonts.draw_text(canvas, box_r.x + 28, ly, &row_txt, 26.0, false, BLACK, Some(box_r.w - 56));
+                    ly += 42;
+                }
+            }
+        }
+    }
+
+    fn draw_manga_series(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let sort_lbl = if self.manga_sort_recent { "Recent" } else { "A-Z" };
+        let sub = if self.manga_query.is_empty() {
+            format!("{} Series  ·  Sorted by {sort_lbl}  ·  Tap cover for chapters", self.manga_series.len())
+        } else {
+            format!("Search: '{}'  ·  {} matches", self.manga_query, self.manga_series.len())
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            "MANGA LIBRARY",
+            &sub,
+            Some(("Refresh", BtnAction::MangaRefresh)),
+        );
+
+        let pad = 48;
+        let bar_y = top + 18;
+        self.draw_button(canvas, Rect::new(pad, bar_y, 290, 74), "Search Series", true, BtnAction::MangaSearchBtn);
+        let sort_btn_lbl = if self.manga_sort_recent { "Sort: Recent" } else { "Sort: A-Z" };
+        self.draw_button(canvas, Rect::new(pad + 310, bar_y, 260, 74), sort_btn_lbl, false, BtnAction::MangaToggleSort);
+
+        let per_page = 6usize;
+        let total_pages = self.manga_series.len().max(1).div_ceil(per_page);
+        let cur_page = self.manga_shelf_page.min(total_pages.saturating_sub(1));
+        self.manga_shelf_page = cur_page;
+
+        self.draw_button(canvas, Rect::new(w - pad - 470, bar_y, 160, 74), "< Prev", false, BtnAction::MangaShelfPrev);
+        self.fonts.draw_centered(
+            canvas,
+            w - pad - 235,
+            bar_y + 37,
+            &format!("{}/{}", cur_page + 1, total_pages),
+            28.0,
+            true,
+            BLACK,
+            Some(140),
+        );
+        self.draw_button(canvas, Rect::new(w - pad - 160, bar_y, 160, 74), "Next >", false, BtnAction::MangaShelfNext);
+
+        let shelf_y = bar_y + 104;
+        if self.manga_series.is_empty() {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                shelf_y + 240,
+                "No manga series loaded yet. Tap Refresh to scan ~/manga/library.",
+                34.0,
+                false,
+                DARK_GRAY,
+                Some(w - 140),
+            );
+            return;
+        }
+
+        // 3x2 Visual Cover-Art Series Shelf
+        let cols = 3;
+        let gap_x = 44;
+        let gap_y = 40;
+        let card_w = (w - pad * 2 - gap_x * (cols - 1)) / cols;
+        let card_h = ((h - shelf_y - 44 - gap_y) / 2).min(1040);
+        let start = cur_page * per_page;
+        let visible: Vec<MangaSeriesSummary> = self.manga_series.iter().skip(start).take(per_page).cloned().collect();
+
+        for (i, s) in visible.into_iter().enumerate() {
+            let r_i = (i / 3) as i32;
+            let c_i = (i % 3) as i32;
+            let cx = pad + c_i * (card_w + gap_x);
+            let cy = shelf_y + r_i * (card_h + gap_y);
+            let card = Rect::new(cx, cy, card_w, card_h);
+            canvas.fill_rounded_rect(card, 24, WHITE, Some((4, BLACK)));
+
+            // Cover art frame (upper ~70% of card)
+            let cov_pad = 18;
+            let cov_w = card_w - cov_pad * 2;
+            let cov_h = card_h - 270;
+            let cov_r = Rect::new(cx + cov_pad, cy + cov_pad, cov_w, cov_h);
+            if let Some(cov_img) = self.manga_cover_cache.get(&s.id) {
+                canvas.blit_fit_gray(cov_img, cov_r, true);
+                canvas.stroke_rect(cov_r, 3, BLACK);
+            } else {
+                canvas.fill_rounded_rect(cov_r, 14, LIGHT_BG, Some((3, BLACK)));
+                let lines = self.fonts.wrap_lines(&s.title, 38.0, true, cov_w - 40);
+                let mut ty = cov_r.y + cov_r.h / 2 - (lines.len() as i32 * 24);
+                for ln in lines.iter().take(4) {
+                    self.fonts.draw_centered(canvas, cov_r.x + cov_w / 2, ty, ln, 38.0, true, BLACK, Some(cov_w - 32));
+                    ty += 48;
+                }
+            }
+
+            // Chapter count pill overlaid top-right of cover
+            let ch_pill = Rect::new(cov_r.x + cov_r.w - 152, cov_r.y + 14, 138, 46);
+            canvas.fill_rounded_rect(ch_pill, 12, BLACK, None);
+            self.fonts.draw_centered(
+                canvas,
+                ch_pill.x + ch_pill.w / 2,
+                ch_pill.y + 23,
+                &format!("{} ch", s.chapter_count),
+                23.0,
+                true,
+                WHITE,
+                Some(128),
+            );
+
+            // Tap cover -> open series chapters
+            self.buttons.push(HitButton {
+                rect: Rect::new(cx, cy, card_w, card_h - 92),
+                action: BtnAction::MangaOpenSeries(s.id.clone()),
+            });
+
+            // Title & progress
+            let info_y = cov_r.y + cov_r.h + 18;
+            let title_lines = self.fonts.wrap_lines(&s.title, 30.0, true, card_w - 36);
+            self.fonts.draw_text(
+                canvas,
+                cx + 18,
+                info_y,
+                title_lines.first().map(|x| x.as_str()).unwrap_or(&s.title),
+                30.0,
+                true,
+                BLACK,
+                Some(card_w - 36),
+            );
+            let sub_meta = if s.read_count > 0 {
+                format!("{}/{} read  ·  {}", s.read_count, s.chapter_count, s.last_chapter_label)
+            } else if !s.last_chapter_label.is_empty() {
+                format!("{} chapters  ·  Starts {}", s.chapter_count, s.last_chapter_label)
+            } else {
+                format!("{} chapters", s.chapter_count)
+            };
+            self.fonts.draw_text(canvas, cx + 18, info_y + 42, &sub_meta, 22.0, false, DARK_GRAY, Some(card_w - 36));
+
+            // Bottom quick action button: Continue / Read
+            let btn_y = cy + card_h - 82;
+            let quick_lbl = if s.started {
+                format!("Continue {}", s.last_chapter_label)
+            } else {
+                "Open Chapters".to_string()
+            };
+            if s.started && !s.last_chapter_id.is_empty() {
+                self.draw_button(
+                    canvas,
+                    Rect::new(cx + 18, btn_y, card_w - 36, 64),
+                    &quick_lbl,
+                    true,
+                    BtnAction::MangaContinueSeries(s.id.clone(), s.last_chapter_id.clone(), s.last_page.max(1)),
+                );
+            } else {
+                self.draw_button(
+                    canvas,
+                    Rect::new(cx + 18, btn_y, card_w - 36, 64),
+                    &quick_lbl,
+                    false,
+                    BtnAction::MangaOpenSeries(s.id.clone()),
+                );
+            }
+        }
+    }
+
+    fn draw_manga_chapters(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let s = self.manga_active_series.clone().unwrap_or_default();
+        let title = if s.title.is_empty() { "Manga Series".to_string() } else { s.title.clone() };
+        let sub = format!(
+            "{} chapters  ·  {} read  ·  Page {}/{}",
+            s.chapter_count, s.read_count, self.manga_chapters_page, self.manga_chapters_total_pages
+        );
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Series", BtnAction::MangaBackToSeries)),
+            &title,
+            &sub,
+            Some(("Jump Ch", BtnAction::MangaJumpBtn)),
+        );
+
+        let pad = 48;
+        let hero_y = top + 24;
+        let hero_h = 330;
+        let hero = Rect::new(pad, hero_y, w - pad * 2, hero_h);
+        canvas.fill_rounded_rect(hero, 26, LIGHT_BG, Some((4, BLACK)));
+
+        // Left cover thumbnail
+        let cov_r = Rect::new(hero.x + 24, hero.y + 20, 204, 290);
+        if let Some(cov_img) = self.manga_cover_cache.get(&s.id) {
+            canvas.blit_fit_gray(cov_img, cov_r, true);
+            canvas.stroke_rect(cov_r, 3, BLACK);
+        } else {
+            canvas.fill_rounded_rect(cov_r, 12, WHITE, Some((3, BLACK)));
+            self.fonts.draw_centered(canvas, cov_r.x + 102, cov_r.y + 145, "MANGA", 28.0, true, DARK_GRAY, Some(180));
+        }
+
+        let tx = cov_r.x + cov_r.w + 36;
+        let tw = hero.x + hero.w - tx - 28;
+        self.fonts.draw_text(canvas, tx, hero.y + 28, &title, 44.0, true, BLACK, Some(tw));
+        let prog = format!("{} total chapters  ·  {} completed", s.chapter_count, s.read_count);
+        self.fonts.draw_text(canvas, tx, hero.y + 94, &prog, 28.0, false, DARK_GRAY, Some(tw));
+
+        // Hero action buttons: Continue / Start + Jump to Chapter
+        let action_y = hero.y + 196;
+        if !s.last_chapter_id.is_empty() {
+            let lbl = if s.started {
+                format!("Continue {} (p.{})", s.last_chapter_label, s.last_page.max(1))
+            } else {
+                format!("Start {}", s.last_chapter_label)
+            };
+            self.draw_button(
+                canvas,
+                Rect::new(tx, action_y, 560, 88),
+                &lbl,
+                true,
+                BtnAction::MangaOpenChapter(s.last_chapter_id.clone(), s.last_page.max(1)),
+            );
+        }
+        self.draw_button(
+            canvas,
+            Rect::new(tx + 584, action_y, 280, 88),
+            "Jump to Ch…",
+            false,
+            BtnAction::MangaJumpBtn,
+        );
+
+        // Chapter pagination bar
+        let nav_y = hero_y + hero_h + 24;
+        self.fonts.draw_text(canvas, pad, nav_y + 18, "CHAPTERS (Sorted Numerically)", 28.0, true, BLACK, Some(620));
+        self.draw_button(canvas, Rect::new(w - pad - 500, nav_y, 170, 70), "< Prev", false, BtnAction::MangaChaptersPrev);
+        self.fonts.draw_centered(
+            canvas,
+            w - pad - 250,
+            nav_y + 35,
+            &format!("{}/{}", self.manga_chapters_page, self.manga_chapters_total_pages),
+            28.0,
+            true,
+            BLACK,
+            Some(150),
+        );
+        self.draw_button(canvas, Rect::new(w - pad - 170, nav_y, 170, 70), "Next >", false, BtnAction::MangaChaptersNext);
+
+        // 2-column chapter grid (up to 24 chapters per page)
+        let list_y = nav_y + 92;
+        let chapters = self.manga_chapters.clone();
+        let cols = 2;
+        let gap_x = 28;
+        let gap_y = 18;
+        let cell_w = (w - pad * 2 - gap_x) / cols;
+        let avail_h = (h - list_y - 36).max(600);
+        let rows = 12;
+        let cell_h = ((avail_h - gap_y * (rows - 1)) / rows).clamp(96, 128);
+
+        for (i, ch) in chapters.into_iter().take(24).enumerate() {
+            let r_i = (i / 2) as i32;
+            let c_i = (i % 2) as i32;
+            let cx = pad + c_i * (cell_w + gap_x);
+            let cy = list_y + r_i * (cell_h + gap_y);
+            let rect = Rect::new(cx, cy, cell_w, cell_h);
+            let is_resume = ch.id == s.last_chapter_id && s.started;
+            let bg = if is_resume { LIGHT_BG } else { WHITE };
+            canvas.fill_rounded_rect(rect, 18, bg, Some((if is_resume { 5 } else { 3 }, BLACK)));
+
+            let badge_txt = if ch.completed {
+                "✓".to_string()
+            } else if ch.page_count > 0 && ch.last_page > 1 {
+                format!("p.{}/{}", ch.last_page, ch.page_count)
+            } else {
+                ch.kind.to_uppercase()
+            };
+            self.fonts.draw_text(canvas, cx + 26, cy + cell_h / 2 - 18, &ch.label, 31.0, true, BLACK, Some(cell_w - 220));
+            let bw = 148;
+            let pill = Rect::new(cx + cell_w - bw - 20, cy + (cell_h - 52) / 2, bw, 52);
+            canvas.fill_rounded_rect(pill, 12, if ch.completed { BLACK } else { LIGHT_BG }, Some((2, BLACK)));
+            self.fonts.draw_centered(
+                canvas,
+                pill.x + bw / 2,
+                pill.y + 26,
+                &badge_txt,
+                22.0,
+                true,
+                if ch.completed { WHITE } else { DARK_GRAY },
+                Some(bw - 12),
+            );
+            self.buttons.push(HitButton {
+                rect,
+                action: BtnAction::MangaOpenChapter(ch.id, if ch.completed { 1 } else { ch.last_page.max(1) }),
+            });
+        }
+    }
+
+    fn draw_manga_page(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        canvas.clear(WHITE);
+
+        let top_h = if self.manga_hud_open { 128 } else { 0 };
+        let bot_h = if self.manga_hud_open { 116 } else { 0 };
+        let crect = Rect::new(0, top_h, w, h - top_h - bot_h);
+        self.canvas_rect = crect;
+
+        if let Some(ref img) = self.manga_page_image {
+            let v = self.manga_view;
+            let zoomed = (v.zoom - 1.0).abs() > 0.03 || v.pan_x.abs() > 4.0 || v.pan_y.abs() > 4.0;
+            if zoomed {
+                canvas.blit_viewport_gray(img, crect, v.zoom, v.pan_x, v.pan_y);
+            } else {
+                canvas.blit_fit_gray(img, crect, true);
+            }
+        } else {
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                h / 2,
+                "Loading manga page…",
+                38.0,
+                true,
+                DARK_GRAY,
+                Some(w - 160),
+            );
+        }
+
+        if self.manga_hud_open {
+            let dir_lbl = if self.manga_rtl { "RTL (Manga)" } else { "LTR" };
+            let title = if self.manga_series_title.is_empty() {
+                "Manga Reader".to_string()
+            } else {
+                format!("{}  ·  {}", self.manga_series_title, self.manga_chapter_label)
+            };
+            let sub = format!(
+                "Page {} of {}  ·  {}  ·  Tap Left={}, Center=Hide HUD",
+                self.manga_page_num,
+                self.manga_page_count,
+                dir_lbl,
+                if self.manga_rtl { "Next" } else { "Prev" }
+            );
+            let _ = self.draw_header(
+                canvas,
+                w,
+                Some(("< Chapters", BtnAction::MangaBackToChapters)),
+                &title,
+                &sub,
+                Some(("Hide HUD", BtnAction::MangaToggleHud)),
+            );
+
+            // Bottom HUD controls bar
+            let by = h - bot_h;
+            canvas.fill_rect(Rect::new(0, by, w, 4), BLACK);
+            canvas.fill_rect(Rect::new(0, by + 4, w, bot_h - 4), WHITE);
+            let pad = 20;
+            let gap = 14;
+            let specs: [(&str, bool, BtnAction); 7] = [
+                ("<< Prev Ch", false, BtnAction::MangaPrevChapter),
+                ("< Prev Pg", false, BtnAction::MangaPagePrev),
+                ("Next Pg >", true, BtnAction::MangaPageNext),
+                ("Next Ch >>", false, BtnAction::MangaNextChapter),
+                (if self.manga_rtl { "Dir: RTL" } else { "Dir: LTR" }, false, BtnAction::MangaToggleRtl),
+                ("Flash", false, BtnAction::MangaFlashRefresh),
+                ("Zoom +", false, BtnAction::ViewZoomIn),
+            ];
+            let bw = (w - pad * 2 - gap * 6) / 7;
+            for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
+                let r = Rect::new(pad + i as i32 * (bw + gap), by + 18, bw, 80);
+                self.draw_button(canvas, r, lbl, prim, act);
+            }
+        } else {
+            // Ultra-subtle corner page counter when reading full-bleed
+            let pill = Rect::new(w - 178, h - 58, 156, 42);
+            canvas.fill_rounded_rect(pill, 10, WHITE, Some((2, DARK_GRAY)));
+            self.fonts.draw_centered(
+                canvas,
+                pill.x + pill.w / 2,
+                pill.y + 21,
+                &format!("{}/{}", self.manga_page_num, self.manga_page_count),
+                20.0,
+                true,
+                BLACK,
+                Some(144),
+            );
+        }
     }
 
     fn draw_sheets(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
@@ -2801,6 +4521,7 @@ impl App {
         }
     }
 
+
     fn draw_sheet_numpad(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         self.buttons.clear();
         let pad_h = 840;
@@ -2847,6 +4568,7 @@ impl App {
             self.draw_button(canvas, br, lbl, prim, act);
         }
     }
+
 
     fn draw_sheet_files(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let host = self.cfg.active_host_label();
@@ -2903,6 +4625,7 @@ impl App {
             y += row_h;
         }
     }
+
 
     fn draw_builder_code(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let title = if !self.live_title.is_empty() {
@@ -2994,6 +4717,7 @@ impl App {
         }
     }
 
+
     fn draw_art(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let title = self
             .art_meta
@@ -3017,6 +4741,13 @@ impl App {
             &title,
             &sub,
             Some(("Gallery", BtnAction::ArtGallery)),
+        );
+        self.draw_button(
+            canvas,
+            Rect::new(w - 506, 22, 220, 82),
+            "Set Home",
+            false,
+            BtnAction::ArtSetHome,
         );
 
         let bar_h = 112;
@@ -3073,6 +4804,7 @@ impl App {
         }
     }
 
+
     fn draw_chat_list(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let top = self.draw_header(
             canvas,
@@ -3103,6 +4835,148 @@ impl App {
         }
     }
 
+
+    fn load_feed(&mut self) {
+        if self.feed_loaded {
+            return;
+        }
+        // Prefer the bridge feed (live file on the LAN host); fall back to the
+        // on-device copy in air-gap mode or when the bridge is unreachable.
+        if !self.cfg.air_gap {
+            if let Ok(resp) = self.bridge.xfeed_state(&self.cfg) {
+                if !resp.posts.is_empty() {
+                    self.feed_posts = resp
+                        .posts
+                        .into_iter()
+                        .map(|p| FeedPost { handle: p.handle, text: p.text })
+                        .collect();
+                    self.feed_auth = resp.auth.clone();
+                    self.feed_loaded = true;
+                    return;
+                }
+            }
+        }
+        let raw = self.store.load_xfeed();
+        self.feed_posts = parse_feed(&raw);
+        self.feed_auth = "local".to_string();
+        self.feed_loaded = true;
+    }
+
+    fn draw_xfeed(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        self.load_feed();
+        let auth_label = match self.feed_auth.as_str() {
+            "logged-in" => "Logged in \u{00b7} your timeline".to_string(),
+            "public" => "Public profile \u{00b7} not logged in".to_string(),
+            "local" => "Local feed \u{00b7} offline".to_string(),
+            _ => "Local posts \u{00b7} swipe or Up/Down to scroll".to_string(),
+        };
+        let top = self.draw_header(
+            canvas,
+            w,
+            Some(("< Home", BtnAction::GoHome)),
+            "X.com Feed",
+            &auth_label,
+            Some(("Refresh", BtnAction::FeedRefresh)),
+        );
+
+        let footer_h = 150;
+        let area_top = top + 12;
+        let area_bottom = h - footer_h - 8;
+        canvas.fill_rect(Rect::new(0, area_top, w, area_bottom - area_top), WHITE);
+
+        let pad = 44;
+        let text_w = w - pad * 2 - 48;
+
+        // Compute layout
+        struct PostLayout {
+            post_idx: usize,
+            y: i32,
+            card_h: i32,
+            lines: Vec<String>,
+        }
+        let mut layouts: Vec<PostLayout> = Vec::new();
+        let mut y = 0;
+        for (i, post) in self.feed_posts.iter().enumerate() {
+            let handle_h = 48;
+            let lines = self.fonts.wrap_lines(&post.text, 30.0, false, text_w);
+            let text_h = lines.len() as i32 * 40;
+            let card_h = handle_h + text_h + 40;
+            layouts.push(PostLayout { post_idx: i, y, card_h, lines });
+            y += card_h + 20;
+        }
+        let total = y;
+        let max_scroll = (total - (area_bottom - area_top)).max(0);
+        if self.feed_scroll > max_scroll {
+            self.feed_scroll = max_scroll;
+        }
+        if self.feed_scroll < 0 {
+            self.feed_scroll = 0;
+        }
+
+        if self.feed_posts.is_empty() {
+            let path = self.store.xfeed_path();
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                area_top + (area_bottom - area_top) / 2 - 60,
+                "No X.com posts yet",
+                44.0,
+                true,
+                BLACK,
+                Some(w - 160),
+            );
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                area_top + (area_bottom - area_top) / 2 + 20,
+                "Drop an xfeed.txt file into the Hermes drafts folder",
+                28.0,
+                false,
+                DARK_GRAY,
+                Some(w - 160),
+            );
+            self.fonts.draw_centered(
+                canvas,
+                w / 2,
+                area_top + (area_bottom - area_top) / 2 + 78,
+                &format!("{path:?}  \u{00b7}  separate posts with ---"),
+                24.0,
+                false,
+                MID_GRAY,
+                Some(w - 160),
+            );
+        } else {
+            for lay in &layouts {
+                let screen_y = area_top + lay.y - self.feed_scroll;
+                if screen_y + lay.card_h < area_top || screen_y > area_bottom {
+                    continue;
+                }
+                let card = Rect::new(pad, screen_y, w - pad * 2, lay.card_h);
+                canvas.fill_rounded_rect(card, 16, WHITE, Some((3, BLACK)));
+                let post = &self.feed_posts[lay.post_idx];
+                let handle_y = screen_y + 16;
+                if handle_y >= area_top - 4 {
+                    self.fonts.draw_text(canvas, card.x + 24, handle_y, &post.handle, 26.0, true, DARK_GRAY, Some(card.w - 48));
+                }
+                let mut ly = screen_y + 48 + 8;
+                for line in &lay.lines {
+                    if ly >= area_top && ly < area_bottom {
+                        self.fonts.draw_text(canvas, card.x + 24, ly, line, 30.0, false, BLACK, Some(card.w - 48));
+                    }
+                    ly += 40;
+                }
+            }
+        }
+
+        // Footer Up / Down buttons
+        let fy = h - footer_h + 16;
+        let gap = 16;
+        let pad_b = 28;
+        let bw = (w - pad_b * 2 - gap) / 2;
+        self.draw_button(canvas, Rect::new(pad_b, fy, bw, 112), "Up", false, BtnAction::FeedScrollUp);
+        self.draw_button(canvas, Rect::new(pad_b + bw + gap, fy, bw, 112), "Down", false, BtnAction::FeedScrollDown);
+    }
+
     fn draw_gallery(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let top = self.draw_header(
             canvas,
@@ -3130,6 +5004,7 @@ impl App {
             y += row_h + 18;
         }
     }
+
 
     fn draw_text_viewer(&mut self, canvas: &mut Canvas, w: i32, h: i32, is_reply: bool) {
         let title = self.viewer_title.clone();
@@ -3190,6 +5065,7 @@ impl App {
         }
     }
 
+
     fn draw_outbox(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let count = self.outbox_items.len();
         let sub = if self.cfg.air_gap {
@@ -3237,6 +5113,7 @@ impl App {
             y += row_h + 18;
         }
     }
+
 
     fn draw_settings(&mut self, canvas: &mut Canvas, w: i32, _h: i32) {
         let top = self.draw_header(
@@ -3404,6 +5281,7 @@ impl App {
         }
     }
 
+
     fn draw_pin_lock(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         canvas.fill_rounded_rect(Rect::new(64, 64, w - 128, h - 128), 24, WHITE, Some((4, BLACK)));
         self.fonts.draw_centered(canvas, w / 2, 270, "HERMES", 78.0, true, BLACK, Some(w - 200));
@@ -3452,6 +5330,7 @@ impl App {
             }
         }
     }
+
 
     // ---- Input Handling ---------------------------------------------------
 
@@ -3521,11 +5400,70 @@ impl App {
             InputEvent::FingerTap { x, y } => {
                 self.handle_tap(x, y, display);
             }
-            InputEvent::FingerSwipe { dx, dy } => {
+            InputEvent::FingerSwipe { dx, dy, start_x: _, start_y } => {
+                // Pull-down Quick Settings shade from top bezel/header on ANY screen!
+                if !self.quick_shade_open
+                    && !self.host_dropdown_open
+                    && start_y <= 240
+                    && dy >= 90
+                    && dy.abs() > dx.abs()
+                {
+                    self.quick_shade_open = true;
+                    self.render(display, Waveform::Gl16);
+                    return;
+                }
+                if self.quick_shade_open {
+                    if dy <= -70 {
+                        self.quick_shade_open = false;
+                        self.render(display, Waveform::Gl16);
+                    }
+                    return;
+                }
                 match self.screen {
                     Screen::Paper => {
                         self.paper_view.pan_by_screen(dx, dy);
                         self.render(display, Waveform::Gl16);
+                    }
+                    Screen::Reader => {
+                        self.reader_view.pan_by_screen(dx, dy);
+                        self.render(display, Waveform::Gl16);
+                    }
+                    Screen::MangaPage => {
+                        if self.manga_view.zoom > 1.05 {
+                            self.manga_view.pan_by_screen(dx, dy);
+                            self.render(display, Waveform::Gl16);
+                        } else if dx.abs() >= 60 {
+                            // In RTL (Manga): swipe right (dx > 0) = Next Page, swipe left (dx < 0) = Prev Page
+                            let go_next = if self.manga_rtl { dx > 0 } else { dx < 0 };
+                            self.turn_manga_page(go_next, display);
+                        }
+                    }
+                    Screen::MangaSeries => {
+                        if dx < -70 {
+                            let max_p = self.manga_series.len().max(1).div_ceil(6).saturating_sub(1);
+                            if self.manga_shelf_page < max_p {
+                                self.manga_shelf_page += 1;
+                                self.ensure_visible_manga_covers(display);
+                                self.render(display, Waveform::Gl16);
+                            }
+                        } else if dx > 70 && self.manga_shelf_page > 0 {
+                            self.manga_shelf_page -= 1;
+                            self.ensure_visible_manga_covers(display);
+                            self.render(display, Waveform::Gl16);
+                        }
+                    }
+                    Screen::MangaChapters => {
+                        if dx < -70 && self.manga_chapters_page < self.manga_chapters_total_pages {
+                            let next = self.manga_chapters_page + 1;
+                            self.load_manga_chapters_page(next, display);
+                        } else if dx > 70 && self.manga_chapters_page > 1 {
+                            let prev = self.manga_chapters_page - 1;
+                            self.load_manga_chapters_page(prev, display);
+                        }
+                    }
+                    Screen::GamePlay => {
+                        let cmd = self.games.handle_swipe(dx, dy);
+                        self.apply_game_command(cmd, display);
                     }
                     Screen::Newspaper => {
                         self.news_view.pan_by_screen(dx, dy);
@@ -3572,12 +5510,25 @@ impl App {
                             self.render(display, Waveform::Gl16);
                         }
                     }
+                    Screen::XFeed => {
+                        if dy < -60 {
+                            self.feed_scroll += 340;
+                            self.render(display, Waveform::Gl16);
+                        } else if dy > 60 {
+                            self.feed_scroll = (self.feed_scroll - 340).max(0);
+                            self.render(display, Waveform::Gl16);
+                        }
+                    }
                     _ => {}
                 }
             }
             InputEvent::PenDown { x, y, pressure, tool } => {
                 if self.host_dropdown_open {
                     self.handle_tap(x, y, display);
+                    return;
+                }
+                if matches!(self.screen, Screen::GamesHub | Screen::GamePlay) {
+                    self.handle_game_tap(x, y, Some(tool), display);
                     return;
                 }
                 if self.screen == Screen::Builder && self.builder_prompt_pad_open {
@@ -3599,7 +5550,7 @@ impl App {
                 if on_button
                     || !matches!(
                         self.screen,
-                        Screen::Paper | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art
+                        Screen::Paper | Screen::Reader | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art
                     )
                     || !self.canvas_rect.contains(x, y)
                 {
@@ -3618,7 +5569,7 @@ impl App {
                 if !self.host_dropdown_open
                     && matches!(
                         self.screen,
-                        Screen::Paper | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art
+                        Screen::Paper | Screen::Reader | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art
                     )
                     && self.canvas_rect.contains(x, y)
                 {
@@ -3640,6 +5591,7 @@ impl App {
             }
         }
     }
+
 
     fn on_prompt_pad_pen_down(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
         let pr = self.builder_prompt_rect;
@@ -3712,11 +5664,13 @@ impl App {
     fn active_canvas_view(&self) -> CanvasView {
         match self.screen {
             Screen::Paper => self.paper_view,
+            Screen::Reader => self.reader_view,
             Screen::Newspaper => self.news_view,
             Screen::Builder => self.builder_view,
             _ => CanvasView::default(),
         }
     }
+
 
     fn on_pen_down(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
         let crect = self.canvas_rect;
@@ -3787,6 +5741,7 @@ impl App {
 
         match self.screen {
             Screen::Paper => self.active_paper_stroke = Some(stroke),
+            Screen::Reader => self.active_reader_stroke = Some(stroke),
             Screen::Newspaper => self.active_news_stroke = Some(stroke),
             Screen::Builder => self.active_builder_stroke = Some(stroke),
             Screen::Sheets => self.active_sheet_stroke = Some(stroke),
@@ -3815,6 +5770,7 @@ impl App {
         }
     }
 
+
     fn on_pen_move(&mut self, sx: i32, sy: i32, pressure: f32, tool: PenTool, display: &mut Display) {
         let crect = self.canvas_rect;
         let view = self.active_canvas_view();
@@ -3833,6 +5789,7 @@ impl App {
 
         let active = match self.screen {
             Screen::Paper => self.active_paper_stroke.as_mut(),
+            Screen::Reader => self.active_reader_stroke.as_mut(),
             Screen::Newspaper => self.active_news_stroke.as_mut(),
             Screen::Builder => self.active_builder_stroke.as_mut(),
             Screen::Sheets => self.active_sheet_stroke.as_mut(),
@@ -3887,6 +5844,7 @@ impl App {
         }
     }
 
+
     /// Persist dirty stroke drafts only after 1.2s of pen idle (zero flash I/O stutter while writing!).
     pub fn flush_idle_drafts(&mut self) {
         if let Some(ts) = self.drafts_dirty_at {
@@ -3895,6 +5853,7 @@ impl App {
             }
         }
     }
+
 
     pub fn flush_all_drafts(&mut self) {
         if self.drafts_dirty_at.take().is_some() {
@@ -3906,6 +5865,7 @@ impl App {
             self.store.save_strokes("art", &self.art_strokes);
         }
     }
+
 
     fn on_pen_up(&mut self, display: &mut Display) {
         self.flush_pending_pen(display);
@@ -3923,6 +5883,9 @@ impl App {
         let committed = match self.screen {
             Screen::Paper => self.active_paper_stroke.take().map(|s| {
                 self.paper_strokes.push(s);
+            }),
+            Screen::Reader => self.active_reader_stroke.take().map(|s| {
+                self.reader_strokes.push(s);
             }),
             Screen::Newspaper => self.active_news_stroke.take().map(|s| {
                 self.news_strokes.push(s);
@@ -3943,6 +5906,7 @@ impl App {
             self.refresh_canvas_header_only(display);
         }
     }
+
 
     fn refresh_canvas_header_only(&self, display: &mut Display) {
         let w = display.width();
@@ -4022,6 +5986,11 @@ impl App {
                 self.paper_strokes.retain(|s| !stroke_hits_point(s, cx, cy, r2));
                 (self.paper_strokes.len() != before, "paper")
             }
+            Screen::Reader => {
+                let before = self.reader_strokes.len();
+                self.reader_strokes.retain(|s| !stroke_hits_point(s, cx, cy, r2));
+                (self.reader_strokes.len() != before, "reader")
+            }
             Screen::Builder => {
                 let before_s = self.builder_strokes.len();
                 let before_l = self.builder_labels.len();
@@ -4043,6 +6012,7 @@ impl App {
         if changed {
             match kind {
                 "paper" => self.store.save_strokes("paper", &self.paper_strokes),
+                "reader" => {}
                 "builder" => self.store.save_strokes("builder", &self.builder_strokes),
                 _ => self.store.save_strokes("art", &self.art_strokes),
             }
@@ -4050,7 +6020,12 @@ impl App {
         }
     }
 
+
     fn handle_tap(&mut self, x: i32, y: i32, display: &mut Display) {
+        if !self.quick_shade_open && !self.host_dropdown_open && matches!(self.screen, Screen::GamesHub | Screen::GamePlay) {
+            self.handle_game_tap(x, y, None, display);
+            return;
+        }
         // 320ms hardware tap debounce prevents accidental double-fires & duplicate sends!
         if let Some(prev) = self.last_tap_at {
             if prev.elapsed().as_millis() < 320 {
@@ -4071,6 +6046,38 @@ impl App {
 
         let hit = self.buttons.iter().find(|b| b.rect.contains(x, y)).map(|b| b.action.clone());
         let Some(action) = hit else {
+            if self.quick_shade_open {
+                self.quick_shade_open = false;
+                self.render(display, Waveform::Gl16);
+                return;
+            }
+            // On full-bleed Manga Reader: left/right 30% tap zones turn pages, center 40% toggles HUD!
+            if self.screen == Screen::MangaPage {
+                let w = display.width();
+                if x < (w * 30) / 100 {
+                    self.turn_manga_page(self.manga_rtl, display);
+                } else if x > (w * 70) / 100 {
+                    self.turn_manga_page(!self.manga_rtl, display);
+                } else {
+                    self.manga_hud_open = !self.manga_hud_open;
+                    self.render(display, Waveform::Gl16);
+                }
+                return;
+            }
+            // In Remote Desktop, tapping anywhere inside the rendered PC screen clicks at that exact position!
+            if self.screen == Screen::RemoteDesktop && self.desktop_fit_rect.contains(x, y) {
+                let fit = self.desktop_fit_rect;
+                let rx = ((x - fit.x) as f32 / fit.w.max(1) as f32).clamp(0.0, 1.0);
+                let ry = ((y - fit.y) as f32 / fit.h.max(1) as f32).clamp(0.0, 1.0);
+                let (nx, ny) = match self.desktop_rotation {
+                    DesktopRotation::Portrait => (rx, ry),
+                    DesktopRotation::LandscapeCw => (ry, (1.0 - rx).clamp(0.0, 1.0)),
+                    DesktopRotation::LandscapeCcw => ((1.0 - ry).clamp(0.0, 1.0), rx),
+                };
+                let act = self.desktop_click_mode.api_action();
+                self.send_desktop_input(act, Some(nx), Some(ny), None, None, display);
+                return;
+            }
             // In Builder with +Label tool active, finger tapping anywhere on canvas places a printed label!
             if self.screen == Screen::Builder
                 && self.builder_tool == BuilderTool::Label
@@ -4095,6 +6102,7 @@ impl App {
 
         match action {
             BtnAction::GoHome => {
+                self.quick_shade_open = false;
                 self.screen = Screen::Home;
                 self.render(display, Waveform::Gl16);
             }
@@ -4102,7 +6110,14 @@ impl App {
                 self.screen = Screen::Paper;
                 self.render(display, Waveform::Gl16);
             }
+            BtnAction::OpenReader => self.open_reader(display),
+            BtnAction::OpenManga => self.open_manga(display),
             BtnAction::OpenNewspaper => self.open_newspaper(display),
+            BtnAction::OpenFleetOps => self.open_fleet_ops(display),
+            BtnAction::OpenGames => {
+                self.screen = Screen::GamesHub;
+                self.render(display, Waveform::Gl16);
+            }
             BtnAction::OpenCurrentPage => {
                 self.screen = Screen::Builder;
                 self.render(display, Waveform::Gl16);
@@ -4138,7 +6153,163 @@ impl App {
                 self.screen = Screen::ChatList;
                 self.render(display, Waveform::Gl16);
             }
+            BtnAction::OpenXFeed => {
+                self.screen = Screen::XFeed;
+                self.load_feed();
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::OpenRemoteDesktop => {
+                self.open_remote_desktop(display);
+            }
+            BtnAction::DesktopRefresh => {
+                self.refresh_remote_desktop(display, false);
+            }
+            BtnAction::DesktopRotate => {
+                self.desktop_rotation = self.desktop_rotation.next();
+                self.set_toast(format!("Desktop: {}", self.desktop_rotation.label()));
+                self.refresh_remote_desktop(display, false);
+            }
+            BtnAction::ArtSetHome => {
+                let Some(ref art) = self.art_image else {
+                    self.set_toast("Generate or load artwork first, then tap Set Home.");
+                    self.render(display, Waveform::Du);
+                    return;
+                };
+                let dest = home_art_path(&self.cfg_path);
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match art.save_png(&dest) {
+                    Ok(()) => {
+                        self.home_art = Some(art.clone());
+                        self.set_toast("Saved as Home Screen Art!");
+                    }
+                    Err(e) => self.set_toast(format!("Set Home failed: {e}")),
+                }
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::CloseQuickShade => {
+                self.quick_shade_open = false;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::QuickShadeLightDelta(delta) => {
+                adjust_frontlight(delta);
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::QuickShadeLightMax => {
+                write_frontlight(2047, 2047);
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::QuickShadeToggleWifi => {
+                let currently_on = read_wifi_radio().unwrap_or(true);
+                set_wifi_radio(!currently_on);
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::QuickShadeToggleAirGap => {
+                self.cfg.air_gap = !self.cfg.air_gap;
+                if self.cfg.air_gap {
+                    set_wifi_radio(false);
+                    self.bridge_status = "Air-Gapped".to_string();
+                } else {
+                    set_wifi_radio(true);
+                    self.bridge_status = "Online".to_string();
+                }
+                self.save_cfg();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::DesktopNextHost => {
+                if self.desktop_hosts.len() > 1 {
+                    self.desktop_host_idx = (self.desktop_host_idx + 1) % self.desktop_hosts.len();
+                    let lbl = self.active_desktop_host_label();
+                    self.set_toast(format!("Switching PC -> {lbl}"));
+                    self.refresh_remote_desktop(display, false);
+                } else {
+                    self.open_remote_desktop(display);
+                }
+            }
+            BtnAction::DesktopCycleClickMode => {
+                self.desktop_click_mode = self.desktop_click_mode.next();
+                self.set_toast(format!("Tap mode: {}", self.desktop_click_mode.label()));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::DesktopScrollUp => {
+                self.send_desktop_input("scroll_up", None, None, None, None, display);
+            }
+            BtnAction::DesktopScrollDown => {
+                self.send_desktop_input("scroll_down", None, None, None, None, display);
+            }
+            BtnAction::DesktopOpenKeyboard => {
+                let lbl = self.active_desktop_host_label();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        &format!("Type on {lbl}"),
+                        "Enter text to type on the remote PC…",
+                        "Type",
+                        "",
+                    ),
+                    KeyboardTarget::DesktopType,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::DesktopToggleKeys => {
+                self.desktop_keys_open = !self.desktop_keys_open;
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::DesktopToggleAuto => {
+                self.desktop_live_auto = !self.desktop_live_auto;
+                self.desktop_last_refresh = Instant::now();
+                self.set_toast(if self.desktop_live_auto {
+                    "Auto-refresh ON (2.5s)"
+                } else {
+                    "Auto-refresh OFF (tap Refresh or click)"
+                });
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::DesktopKey(k) => {
+                self.send_desktop_input("key", None, None, None, Some(&k), display);
+            }
+            BtnAction::FeedRefresh => {
+                self.feed_loaded = false;
+                self.feed_scroll = 0;
+                if self.cfg.air_gap {
+                    self.load_feed();
+                    self.set_toast("Air-Gap ON · showing local feed");
+                } else {
+                    self.draw_busy_banner(display, "Refreshing X feed…");
+                    match self.bridge.xfeed_refresh(&self.cfg) {
+                        Ok(resp) => {
+                            if !resp.posts.is_empty() {
+                                self.feed_posts = resp
+                                    .posts
+                                    .into_iter()
+                                    .map(|p| FeedPost { handle: p.handle, text: p.text })
+                                    .collect();
+                                self.feed_auth = resp.auth.clone();
+                                self.feed_loaded = true;
+                                self.set_toast(format!("X Feed refreshed · {} posts", self.feed_posts.len()));
+                            } else {
+                                self.load_feed();
+                                self.set_toast("X Feed is empty");
+                            }
+                        }
+                        Err(e) => {
+                            self.load_feed();
+                            self.set_toast(format!("Refresh failed: {e}"));
+                        }
+                    }
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::FeedScrollUp => {
+                self.feed_scroll = (self.feed_scroll - 340).max(0);
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::FeedScrollDown => {
+                self.feed_scroll += 340;
+                self.render(display, Waveform::Gl16);
+            }
             BtnAction::OpenSettings => {
+                self.quick_shade_open = false;
                 self.screen = Screen::Settings;
                 self.render(display, Waveform::Gl16);
             }
@@ -4190,9 +6361,24 @@ impl App {
             }
             // Fleet Host Dropdown
             BtnAction::OpenHostDropdown => {
+                self.quick_shade_open = false;
                 if !self.cfg.air_gap {
-                    if let Ok(hosts) = self.bridge.fetch_fleet_hosts(&self.cfg) {
+                    if let Ok(mut hosts) = self.bridge.fetch_fleet_hosts(&self.cfg) {
                         if !hosts.is_empty() {
+                            if !self.cfg.onyx_bridge_url.trim().is_empty()
+                                && !hosts.iter().any(|h| h.id.eq_ignore_ascii_case("modesty"))
+                            {
+                                hosts.insert(
+                                    hosts.len().min(1),
+                                    FleetHostMeta {
+                                        id: "modesty".into(),
+                                        label: "Modesty".into(),
+                                        machine: "Onyx-Linux · Basalt TIR".into(),
+                                        is_local: false,
+                                        reachable: None,
+                                    },
+                                );
+                            }
                             self.fleet_hosts = hosts;
                         }
                     }
@@ -4822,6 +7008,250 @@ impl App {
                 self.render(display, Waveform::Gl16);
             }
             BtnAction::ArtRefresh => self.refresh_art_state(display),
+            // Reader (PDF / EPUB / MD / arXiv + Margin AI)
+            BtnAction::ReaderOpenFiles => {
+                self.screen = Screen::ReaderFiles;
+                if !self.cfg.air_gap {
+                    self.draw_busy_banner(display, "Scanning Reader library…");
+                    match self.bridge.reader_list_files(&self.cfg, &self.reader_file_query) {
+                        Ok(list) => self.reader_files = list,
+                        Err(e) => self.set_toast(format!("Library scan failed: {e}")),
+                    }
+                }
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ReaderSearchFiles => {
+                let q = self.reader_file_query.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Search Reader Library",
+                        "Filter PDFs, EPUBs, Markdown, DOCX by name…",
+                        "Search",
+                        &q,
+                    ),
+                    KeyboardTarget::ReaderSearch,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ReaderFetchArxiv => {
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Fetch arXiv Paper",
+                        "Enter arXiv ID (e.g. 2305.14314) or arxiv.org URL…",
+                        "Fetch PDF",
+                        "",
+                    ),
+                    KeyboardTarget::ReaderArxiv,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ReaderOpenFilePath(path) => {
+                self.open_reader_path(&path, display);
+            }
+            BtnAction::ReaderBackToPage => {
+                self.screen = Screen::Reader;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ReaderPrevPage => {
+                if self.reader_page > 1 {
+                    let target = self.reader_page - 1;
+                    self.load_reader_page(target, display);
+                }
+            }
+            BtnAction::ReaderNextPage => {
+                let total = self.reader_doc.as_ref().map(|d| d.page_count.max(1)).unwrap_or(1);
+                if self.reader_page < total {
+                    let target = self.reader_page + 1;
+                    self.load_reader_page(target, display);
+                }
+            }
+            BtnAction::ReaderUndo => {
+                self.reader_strokes.pop();
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ReaderClear => {
+                self.reader_strokes.clear();
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ReaderAskInk => {
+                self.submit_reader_ask("", display);
+            }
+            BtnAction::ReaderAskType => {
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Ask Margin AI",
+                        "e.g. Explain this proof, summarize page, quiz me…",
+                        "Ask Hermes",
+                        "",
+                    ),
+                    KeyboardTarget::ReaderAsk,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ReaderToggleDrawer => {
+                self.reader_drawer_open = !self.reader_drawer_open;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ReaderDrawerScrollUp => {
+                self.reader_drawer_scroll = self.reader_drawer_scroll.saturating_sub(6);
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::ReaderDrawerScrollDown => {
+                self.reader_drawer_scroll += 6;
+                self.render(display, Waveform::Du);
+            }
+            // Fleet Ops Mission Control
+            BtnAction::FleetRefresh => {
+                self.refresh_fleet_ops(display);
+            }
+            BtnAction::FleetSelectNode(id, label) => {
+                self.cfg.active_host = id;
+                self.cfg.active_host_label = label.clone();
+                self.bridge.reset();
+                self.save_cfg();
+                self.set_toast(format!("Switched active Hermes host to {label}."));
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::FleetDispatchNode(id) => {
+                self.fleet_dispatch_target = id.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        &format!("Send Directive to {id}"),
+                        "e.g. Check GPU status, summarize active jobs, run tests…",
+                        "Dispatch",
+                        "",
+                    ),
+                    KeyboardTarget::FleetDispatch,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            // Manga Reader
+            BtnAction::MangaRefresh => {
+                self.refresh_manga_series(display);
+            }
+            BtnAction::MangaSearchBtn => {
+                let q = self.manga_query.clone();
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Search Manga Series",
+                        "e.g. Berserk, Vagabond, Hunter, Trigun…",
+                        "Search",
+                        &q,
+                    ),
+                    KeyboardTarget::MangaSearch,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::MangaToggleSort => {
+                self.manga_sort_recent = !self.manga_sort_recent;
+                self.manga_shelf_page = 0;
+                self.refresh_manga_series(display);
+            }
+            BtnAction::MangaShelfPrev => {
+                if self.manga_shelf_page > 0 {
+                    self.manga_shelf_page -= 1;
+                    self.ensure_visible_manga_covers(display);
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::MangaShelfNext => {
+                let max_p = self.manga_series.len().max(1).div_ceil(6).saturating_sub(1);
+                if self.manga_shelf_page < max_p {
+                    self.manga_shelf_page += 1;
+                    self.ensure_visible_manga_covers(display);
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::MangaOpenSeries(series_id) => {
+                self.open_manga_series(&series_id, 1, display);
+            }
+            BtnAction::MangaContinueSeries(series_id, chapter_id, page) => {
+                if let Some(s) = self.manga_series.iter().find(|x| x.id == series_id).cloned() {
+                    self.manga_active_series = Some(s);
+                }
+                self.open_manga_chapter(&chapter_id, page, display);
+            }
+            BtnAction::MangaBackToSeries => {
+                self.screen = Screen::MangaSeries;
+                self.refresh_manga_series(display);
+            }
+            BtnAction::MangaBackToChapters => {
+                if let Some(sid) = self.manga_active_series.as_ref().map(|s| s.id.clone()) {
+                    let cur_p = self.manga_chapters_page.max(1);
+                    self.open_manga_series(&sid, cur_p, display);
+                } else {
+                    self.screen = Screen::MangaSeries;
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::MangaChaptersPrev => {
+                if self.manga_chapters_page > 1 {
+                    let prev = self.manga_chapters_page - 1;
+                    self.load_manga_chapters_page(prev, display);
+                }
+            }
+            BtnAction::MangaChaptersNext => {
+                if self.manga_chapters_page < self.manga_chapters_total_pages {
+                    let next = self.manga_chapters_page + 1;
+                    self.load_manga_chapters_page(next, display);
+                }
+            }
+            BtnAction::MangaJumpBtn => {
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "Jump to Chapter Number",
+                        "Enter chapter number (e.g. 42, 150, 216)…",
+                        "Jump",
+                        "",
+                    ),
+                    KeyboardTarget::MangaJumpChapter,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::MangaOpenChapter(chapter_id, page) => {
+                self.open_manga_chapter(&chapter_id, page, display);
+            }
+            BtnAction::MangaPagePrev => {
+                self.turn_manga_page(false, display);
+            }
+            BtnAction::MangaPageNext => {
+                self.turn_manga_page(true, display);
+            }
+            BtnAction::MangaPrevChapter => {
+                let prev_id = self.manga_prev_chapter_id.clone();
+                if !prev_id.is_empty() {
+                    self.open_manga_chapter(&prev_id, 1, display);
+                } else {
+                    self.set_toast("Already at the first chapter of this series.");
+                    self.render(display, Waveform::Du);
+                }
+            }
+            BtnAction::MangaNextChapter => {
+                let next_id = self.manga_next_chapter_id.clone();
+                if !next_id.is_empty() {
+                    self.open_manga_chapter(&next_id, 1, display);
+                } else {
+                    self.set_toast("Reached the latest chapter in this series!");
+                    self.render(display, Waveform::Du);
+                }
+            }
+            BtnAction::MangaToggleRtl => {
+                self.manga_rtl = !self.manga_rtl;
+                self.set_toast(if self.manga_rtl {
+                    "Manga RTL Mode ON · Tap Left = Next Page"
+                } else {
+                    "LTR Mode ON · Tap Right = Next Page"
+                });
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::MangaToggleHud => {
+                self.manga_hud_open = !self.manga_hud_open;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::MangaFlashRefresh => {
+                self.manga_view.reset();
+                self.render(display, Waveform::Gc16Full);
+            }
             // Lists / Viewer
             BtnAction::SelectSession(id) => self.open_session(&id, display),
             BtnAction::SelectArtwork(id) => {
@@ -4903,6 +7333,14 @@ impl App {
                         self.paper_view.zoom_by(crect, 0.8);
                         self.render(display, Waveform::Gl16);
                     }
+                    Screen::Reader => {
+                        self.reader_view.zoom_by(crect, 0.8);
+                        self.render(display, Waveform::Gl16);
+                    }
+                    Screen::MangaPage => {
+                        self.manga_view.zoom_by(crect, 0.8);
+                        self.render(display, Waveform::Gl16);
+                    }
                     Screen::Newspaper => {
                         self.news_view.zoom_by(crect, 0.8);
                         self.render(display, Waveform::Gl16);
@@ -4918,6 +7356,14 @@ impl App {
                 match self.screen {
                     Screen::Paper => {
                         self.paper_view.reset();
+                        self.render(display, Waveform::Gl16);
+                    }
+                    Screen::Reader => {
+                        self.reader_view.reset();
+                        self.render(display, Waveform::Gl16);
+                    }
+                    Screen::MangaPage => {
+                        self.manga_view.reset();
                         self.render(display, Waveform::Gl16);
                     }
                     Screen::Newspaper => {
@@ -4936,6 +7382,18 @@ impl App {
                 match self.screen {
                     Screen::Paper => {
                         self.paper_view.zoom_by(crect, 1.25);
+                        self.render(display, Waveform::Gl16);
+                    }
+                    Screen::Reader => {
+                        self.reader_view.zoom_by(crect, 1.25);
+                        self.render(display, Waveform::Gl16);
+                    }
+                    Screen::MangaPage => {
+                        if self.manga_view.zoom >= 2.2 {
+                            self.manga_view.reset();
+                        } else {
+                            self.manga_view.zoom_by(crect, 1.35);
+                        }
                         self.render(display, Waveform::Gl16);
                     }
                     Screen::Newspaper => {
@@ -5087,6 +7545,7 @@ impl App {
         }
     }
 
+
     fn handle_action_open_chat_list(&mut self, display: &mut Display) {
         self.draw_busy_banner(display, "Loading chat history…");
         if let Ok(list) = self.bridge.list_sessions(&self.cfg) {
@@ -5116,11 +7575,25 @@ impl App {
                 self.render(display, Waveform::Gl16);
             }
             KeyboardTarget::BuilderPrompt => {
-                if text.trim().is_empty() {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
                     self.render(display, Waveform::Gl16);
                     return;
                 }
-                self.send_builder_prompt(text.trim(), display);
+                if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && !trimmed.contains(char::is_whitespace)
+                {
+                    self.open_builder_url(trimmed, display);
+                } else {
+                    self.send_builder_prompt(trimmed, display);
+                }
+            }
+            KeyboardTarget::DesktopType => {
+                if text.is_empty() {
+                    self.render(display, Waveform::Gl16);
+                    return;
+                }
+                self.send_desktop_input("type", None, None, Some(&text), None, display);
             }
             KeyboardTarget::BuilderLabel => {
                 let clean = text.trim();
@@ -5233,6 +7706,59 @@ impl App {
                 let mode = if self.art_image.is_some() { "edit" } else { "generate" };
                 self.submit_art(mode, text.trim(), display);
             }
+            KeyboardTarget::ReaderSearch => {
+                self.reader_file_query = text.trim().to_string();
+                if !self.cfg.air_gap {
+                    if let Ok(list) = self.bridge.reader_list_files(&self.cfg, &self.reader_file_query) {
+                        self.reader_files = list;
+                    }
+                }
+                self.screen = Screen::ReaderFiles;
+                self.render(display, Waveform::Gl16);
+            }
+            KeyboardTarget::ReaderArxiv => {
+                let q = text.trim();
+                if !q.is_empty() {
+                    self.fetch_reader_arxiv(q, display);
+                } else {
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            KeyboardTarget::ReaderAsk => {
+                let q = text.trim();
+                if !q.is_empty() {
+                    self.submit_reader_ask(q, display);
+                } else {
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            KeyboardTarget::MangaSearch => {
+                self.manga_query = text.trim().to_string();
+                self.manga_shelf_page = 0;
+                self.refresh_manga_series(display);
+            }
+            KeyboardTarget::MangaJumpChapter => {
+                let q = text.trim();
+                if !q.is_empty() {
+                    self.jump_manga_chapter(q, display);
+                } else {
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            KeyboardTarget::FleetDispatch => {
+                let q = text.trim();
+                if !q.is_empty() {
+                    self.submit_fleet_dispatch(q, display);
+                } else {
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            KeyboardTarget::GamesAiConnectionsTheme => {
+                self.generate_ai_connections(text.trim(), display);
+            }
+            KeyboardTarget::GamesAiCrosswordTheme => {
+                self.generate_ai_crossword(text.trim(), display);
+            }
             KeyboardTarget::SettingBridgeUrl => {
                 self.cfg.bridge_url = text.trim().trim_end_matches('/').to_string();
                 self.bridge.reset();
@@ -5275,6 +7801,7 @@ impl App {
         }
     }
 
+
     // ---- Bridge & Offline Outbox Flows ------------------------------------
 
     fn should_queue_offline(&self, err: &str) -> bool {
@@ -5312,6 +7839,7 @@ impl App {
         }
     }
 
+
     fn load_paper_page(&mut self, idx: usize) {
         if idx >= self.paper_pages.len() {
             return;
@@ -5333,6 +7861,7 @@ impl App {
             self.ensure_paper_attachment_canvas(&f);
         }
     }
+
 
     fn flip_paper_attachment_page(&mut self, idx: usize, delta: i32, display: &mut Display) {
         let Some(att) = self.paper_attachments.get(idx).cloned() else {
@@ -5421,6 +7950,7 @@ impl App {
         }
     }
 
+
     fn paper_next_page(&mut self, display: &mut Display) {
         self.sync_current_paper_page();
         self.store.save_paper_pages(&self.paper_pages);
@@ -5432,6 +7962,7 @@ impl App {
             self.start_new_paper(display);
         }
     }
+
 
     fn start_new_paper(&mut self, display: &mut Display) {
         // Save the current page & its session first, then append a fresh page with its OWN conversation session!
@@ -5528,6 +8059,7 @@ impl App {
             }
         }
     }
+
 
     fn send_paper_payload(
         &mut self,
@@ -5637,6 +8169,7 @@ impl App {
         };
         self.live_revision = meta.revision;
         self.live_title = meta.title.clone();
+        self.live_origin = meta.origin.filter(|o| o.is_present());
         if meta.title.eq_ignore_ascii_case("Blank page") || meta.title.is_empty() {
             self.live_image = None;
             self.live_html_source.clear();
@@ -5662,6 +8195,7 @@ impl App {
             self.builder_active_page_id = resp.active_id;
         }
     }
+
 
     fn deploy_builder_current(&mut self, display: &mut Display) {
         if self.cfg.air_gap {
@@ -5698,6 +8232,7 @@ impl App {
         }
     }
 
+
     fn fork_deployed_artifact(&mut self, slug: &str, display: &mut Display) {
         if self.cfg.air_gap {
             self.set_toast("Air-Gap Mode is active.");
@@ -5709,6 +8244,7 @@ impl App {
             Ok((meta, resp)) => {
                 self.live_revision = meta.revision;
                 self.live_title = meta.title;
+                self.live_origin = meta.origin.filter(|o| o.is_present());
                 self.builder_pages = resp.pages;
                 self.builder_deployed = resp.deployed;
                 self.builder_active_page_id = resp.active_id;
@@ -5724,6 +8260,7 @@ impl App {
             }
         }
     }
+
 
     fn unpublish_deployed_artifact(&mut self, slug: &str, display: &mut Display) {
         if self.cfg.air_gap {
@@ -5861,7 +8398,507 @@ impl App {
         }
     }
 
+
     // ---- Dedicated Excel / Sheets Flows (Formulas + Citations + AI) -------
+
+    fn open_reader(&mut self, display: &mut Display) {
+        self.screen = Screen::Reader;
+        if self.reader_doc.is_none() && !self.cfg.air_gap {
+            self.render(display, Waveform::Gl16);
+            self.draw_busy_banner(display, "Loading Reader library…");
+            if let Ok(list) = self.bridge.reader_list_files(&self.cfg, "") {
+                self.reader_files = list;
+            }
+        }
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn open_reader_path(&mut self, path: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to open host documents.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Opening document…");
+        match self.bridge.reader_open(&self.cfg, path) {
+            Ok(doc) => {
+                let page = doc.last_page.max(1);
+                self.reader_doc = Some(doc);
+                self.reader_page = page;
+                self.reader_strokes.clear();
+                self.reader_view.reset();
+                self.reader_margin_reply.clear();
+                self.reader_drawer_open = false;
+                self.screen = Screen::Reader;
+                self.load_reader_page(page, display);
+            }
+            Err(e) => {
+                self.set_toast(format!("Reader open failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+
+    fn fetch_reader_arxiv(&mut self, id_or_url: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to fetch arXiv PDFs.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, &format!("Downloading arXiv {id_or_url}…"));
+        match self.bridge.reader_arxiv(&self.cfg, id_or_url) {
+            Ok(doc) => {
+                let page = doc.last_page.max(1);
+                self.reader_doc = Some(doc);
+                self.reader_page = page;
+                self.reader_strokes.clear();
+                self.reader_view.reset();
+                self.reader_margin_reply.clear();
+                self.reader_drawer_open = false;
+                self.screen = Screen::Reader;
+                self.load_reader_page(page, display);
+            }
+            Err(e) => {
+                self.set_toast(format!("arXiv fetch failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+
+    fn load_reader_page(&mut self, page: usize, display: &mut Display) {
+        let Some(doc_id) = self.reader_doc.as_ref().map(|d| d.id.clone()) else {
+            return;
+        };
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to load document pages.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let target = page.max(1);
+        self.draw_busy_banner(display, &format!("Rendering page {target}…"));
+        match self.bridge.reader_render_page(&self.cfg, &doc_id, target, display.width()) {
+            Ok(bytes) => {
+                match Canvas::decode_image(&bytes) {
+                    Ok(img) => {
+                        self.reader_image = Some(img);
+                        self.reader_page = target;
+                        self.reader_strokes.clear();
+                        self.reader_view.reset();
+                    }
+                    Err(e) => self.set_toast(format!("Page decode failed: {e}")),
+                }
+            }
+            Err(e) => self.set_toast(format!("Page render failed: {e}")),
+        }
+        self.render(display, Waveform::Gc16Full);
+    }
+
+    fn submit_reader_ask(&mut self, prompt: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect for Margin AI.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let (doc_id, title) = match self.reader_doc.as_ref() {
+            Some(d) => (d.id.clone(), d.title.clone()),
+            None => {
+                self.set_toast("Open a document first to use Margin AI.");
+                self.render(display, Waveform::Du);
+                return;
+            }
+        };
+        if prompt.trim().is_empty() && self.reader_strokes.is_empty() {
+            self.set_toast("Circle/underline on the page or tap Ask AI to type a question.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let png_bytes = if !self.reader_strokes.is_empty() {
+            let crect = self.canvas_rect;
+            let local = Rect::new(0, 0, crect.w.max(600), crect.h.max(600));
+            let mut comp = Canvas::new(local.w as usize, local.h as usize);
+            if let Some(ref img) = self.reader_image {
+                comp.blit_viewport_gray(img, local, self.reader_view.zoom, self.reader_view.pan_x, self.reader_view.pan_y);
+            }
+            for s in &self.reader_strokes {
+                draw_stroke_view(&mut comp, local, s, self.reader_view, None);
+            }
+            comp.encode_png().ok()
+        } else {
+            None
+        };
+        self.draw_busy_banner(
+            display,
+            &format!("{} is reading page {}…", self.cfg.active_host_label(), self.reader_page),
+        );
+        match self.bridge.reader_ask(&self.cfg, &doc_id, &title, self.reader_page, prompt, png_bytes.as_deref()) {
+            Ok(reply) => {
+                self.reader_margin_reply = reply;
+                self.reader_drawer_open = true;
+                self.reader_drawer_scroll = 0;
+                self.render(display, Waveform::Gl16);
+            }
+            Err(e) => {
+                self.set_toast(format!("Margin AI failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+
+    // ---- Fleet Ops Mission Control Flows ----------------------------------
+
+    fn open_manga(&mut self, display: &mut Display) {
+        self.screen = Screen::MangaSeries;
+        self.render(display, Waveform::Gl16);
+        self.refresh_manga_series(display);
+    }
+
+    fn refresh_manga_series(&mut self, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to load Manga series library.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Loading Manga series shelf…");
+        let sort = if self.manga_sort_recent { "recent" } else { "alpha" };
+        match self.bridge.manga_list_series(&self.cfg, &self.manga_query, sort) {
+            Ok(list) => {
+                self.manga_series = list;
+                self.ensure_visible_manga_covers(display);
+            }
+            Err(e) => self.set_toast(format!("Manga library failed: {e}")),
+        }
+        self.screen = Screen::MangaSeries;
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn ensure_visible_manga_covers(&mut self, _display: &mut Display) {
+        let start = self.manga_shelf_page * 6;
+        let ids: Vec<String> = self
+            .manga_series
+            .iter()
+            .skip(start)
+            .take(6)
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in ids {
+            if self.manga_cover_cache.contains_key(&sid) {
+                continue;
+            }
+            if let Some(disk_cov) = self.store.load_manga_cover(&sid) {
+                self.manga_cover_cache.insert(sid, disk_cov);
+                continue;
+            }
+            if !self.cfg.air_gap {
+                if let Ok(bytes) = self.bridge.manga_fetch_cover(&self.cfg, &sid, 420) {
+                    if let Ok(img) = Canvas::decode_image(&bytes) {
+                        self.store.save_manga_cover(&sid, &bytes);
+                        self.manga_cover_cache.insert(sid, img);
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_manga_series(&mut self, series_id: &str, page: usize, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to browse chapters.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        if !self.manga_cover_cache.contains_key(series_id) {
+            if let Some(cov) = self.store.load_manga_cover(series_id) {
+                self.manga_cover_cache.insert(series_id.to_string(), cov);
+            } else if let Ok(bytes) = self.bridge.manga_fetch_cover(&self.cfg, series_id, 420) {
+                if let Ok(img) = Canvas::decode_image(&bytes) {
+                    self.store.save_manga_cover(series_id, &bytes);
+                    self.manga_cover_cache.insert(series_id.to_string(), img);
+                }
+            }
+        }
+        self.draw_busy_banner(display, "Loading chapters…");
+        match self.bridge.manga_series_detail(&self.cfg, series_id, page, 24) {
+            Ok(detail) => {
+                self.manga_active_series = Some(detail.series);
+                self.manga_chapters = detail.chapters;
+                self.manga_chapters_page = detail.page.max(1);
+                self.manga_chapters_total_pages = detail.total_pages.max(1);
+                self.screen = Screen::MangaChapters;
+            }
+            Err(e) => self.set_toast(format!("Series load failed: {e}")),
+        }
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn load_manga_chapters_page(&mut self, page: usize, display: &mut Display) {
+        if let Some(sid) = self.manga_active_series.as_ref().map(|s| s.id.clone()) {
+            self.open_manga_series(&sid, page, display);
+        }
+    }
+
+    fn jump_manga_chapter(&mut self, query: &str, display: &mut Display) {
+        let Some(sid) = self.manga_active_series.as_ref().map(|s| s.id.clone()) else {
+            return;
+        };
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to jump chapters.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, &format!("Jumping to Ch. {query}…"));
+        match self.bridge.manga_jump_chapter(&self.cfg, &sid, query) {
+            Ok(ch) => {
+                self.open_manga_chapter(&ch.id, 1, display);
+            }
+            Err(e) => {
+                self.set_toast(format!("Jump failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+    fn open_manga_chapter(&mut self, chapter_id: &str, page: usize, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to stream manga pages.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let target_pg = page.max(1);
+        self.draw_busy_banner(display, &format!("Loading page {target_pg}…"));
+        match self
+            .bridge
+            .manga_fetch_page(&self.cfg, chapter_id, target_pg, display.width(), display.height())
+        {
+            Ok(resp) => match Canvas::decode_image(&resp.bytes) {
+                Ok(img) => {
+                    self.manga_chapter_id = chapter_id.to_string();
+                    self.manga_page_num = resp.page;
+                    self.manga_page_count = resp.page_count.max(1);
+                    if !resp.series_title.is_empty() {
+                        self.manga_series_title = resp.series_title;
+                    }
+                    if !resp.chapter_label.is_empty() {
+                        self.manga_chapter_label = resp.chapter_label;
+                    }
+                    self.manga_prev_chapter_id = resp.prev_chapter_id;
+                    self.manga_next_chapter_id = resp.next_chapter_id;
+                    self.manga_page_image = Some(img);
+                    self.manga_view.reset();
+                    self.screen = Screen::MangaPage;
+                    self.render(display, Waveform::Gc16Full);
+                    return;
+                }
+                Err(e) => self.set_toast(format!("Manga image decode failed: {e}")),
+            },
+            Err(e) => self.set_toast(format!("Manga page load failed: {e}")),
+        }
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn turn_manga_page(&mut self, forward: bool, display: &mut Display) {
+        if self.manga_chapter_id.is_empty() {
+            return;
+        }
+        let cid = self.manga_chapter_id.clone();
+        if forward {
+            if self.manga_page_num < self.manga_page_count {
+                self.open_manga_chapter(&cid, self.manga_page_num + 1, display);
+            } else {
+                let next_ch = self.manga_next_chapter_id.clone();
+                if !next_ch.is_empty() {
+                    self.set_toast("Advancing to next chapter…");
+                    self.open_manga_chapter(&next_ch, 1, display);
+                } else {
+                    self.set_toast("End of series reached!");
+                    self.render(display, Waveform::Du);
+                }
+            }
+        } else if self.manga_page_num > 1 {
+            self.open_manga_chapter(&cid, self.manga_page_num - 1, display);
+        } else {
+            let prev_ch = self.manga_prev_chapter_id.clone();
+            if !prev_ch.is_empty() {
+                self.set_toast("Opening previous chapter…");
+                self.open_manga_chapter(&prev_ch, 1, display);
+            } else {
+                self.set_toast("At Page 1 of the first chapter.");
+                self.render(display, Waveform::Du);
+            }
+        }
+    }
+
+    fn open_fleet_ops(&mut self, display: &mut Display) {
+        self.screen = Screen::FleetOps;
+        self.render(display, Waveform::Gl16);
+        self.refresh_fleet_ops(display);
+    }
+
+    fn refresh_fleet_ops(&mut self, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to probe live fleet machines.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Probing Hermes fleet & workstation vitals…");
+        match self.bridge.fleet_ops_snapshot(&self.cfg) {
+            Ok(snap) => {
+                self.fleet_ops = Some(snap);
+            }
+            Err(e) => {
+                self.set_toast(format!("Fleet Ops probe failed: {e}"));
+            }
+        }
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn submit_fleet_dispatch(&mut self, prompt: &str, display: &mut Display) {
+        if self.cfg.air_gap {
+            self.set_toast("Air-Gap ON · Connect to dispatch directives.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        let target = if self.fleet_dispatch_target.is_empty() {
+            self.cfg.active_host.clone()
+        } else {
+            self.fleet_dispatch_target.clone()
+        };
+        self.draw_busy_banner(display, &format!("Dispatching directive to {target}…"));
+        match self.bridge.fleet_ops_dispatch(&self.cfg, &target, prompt) {
+            Ok(resp) => {
+                self.fleet_dispatch_host = format!("{} · {}ms", resp.host, resp.latency_ms);
+                self.fleet_dispatch_reply = resp.reply;
+                self.render(display, Waveform::Gl16);
+            }
+            Err(e) => {
+                self.set_toast(format!("Dispatch failed: {e}"));
+                self.render(display, Waveform::Gl16);
+            }
+        }
+    }
+
+
+    // ---- Hermes Arcade / Games Flows --------------------------------------
+
+    fn handle_game_tap(&mut self, x: i32, y: i32, tool: Option<PenTool>, display: &mut Display) {
+        if let Some(prev) = self.last_tap_at {
+            if prev.elapsed().as_millis() < 90 {
+                return;
+            }
+        }
+        self.last_tap_at = Some(Instant::now());
+
+        if self.toast.is_some() && self.keyboard.is_none() {
+            let tr = Self::toast_box_rect(display.width(), display.height());
+            if tr.contains(x, y) {
+                self.toast = None;
+                self.render(display, Waveform::Du);
+                return;
+            }
+        }
+
+        let cmd = self.games.handle_tap(x, y, tool);
+        if self.screen == Screen::GamesHub && cmd == GameCommand::RedrawFull {
+            self.screen = Screen::GamePlay;
+            self.render(display, Waveform::Gc16Full);
+            return;
+        }
+        self.apply_game_command(cmd, display);
+    }
+
+    fn apply_game_command(&mut self, cmd: GameCommand, display: &mut Display) {
+        match cmd {
+            GameCommand::None => {}
+            GameCommand::Redraw => {
+                self.render(display, Waveform::Du);
+            }
+            GameCommand::RedrawFull => {
+                self.render(display, Waveform::Gl16);
+            }
+            GameCommand::BackToHub => {
+                self.screen = Screen::GamesHub;
+                self.render(display, Waveform::Gl16);
+            }
+            GameCommand::GoHome => {
+                self.screen = Screen::Home;
+                self.render(display, Waveform::Gl16);
+            }
+            GameCommand::Toast(msg) => {
+                self.set_toast(msg);
+                self.render(display, Waveform::Du);
+            }
+            GameCommand::StatsChanged => {
+                self.store.save_game_stats(&self.games.stats);
+                self.render(display, Waveform::Gl16);
+            }
+            GameCommand::AiGenerateConnections => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Use Next Pack for 12 built-in offline packs!");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "AI Connections Theme",
+                        "Optional theme (e.g. 'Space', 'Jazz', or leave blank)…",
+                        "Generate",
+                        "",
+                    ),
+                    KeyboardTarget::GamesAiConnectionsTheme,
+                ));
+                self.render(display, Waveform::Du);
+            }
+            GameCommand::AiGenerateCrossword => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Use Next Mini for 8 built-in offline puzzles!");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.keyboard = Some((
+                    OnScreenKeyboard::new(
+                        "AI Mini Crossword Theme",
+                        "Optional theme (e.g. 'Cooking', 'Sci-Fi', or leave blank)…",
+                        "Generate",
+                        "",
+                    ),
+                    KeyboardTarget::GamesAiCrosswordTheme,
+                ));
+                self.render(display, Waveform::Du);
+            }
+        }
+    }
+
+
+    fn generate_ai_connections(&mut self, theme: &str, display: &mut Display) {
+        self.draw_busy_banner(display, "Hermes is crafting a fresh Connections pack…");
+        match self.bridge.games_generate_connections(&self.cfg, theme) {
+            Ok(puz) => {
+                let idx = self.games.connections.pack_idx;
+                let mut rng = self.games.rng_state;
+                self.games.connections = crate::games::ConnectionsState::from_puzzle(idx, puz, &mut rng);
+                self.games.rng_state = rng;
+                self.set_toast("Fresh AI Connections pack ready!");
+            }
+            Err(e) => self.set_toast(format!("AI pack failed: {e}")),
+        }
+        self.screen = Screen::GamePlay;
+        self.render(display, Waveform::Gl16);
+    }
+
+    fn generate_ai_crossword(&mut self, theme: &str, display: &mut Display) {
+        self.draw_busy_banner(display, "Hermes is crafting a fresh 5x5 Mini Crossword…");
+        match self.bridge.games_generate_crossword(&self.cfg, theme) {
+            Ok(puz) => {
+                let idx = self.games.crossword.idx;
+                self.games.crossword = crate::games::CrosswordState::from_puzzle(idx, puz);
+                self.set_toast("Fresh AI Mini Crossword ready!");
+            }
+            Err(e) => self.set_toast(format!("AI Mini failed: {e}")),
+        }
+        self.screen = Screen::GamePlay;
+        self.render(display, Waveform::Gl16);
+    }
 
     fn open_sheets(&mut self, display: &mut Display) {
         self.screen = Screen::Sheets;
@@ -5951,6 +8988,7 @@ impl App {
         }
     }
 
+
     fn refresh_builder_page(&mut self, display: &mut Display) {
         if self.cfg.air_gap {
             self.bridge_status = "Air-Gapped".to_string();
@@ -6000,6 +9038,7 @@ impl App {
         }
     }
 
+
     fn send_builder_prompt(&mut self, prompt: &str, display: &mut Display) {
         // If user also sketched wireframes/markups or placed labels on the canvas, include them!
         let has_ink = !self.builder_strokes.is_empty() || !self.builder_labels.is_empty();
@@ -6048,19 +9087,37 @@ impl App {
             return;
         }
 
-        self.draw_busy_banner(
-            display,
-            if self.live_image.is_some() {
-                "Hermes is updating your HTML page…"
-            } else {
-                "Hermes is building your HTML page…"
-            },
-        );
+        let active_origin = self.live_origin.clone().filter(|o| o.is_present());
+        let busy_msg = match &active_origin {
+            Some(orig) => format!("Sending back to {}…", orig.display_label()),
+            None if self.live_image.is_some() => "Hermes is updating your HTML page…".to_string(),
+            None => "Hermes is building your HTML page…".to_string(),
+        };
+        self.draw_busy_banner(display, &busy_msg);
         let sess_id = self.cfg.active_builder_session().to_string();
-        match self.bridge.send_note(&self.cfg, &sess_id, prompt, png, Some("build"), &rev) {
+        let send_intent = if active_origin.is_some() {
+            Some("page-reply")
+        } else {
+            Some("build")
+        };
+        match self.bridge.send_note_with_origin(
+            &self.cfg,
+            &sess_id,
+            prompt,
+            png,
+            send_intent,
+            &rev,
+            active_origin.as_ref(),
+        ) {
             Ok(reply) => {
                 self.bridge_status = "Online".to_string();
-                if !reply.session_id.is_empty() {
+                let routed_to_origin = reply
+                    .routed_origin
+                    .as_ref()
+                    .filter(|o| o.is_present())
+                    .or(active_origin.as_ref())
+                    .cloned();
+                if routed_to_origin.is_none() && !reply.session_id.is_empty() {
                     self.cfg.set_active_builder_session(reply.session_id.clone());
                     self.save_cfg();
                 }
@@ -6073,7 +9130,10 @@ impl App {
                 if reply.page_changed {
                     self.sync_builder_render_and_source(display);
                     let summary = if reply.text.trim().is_empty() {
-                        "HTML page updated!".to_string()
+                        match &routed_to_origin {
+                            Some(orig) => format!("Updated page from {}!", orig.display_label()),
+                            None => "HTML page updated!".to_string(),
+                        }
                     } else {
                         reply.text.trim().to_string()
                     };
@@ -6082,9 +9142,15 @@ impl App {
                     self.render(display, Waveform::Gc16Full);
                 } else {
                     let summary = if reply.text.trim().is_empty() {
-                        "Hermes replied (HTML unchanged).".to_string()
+                        match &routed_to_origin {
+                            Some(orig) => format!("Sent back to {}.", orig.display_label()),
+                            None => "Hermes replied (HTML unchanged).".to_string(),
+                        }
                     } else {
-                        reply.text.trim().to_string()
+                        match &routed_to_origin {
+                            Some(orig) => format!("{} → {}", orig.display_source(), reply.text.trim()),
+                            None => reply.text.trim().to_string(),
+                        }
                     };
                     self.set_toast(summary);
                     self.screen = Screen::Builder;
@@ -6117,6 +9183,7 @@ impl App {
             }
         }
     }
+
 
     fn open_builder_pages(&mut self, display: &mut Display) {
         if !self.cfg.air_gap {
@@ -6185,6 +9252,7 @@ impl App {
         self.cfg.builder_session_id.clear();
         self.save_cfg();
         self.live_title.clear();
+        self.live_origin = None;
         self.live_image = None;
         self.live_html_source.clear();
         self.builder_strokes.clear();
@@ -6209,6 +9277,7 @@ impl App {
             Ok((meta, resp)) => {
                 self.live_revision = meta.revision;
                 self.live_title = meta.title;
+                self.live_origin = meta.origin.filter(|o| o.is_present());
                 self.builder_pages = resp.pages;
                 self.builder_deployed = resp.deployed;
                 self.builder_active_page_id = resp.active_id;
@@ -6241,6 +9310,7 @@ impl App {
             }
         }
     }
+
 
     fn delete_builder_page(&mut self, id: &str, display: &mut Display) {
         if self.cfg.air_gap {
@@ -6294,6 +9364,7 @@ impl App {
             }
         }
     }
+
 
     fn refresh_art_state(&mut self, display: &mut Display) {
         if self.cfg.air_gap {
@@ -6436,6 +9507,7 @@ impl App {
             }
         }
     }
+
 
     fn sync_outbox(&mut self, display: &mut Display) {
         if self.cfg.air_gap {
@@ -6585,6 +9657,7 @@ fn split_bold_lead(s: &str) -> (String, String) {
             }
         }
     }
+
     (String::new(), strip_inline_md(trimmed))
 }
 
@@ -6666,6 +9739,7 @@ fn clean_reply_for_paper(raw: &str) -> String {
             return strip_you_wrote_line(&joined);
         }
     }
+
     trimmed = trimmed.trim();
     strip_you_wrote_line(trimmed)
 }
@@ -6680,6 +9754,7 @@ fn strip_you_wrote_line(s: &str) -> String {
             }
         }
     }
+
     s.to_string()
 }
 
@@ -6699,6 +9774,7 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
             max_y = max_y.max(y + r);
         }
     }
+
     if min_x > max_x || min_y > max_y {
         return Err("No ink points to export".to_string());
     }
@@ -6739,6 +9815,7 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
             clean.draw_thick_line(sx0, sy0, sx1, sy1, st, BLACK);
         }
     }
+
     clean.encode_png()
 }
 
@@ -6762,6 +9839,7 @@ fn export_paper_markup_composite_png(
             max_y = max_y.max(y + r);
         }
     }
+
     let pad = 28;
     let raw_w = ((max_x - min_x) + pad * 2).max(320);
     let raw_h = ((max_y - min_y) + pad * 2).max(240);
@@ -6822,6 +9900,7 @@ fn export_paper_markup_composite_png(
             comp.draw_thick_line(sx0, sy0, sx1, sy1, st, BLACK);
         }
     }
+
     comp.encode_png()
 }
 
@@ -7042,4 +10121,21 @@ fn add_thousands_commas(digits: &str) -> String {
         out.push(*ch);
     }
     out
+}
+
+fn home_art_path(cfg_path: &Path) -> PathBuf {
+    cfg_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/mnt/us/hermes-shell"))
+        .join("home-art.png")
+}
+
+fn load_home_art(cfg_path: &Path) -> Option<Canvas> {
+    let custom = home_art_path(cfg_path);
+    if let Ok(bytes) = std::fs::read(&custom) {
+        if let Ok(img) = Canvas::decode_image(&bytes) {
+            return Some(img);
+        }
+    }
+    Canvas::decode_image(HOME_ART_PNG).ok()
 }

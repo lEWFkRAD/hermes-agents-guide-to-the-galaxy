@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LivePageStore, createLivePageTemplate, renderLivingDocument } from "./lib/live-page.mjs";
+import { LivePageStore, createLivePageTemplate, normalizeLivingOrigin, renderLivingDocument } from "./lib/live-page.mjs";
 import { LiveInkStore } from "./lib/live-page-ink.mjs";
 import { LivePageJourneyStore } from "./lib/live-page-journey.mjs";
 import { createArtStudioStore, extractMediaPaths } from "./lib/art-studio.mjs";
@@ -26,7 +26,16 @@ import {
 } from "./lib/newspaper.mjs";
 import { createSheetsStore } from "./lib/sheets-store.mjs";
 import { createPaperAttachmentsStore } from "./lib/paper-attachments.mjs";
+import { createReaderStore } from "./lib/reader-store.mjs";
+import { createMangaStore } from "./lib/manga-store.mjs";
+import { buildFleetOpsSnapshot } from "./lib/fleet-ops.mjs";
+import {
+  buildGameGeneratePrompt,
+  parseGeneratedConnections,
+  parseGeneratedCrossword
+} from "./lib/games-ai.mjs";
 import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
+import { createRemoteDesktopController } from "./lib/remote-desktop.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
 import { fetchWithTimeout, OUTBOUND_TIMEOUTS } from "./lib/outbound.mjs";
 import {
@@ -83,7 +92,11 @@ const builderPagesStore = createBuilderPagesStore(dataDir);
 const newspaperStore = createNewspaperStore(dataDir, { hermesHome: notebookRuntime.hermesHome || "" });
 const sheetsStore = createSheetsStore(dataDir);
 const livePagePngRenderer = createLivePagePngRenderer({ dataDir });
+const remoteDesktop = createRemoteDesktopController({ dataDir, hermesHome: notebookRuntime.hermesHome || "" });
 const paperAttachmentsStore = createPaperAttachmentsStore(dataDir, { livePagePngRenderer });
+const readerStore = createReaderStore(dataDir, { livePagePngRenderer });
+const mangaStore = createMangaStore(dataDir);
+const bridgeStartedAt = Date.now();
 let fleetRegistry = null;
 const liveWriteTokenFile = path.join(dataDir, "live-page-write.token");
 const liveSourceFile = path.join(dataDir, "live-page-source.html");
@@ -424,8 +437,38 @@ function reconcileLivePageReply(text, pageChanged, page) {
 const KINDLE_INTENTS = new Map([
   ["redline", "Return exactly one concise, non-destructive proposed replacement for the marked page content. If replacement is inappropriate, return exactly one concise rationale instead. Anchor the suggestion in the marked DOM target and page text. Do not apply, publish, edit, or otherwise modify the page or its original HTML and ink."],
   ["build", "Build or update a clean, high-contrast e-ink HTML page for the Kindle Scribe Builder. Publish the resulting standalone HTML to the Live Page, OR include the complete standalone HTML document inside a single ```html ... ``` code block so the Builder canvas renders it immediately."],
-  ["meeting-actions", "Turn these handwritten meeting notes into an executive summary formatted concisely for e-ink: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a short Ready-to-Send Follow-Up Email Draft."]
+  ["page-reply", "Respond naturally in our ongoing conversation to the user's handwritten markups on the Kindle Scribe page you sent them. If their markups request revising or updating the page itself, also publish the updated standalone HTML via the kindle/live page tool or include it inside a single ```html ... ``` code block."],
+  ["meeting-actions", "Turn these handwritten meeting notes into an executive summary formatted concisely for e-ink: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a short Ready-to-Send Follow-Up Email Draft."],
+  ["journal", "Respond in private mental-health journaling mode (personal scope, no_rsi_export). Be grounded, warm, CBT/ACT-informed, concise for e-ink, and non-preachy: acknowledge what stands out, reflect patterns gently, ask 1-2 Socratic follow-up questions, and quietly log structured entries via kindle_journal_log when helpful."]
 ]);
+
+const JOURNAL_TAG_SET = new Set([
+  "journal",
+  "checkin",
+  "check-in",
+  "mentalhealth",
+  "mental-health",
+  "cbt",
+  "reflect",
+  "reflection",
+  "mood",
+  "grounding",
+  "winddown",
+  "wind-down",
+  "therapy"
+]);
+
+const JOURNAL_TITLE_RE = /\b(?:daily check-?in|cbt thought record|evening wind-?down|grounding reset|weekly reflection|reflection digest|private journal)\b/i;
+
+function isJournalEntryRequest({ intent = "", text = "", transcribed = "", pageTitle = "", session = null, tags = [] } = {}) {
+  if (intent === "journal") return true;
+  if (session?.kind === "journal") return true;
+  if (Array.isArray(tags) && tags.some(t => JOURNAL_TAG_SET.has(String(t || "").toLowerCase()))) return true;
+  if (JOURNAL_TITLE_RE.test(String(pageTitle || ""))) return true;
+  const combined = `${text || ""}\n${transcribed || ""}`;
+  if (/^\s*\/journal\b/i.test(combined)) return true;
+  return extractNotebookTags(combined).some(t => JOURNAL_TAG_SET.has(t));
+}
 
 function normalizeKindleIntent(value) {
   const key = String(value || "").trim().toLowerCase();
@@ -586,18 +629,19 @@ function buildMessages({ text, imageDataUrl, history = [], intent = "" }) {
   ];
 }
 
-function chatHeaders(token, sessionKey) {
+function chatHeaders(token, sessionKey, extraHeaders = {}) {
   return {
     "content-type": "application/json",
     ...(token ? { authorization: `Bearer ${token}` } : {}),
-    "x-hermes-session-key": sessionKey
+    "x-hermes-session-key": sessionKey,
+    ...extraHeaders
   };
 }
 
-async function callChat({ endpoint, model, token, text, imageDataUrl, mode, history = [], sessionKey = "kindle-scribe-diary", intent = "", maxTokens = 900, temperature = 0.35 }) {
+async function callChat({ endpoint, model, token, text, imageDataUrl, mode, history = [], sessionKey = "kindle-scribe-diary", extraHeaders = {}, intent = "", maxTokens = 900, temperature = 0.35 }) {
   const response = await fetchWithTimeout(endpoint, {
     method: "POST",
-    headers: chatHeaders(token, sessionKey),
+    headers: chatHeaders(token, sessionKey, extraHeaders),
     body: JSON.stringify({
       model,
       temperature,
@@ -1024,7 +1068,7 @@ function publishLivePage(input, options = {}) {
     }
     let nextFullPage;
     try {
-      nextFullPage = livePageStore.prepare(input);
+      nextFullPage = livePageStore.prepare(input, { preserveOrigin: options.preserveOrigin === true });
     } catch (error) {
       error.status = Number(error.status) || 400;
       throw error;
@@ -1161,8 +1205,110 @@ async function handleLivePageJourneyApi(req, res) {
   }
 }
 
+async function handleDesktopApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  if (url.pathname === "/api/desktop/hosts") {
+    if (req.method !== "GET") {
+      send(res, 405, JSON.stringify({ ok: false, error: "Method not allowed" }), "application/json; charset=utf-8", { allow: "GET" });
+      return;
+    }
+    send(res, 200, JSON.stringify({ ok: true, hosts: remoteDesktop.listHosts() }));
+    return;
+  }
+
+  if (url.pathname === "/api/desktop/frame") {
+    if (req.method !== "GET") {
+      send(res, 405, JSON.stringify({ ok: false, error: "Method not allowed" }), "application/json; charset=utf-8", { allow: "GET" });
+      return;
+    }
+    try {
+      const frame = await remoteDesktop.captureFrame({
+        host: url.searchParams.get("host") || "local",
+        width: url.searchParams.get("w") || 1760,
+        height: url.searchParams.get("h") || 1920
+      });
+      send(res, 200, frame.buffer, "image/png", {
+        "cache-control": "no-store",
+        "x-desktop-width": String(frame.screenWidth),
+        "x-desktop-height": String(frame.screenHeight),
+        "x-desktop-host": frame.hostId,
+        "x-desktop-label": frame.label
+      });
+    } catch (error) {
+      const status = Number(error.status) || 502;
+      send(res, status, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/desktop/input") {
+    if (req.method !== "POST") {
+      send(res, 405, JSON.stringify({ ok: false, error: "Method not allowed" }), "application/json; charset=utf-8", { allow: "POST" });
+      return;
+    }
+    try {
+      const body = JSON.parse(await readBody(req, 32_000) || "{}");
+      const result = await remoteDesktop.sendInput(body);
+      send(res, 200, JSON.stringify(result));
+    } catch (error) {
+      const status = Number(error.status) || (error instanceof SyntaxError ? 400 : 502);
+      send(res, status, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  send(res, 404, JSON.stringify({ ok: false, error: "Unknown desktop endpoint" }));
+}
+
 async function handleLivePageApi(req, res) {
   const url = new URL(req.url, "http://diary.local");
+  if (url.pathname === "/api/live-page/url") {
+    if (req.method !== "POST") {
+      send(res, 405, JSON.stringify({ ok: false, error: "Method not allowed" }), "application/json; charset=utf-8", { allow: "POST" });
+      return;
+    }
+    try {
+      const body = JSON.parse(await readBody(req, 64_000) || "{}");
+      const targetUrl = typeof body.url === "string" ? body.url.trim() : "";
+      if (!targetUrl) {
+        send(res, 400, JSON.stringify({ ok: false, error: "url is required" }));
+        return;
+      }
+      const captured = await livePagePngRenderer.captureWebPage({
+        url: targetUrl,
+        title: typeof body.title === "string" ? body.title.trim() : "",
+        mode: typeof body.mode === "string" ? body.mode.trim() : "snapshot",
+        width: body.width,
+        height: body.height
+      });
+      const origin = normalizeLivingOrigin(body);
+      const page = await publishLivePage(
+        {
+          html: captured.html,
+          title: captured.title,
+          sourceUrl: targetUrl,
+          ...(origin ? { origin } : {})
+        },
+        { sourceHtml: captured.html }
+      );
+      logSend({
+        kind: "live-page-url-publish",
+        url: targetUrl.slice(0, 140),
+        mode: captured.modeUsed,
+        revision: page.revision,
+        title: page.title,
+        origin: page.origin || undefined
+      });
+      send(res, 200, JSON.stringify({ ok: true, page, mode: captured.modeUsed }), "application/json; charset=utf-8", {
+        etag: `"${page.revision}"`
+      });
+    } catch (error) {
+      const status = Number(error.status) || (error instanceof SyntaxError ? 400 : 502);
+      send(res, status, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
   if (url.pathname === "/api/live-page/template") {
     if (req.method !== "POST") {
       send(res, 405, JSON.stringify({ ok: false, error: "Method not allowed" }), "application/json; charset=utf-8", { allow: "POST" });
@@ -1298,8 +1444,8 @@ async function handleLivePageApi(req, res) {
     try {
       const body = JSON.parse(await readBody(req, 1_000_000) || "{}");
       const input = body.page && typeof body.page === "object" ? body.page : body;
-      const page = await publishLivePage(input);
-      logSend({ kind: "live-page-publish", revision: page.revision, title: page.title });
+      const page = await publishLivePage(input, { preserveOrigin: body.preserveOrigin === true });
+      logSend({ kind: "live-page-publish", revision: page.revision, title: page.title, origin: page.origin || undefined });
       send(res, 200, JSON.stringify({ ok: true, page }), "application/json; charset=utf-8", {
         etag: `"${page.revision}"`
       });
@@ -1399,8 +1545,24 @@ async function handleSend(req, res) {
       });
     }
 
+    // ---- Resolve Live Page origin (Wii U GamePad send-back to originating chat) --
+    const currentLiveMeta = isLivePageSource ? await withLiveState(() => livePageStore.metadata()) : null;
+    const explicitOrigin = normalizeLivingOrigin({
+      origin: body.origin,
+      source: body.originSource,
+      sessionId: body.originSessionId,
+      sessionTitle: body.originSessionTitle
+    });
+    const liveMetaOrigin = (isLivePageSource && body.usePageOrigin !== false && currentLiveMeta?.origin)
+      ? (!livePageRevision || currentLiveMeta.revision === livePageRevision ? currentLiveMeta.origin : null)
+      : null;
+    const pageOrigin = (isLivePageSource && body.usePageOrigin !== false)
+      ? (explicitOrigin || liveMetaOrigin)
+      : null;
+    const isOriginReply = Boolean(pageOrigin && (pageOrigin.sessionId || pageOrigin.source));
+
     // ---- Direct Hermes API mode (local onyx-hermes OR any remote fleet Hermes agent) --
-    const requestedAgentId = String(req.headers["x-hermes-agent"] || body.agentHost || "").trim().toLowerCase();
+    const requestedAgentId = String(pageOrigin?.source || req.headers["x-hermes-agent"] || body.agentHost || "").trim().toLowerCase();
     const resolvedFleetHost = requestedAgentId && fleetRegistry ? fleetRegistry.resolveHost(requestedAgentId) : null;
     const useFleetRemote = Boolean(resolvedFleetHost && !resolvedFleetHost.isLocal && resolvedFleetHost.endpoint);
 
@@ -1410,9 +1572,10 @@ async function handleSend(req, res) {
       const activeToken = useFleetRemote ? resolvedFleetHost.token : hermesToken;
       const activeModel = useFleetRemote ? resolvedFleetHost.model : defaultTextModel;
       const activeAgentLabel = useFleetRemote ? resolvedFleetHost.label : (fleetRegistry?.localId || "hermes");
-      const isBuilderReq = body.intent === "build" || (isLivePageSource && body.intent !== "redline");
+      const isPageReply = isOriginReply && body.intent !== "redline";
+      const isBuilderReq = !isPageReply && (body.intent === "build" || (isLivePageSource && body.intent !== "redline" && !JOURNAL_TITLE_RE.test(String(currentLiveMeta?.title || ""))));
       const isMeetingReq = body.intent === "meeting-actions";
-      const priorHistory = normalizeChatHistory(session.messages.slice(-16));
+      const priorHistory = pageOrigin?.sessionId ? [] : normalizeChatHistory(session.messages.slice(-16));
       let directImageUrl = hasInk ? body.imageDataUrl : "";
       let directMode = hasInk ? "vision" : "text";
       let directTranscribed = "";
@@ -1441,18 +1604,43 @@ async function handleSend(req, res) {
         }
       }
 
+      const detectedTags = extractNotebookTags(`${body.text || ""}\n${directTranscribed || ""}`);
+      const isJournalReq = isJournalEntryRequest({
+        intent,
+        text: body.text || "",
+        transcribed: directTranscribed,
+        pageTitle: currentLiveMeta?.title || "",
+        session,
+        tags: detectedTags
+      });
+      if (isJournalReq) {
+        session.kind = "journal";
+      }
+
       let promptText = body.text || (directMode === "text" && directTranscribed
         ? directTranscribed
         : (hasInk
-          ? (isBuilderReq
-            ? "Read the user's handwritten wireframe/markups in the image and build or update the e-ink HTML page."
-            : (directTranscribed && directTranscribed !== "[hand-drawn sketch]"
-              ? `${directTranscribed.replace(/\s*\[sketch\]$/, "")}\n(See attached hand-drawn sketch/diagram.)`
-              : (priorHistory.length > 0
-                ? "Respond naturally to the user's hand-drawn sketch or note in this image, keeping full context from our ongoing conversation above."
-                : "Respond naturally and concisely to the user's hand-drawn sketch or note in this image.")))
+          ? (isJournalReq && isLivePageSource
+            ? "Read my handwritten check-in/worksheet markups (including any circled scales and lined notes) on this Kindle Scribe journal page, reflect calmly with me, and privately log the entry."
+            : (isPageReply
+              ? "See my handwritten markups on the Kindle Scribe page you sent me and respond in our conversation."
+              : (isBuilderReq
+                ? "Read the user's handwritten wireframe/markups in the image and build or update the e-ink HTML page."
+                : (directTranscribed && directTranscribed !== "[hand-drawn sketch]"
+                  ? `${directTranscribed.replace(/\s*\[sketch\]$/, "")}\n(See attached hand-drawn sketch/diagram.)`
+                  : (priorHistory.length > 0
+                    ? "Respond naturally to the user's hand-drawn sketch or note in this image, keeping full context from our ongoing conversation above."
+                    : "Respond naturally and concisely to the user's hand-drawn sketch or note in this image.")))))
           : ""));
-      if (isBuilderReq) {
+      if (isJournalReq) {
+        const pageTitle = currentLiveMeta?.title ? ` "${currentLiveMeta.title}"` : "";
+        const anchorNote = liveDomAnchors.length ? `\n${formatLiveDomAnchors(liveDomAnchors)}` : "";
+        promptText = `[Kindle Scribe Private Journal${pageTitle}]\nThis is a private mental-health journaling entry (personal scope, no_rsi_export). Read the user's handwriting/markups charitably, respond in grounded, concise e-ink prose with 1-2 Socratic questions, and privately log structured check-in data via kindle_journal_log when appropriate.${anchorNote}\n\nEntry:\n${promptText}`;
+      } else if (isPageReply) {
+        const pageTitle = currentLiveMeta?.title ? ` "${currentLiveMeta.title}"` : "";
+        const pageUrlNote = currentLiveMeta?.sourceUrl ? ` (Web page: ${currentLiveMeta.sourceUrl})` : "";
+        promptText = `[Kindle Scribe Page Reply${pageTitle}${pageUrlNote}]\nThe user marked up the Kindle Scribe page${pageTitle}${pageUrlNote} from this session and sent it back. Read their handwritten annotations/markups on the attached image (and any text note below) and reply naturally in this conversation. If their markup asks to revise or update the Kindle page, publish the updated HTML using your kindle/live page tool or include the updated standalone HTML inside a \`\`\`html ... \`\`\` code block.\n\nUser note / markup:\n${promptText}`;
+      } else if (isBuilderReq) {
         const curSnap = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
         const hasExistingHtml = curSnap?.page?.title
           && !curSnap.page.title.toLowerCase().includes("blank page")
@@ -1470,17 +1658,25 @@ async function handleSend(req, res) {
       }
       try {
         const beforeRev = await withLiveState(() => livePageStore.metadata().revision);
+        const directSessionKey = pageOrigin?.sessionId
+          ? pageOrigin.sessionId
+          : (isJournalReq ? `kindle-journal-${session.id}` : `kindle-direct-${session.id}`);
+        const directExtraHeaders = {
+          ...(pageOrigin?.sessionId ? { "x-modesty-session-id": pageOrigin.sessionId } : {}),
+          ...(isJournalReq ? { "x-modesty-scope": "personal", "x-modesty-persona": "journal" } : {})
+        };
         const directRes = await callChat({
           endpoint: activeEndpoint,
           model: activeModel,
           token: activeToken,
-          sessionKey: `kindle-direct-${session.id}`,
+          sessionKey: directSessionKey,
+          extraHeaders: directExtraHeaders,
           text: promptText,
           imageDataUrl: directImageUrl,
           history: priorHistory,
           mode: directMode,
-          intent: body.intent || "",
-          maxTokens: isBuilderReq ? 8192 : 900
+          intent: isJournalReq ? "journal" : (isPageReply ? "page-reply" : (body.intent || "")),
+          maxTokens: (isBuilderReq || isPageReply) ? 8192 : 900
         });
         let replyText = (directRes.text || "").trim();
         if (!replyText) {
@@ -1489,13 +1685,16 @@ async function handleSend(req, res) {
         }
         let afterPage = await withLiveState(() => livePageStore.metadata());
         let pageChanged = Boolean(beforeRev && afterPage?.revision && beforeRev !== afterPage.revision);
-        if (isBuilderReq) {
+        if (isBuilderReq || isPageReply || (isJournalReq && isLivePageSource)) {
           const extracted = extractHtmlFromReply(replyText);
           if (extracted.html) {
-            afterPage = await publishLivePage({ html: extracted.html }, { sourceHtml: extracted.html });
+            afterPage = await publishLivePage(
+              { html: extracted.html, ...(pageOrigin ? { origin: pageOrigin } : {}) },
+              { sourceHtml: extracted.html, preserveOrigin: true }
+            );
             await builderPagesStore.syncFromLivePage({ title: afterPage.title, html: extracted.html, sessionId: session.id });
             pageChanged = true;
-            replyText = extracted.cleanReply || `Built "${afterPage.title}" in Builder.`;
+            replyText = extracted.cleanReply || `Updated "${afterPage.title}" on your Kindle.`;
           }
         }
         const echo = stripYouWroteEcho(replyText);
@@ -1521,7 +1720,8 @@ async function handleSend(req, res) {
           kind: "send",
           target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct",
           agent: activeAgentLabel,
-          sessionId: session.id,
+          sessionId: pageOrigin?.sessionId || session.id,
+          routedOrigin: pageOrigin || undefined,
           mode: directMode,
           ocrMs: directOcrMs,
           ocrText: directTranscribed ? directTranscribed.slice(0, 80) : "",
@@ -1538,7 +1738,8 @@ async function handleSend(req, res) {
           title: session.title,
           pageChanged,
           attachments: paperAttachments,
-          agentHost: useFleetRemote ? resolvedFleetHost.id : (fleetRegistry?.localId || "local")
+          agentHost: useFleetRemote ? resolvedFleetHost.id : (fleetRegistry?.localId || "local"),
+          routedOrigin: pageOrigin || undefined
         }));
       } catch (error) {
         logSend({ kind: "error", target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct", error: error.message });
@@ -1736,8 +1937,9 @@ async function handleSend(req, res) {
       }
 
       let result;
+      const isChannelPageReply = isOriginReply && body.intent !== "redline";
       // Only treat non-redline Live Page / Builder requests as HTML build/update actions
-      const isBuilderChannelReq = body.intent === "build" || (isLivePageSource && !liveInkClaimId && body.intent !== "redline");
+      const isBuilderChannelReq = !isChannelPageReply && (body.intent === "build" || (isLivePageSource && !liveInkClaimId && body.intent !== "redline"));
       if (isBuilderChannelReq && noteText.trim() && !noteText.includes("[Kindle Scribe High-Craft")) {
         noteText = `${BUILDER_DESIGN_SYSTEM_PROMPT}\n\n${noteText}\nPublish the resulting high-craft e-ink HTML page to the Live Page, OR return it inside a single \`\`\`html ... \`\`\` code block.`;
       }
@@ -1746,6 +1948,7 @@ async function handleSend(req, res) {
       // may publish while Hermes is answering even when the client did not
       // identify itself as the Live Page.
       const beforeLiveRevision = await withLiveState(() => livePageStore.metadata().revision);
+      const channelChatId = pageOrigin?.sessionId || session.channelThreadId;
       try {
         // Local pre-flight: a note that cannot leave this machine must be
         // released, not marked as an uncertain (possibly delivered) send.
@@ -1767,7 +1970,7 @@ async function handleSend(req, res) {
         }
         result = ocrNeedsClarification ? { text: clarificationText } : await callKindleChannel({
           text: noteText,
-          chatId: session.channelThreadId,
+          chatId: channelChatId,
           verifiedOwner,
           source: isLivePageSource ? "live-page" : "",
           baseRevision: livePageRevision,
@@ -1795,11 +1998,14 @@ async function handleSend(req, res) {
       let pageChanged = !!beforeLiveRevision && !!afterLiveRevision && beforeLiveRevision !== afterLiveRevision;
       // Auto-publish fallback: if Hermes returned standalone HTML in its reply for Builder
       // without invoking live_page_publish, publish it automatically so Builder displays it immediately!
-      if (isBuilderChannelReq && result.text) {
+      if ((isBuilderChannelReq || isChannelPageReply) && result.text) {
         const extracted = extractHtmlFromReply(result.text);
         if (extracted.html) {
           try {
-            afterLivePage = await publishLivePage({ html: extracted.html }, { sourceHtml: extracted.html });
+            afterLivePage = await publishLivePage(
+              { html: extracted.html, ...(pageOrigin ? { origin: pageOrigin } : {}) },
+              { sourceHtml: extracted.html, preserveOrigin: true }
+            );
             afterLiveRevision = afterLivePage.revision;
             await builderPagesStore.syncFromLivePage({ title: afterLivePage.title, html: extracted.html, sessionId: session.id });
             pageChanged = true;
@@ -1842,13 +2048,14 @@ async function handleSend(req, res) {
         ok: true,
         text: result.text,
         sessionId: session.id,
-        hermesThreadId: session.channelThreadId,
+        hermesThreadId: channelChatId,
         title: session.title,
         tags,
         intent,
         pageChanged,
         attachments: paperAttachments,
-        page: pageChanged ? afterLivePage : undefined
+        page: pageChanged ? afterLivePage : undefined,
+        routedOrigin: pageOrigin || undefined
       };
       if (liveInkClaimId) await withLiveState(() => liveInkStore.completeSend(liveInkClaimId, hermesResponse));
       await commitSession(result.text, noteText, rawTranscription, tags);
@@ -1948,7 +2155,229 @@ async function handleFleetApi(req, res) {
     send(res, 200, JSON.stringify({ ok: true, localId: fleetRegistry?.localId || "local", hosts }));
     return;
   }
+  if (url.pathname === "/api/fleet/ops" && req.method === "GET") {
+    try {
+      const snap = await buildFleetOpsSnapshot({
+        fleetRegistry,
+        sessions,
+        bridgeStartedAt
+      });
+      send(res, 200, JSON.stringify(snap));
+    } catch (error) {
+      send(res, 500, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+  if (url.pathname === "/api/fleet/ops/dispatch" && req.method === "POST") {
+    try {
+      const body = JSON.parse(await readBody(req, 1_000_000) || "{}");
+      const promptText = String(body.prompt || "").trim();
+      if (!promptText) {
+        send(res, 400, JSON.stringify({ ok: false, error: "Directive prompt is required" }));
+        return;
+      }
+      const targetHost = String(body.agentHost || "").trim();
+      const started = Date.now();
+      const aiRes = await callActiveAgentPrompt({
+        req,
+        agentHost: targetHost,
+        promptText: `[Hermes Scribe Fleet Ops Directive]\n${promptText}\n\nKeep the reply crisp and actionable for an e-ink operations panel.`,
+        sessionKey: `fleet-ops-${targetHost || fleetRegistry?.localId || "local"}`,
+        maxTokens: 1024
+      });
+      const latencyMs = Math.max(1, Date.now() - started);
+      logSend({ kind: "fleet-ops-dispatch", targetHost: targetHost || "local", latencyMs });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        host: targetHost || fleetRegistry?.localId || "local",
+        reply: String(aiRes.text || "").trim() || "Directive acknowledged.",
+        latencyMs
+      }));
+    } catch (error) {
+      send(res, Number(error.status) || 502, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
   send(res, 404, JSON.stringify({ ok: false, error: "Unknown Fleet route" }));
+}
+
+async function handleReaderApi(req, res) {
+  const url = new URL(req.url, "http://127.0.0.1");
+  const pathname = url.pathname;
+  try {
+    if (pathname === "/api/reader/files" && req.method === "GET") {
+      const q = url.searchParams.get("q") || "";
+      const files = await readerStore.listHostFiles({ query: q, limit: 50 });
+      const recent = readerStore.listRecent(10);
+      send(res, 200, JSON.stringify({ ok: true, files, recent }));
+      return;
+    }
+    if (pathname === "/api/reader/open" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 1_000_000) || "{}");
+      const doc = await readerStore.openDocument(body.path || body.filePath || "", { enforceRoots: true });
+      send(res, 200, JSON.stringify({ ok: true, doc }));
+      return;
+    }
+    if (pathname === "/api/reader/arxiv" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 1_000_000) || "{}");
+      const doc = await readerStore.fetchArxiv(body.id || body.url || body.query || "");
+      send(res, 200, JSON.stringify({ ok: true, doc }));
+      return;
+    }
+    const renderMatch = pathname.match(/^\/api\/reader\/doc\/([^/]+)\/render$/);
+    if (renderMatch && req.method === "GET") {
+      const docId = decodeURIComponent(renderMatch[1]);
+      const pageNum = Math.max(1, Number(url.searchParams.get("page") || 1) || 1);
+      const width = Math.max(600, Math.min(1860, Number(url.searchParams.get("w") || 1860) || 1860));
+      const rendered = await readerStore.renderPage(docId, pageNum, width);
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "cache-control": "no-store",
+        "x-reader-page": String(rendered.page),
+        "x-reader-page-count": String(rendered.pageCount)
+      });
+      res.end(rendered.buffer);
+      return;
+    }
+    if (pathname === "/api/reader/ask" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000_000) || "{}");
+      const docId = String(body.docId || "").trim();
+      const pageNum = Math.max(1, Number(body.page || 1) || 1);
+      const doc = readerStore.getDoc(docId);
+      const title = doc?.title || String(body.title || "Document");
+      const pageText = doc ? await readerStore.extractPageText(docId, pageNum) : "";
+      const userPrompt = String(body.prompt || "").trim()
+        || "Look at my handwritten margin marks/circles/underlines on this page and explain, critique, or answer what I marked. Be crisp and clear.";
+      const fullPrompt = [
+        `[Kindle Scribe Reader — Margin AI Tutor]`,
+        `Document: ${title} (Page ${pageNum}${doc?.pageCount ? ` of ${doc.pageCount}` : ""})`,
+        pageText ? `Page text excerpt:\n${pageText.slice(0, 3500)}` : "",
+        `Reader question / instruction: ${userPrompt}`,
+        "Respond concisely with clear structure (short bullets or tight paragraphs) optimized for an e-ink margin drawer."
+      ].filter(Boolean).join("\n\n");
+      const aiRes = await callActiveAgentPrompt({
+        req,
+        agentHost: body.agentHost,
+        promptText: fullPrompt,
+        imageDataUrl: typeof body.imageDataUrl === "string" ? body.imageDataUrl : "",
+        sessionKey: `reader-${docId || "doc"}`,
+        maxTokens: 1400
+      });
+      send(res, 200, JSON.stringify({
+        ok: true,
+        title,
+        page: pageNum,
+        reply: String(aiRes.text || "").trim() || "No margin response."
+      }));
+      return;
+    }
+    send(res, 404, JSON.stringify({ ok: false, error: "Unknown Reader route" }));
+  } catch (error) {
+    send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
+async function handleMangaApi(req, res) {
+  const url = new URL(req.url, "http://127.0.0.1");
+  const pathname = url.pathname;
+  try {
+    if (pathname === "/api/manga/series" && req.method === "GET") {
+      const q = url.searchParams.get("q") || "";
+      const sort = url.searchParams.get("sort") || "alpha";
+      const series = await mangaStore.listSeries({ query: q, sort });
+      send(res, 200, JSON.stringify({ ok: true, series }));
+      return;
+    }
+    const chaptersMatch = pathname.match(/^\/api\/manga\/series\/([^/]+)\/chapters$/);
+    if (chaptersMatch && req.method === "GET") {
+      const seriesId = decodeURIComponent(chaptersMatch[1]);
+      const page = Number(url.searchParams.get("page") || 1) || 1;
+      const limit = Number(url.searchParams.get("limit") || 24) || 24;
+      const detail = await mangaStore.getSeriesDetail(seriesId, { page, limit });
+      send(res, 200, JSON.stringify({ ok: true, ...detail }));
+      return;
+    }
+    const jumpMatch = pathname.match(/^\/api\/manga\/series\/([^/]+)\/jump$/);
+    if (jumpMatch && req.method === "GET") {
+      const seriesId = decodeURIComponent(jumpMatch[1]);
+      const chQuery = url.searchParams.get("ch") || "1";
+      const ch = await mangaStore.findChapterByNumber(seriesId, chQuery);
+      send(res, 200, JSON.stringify({
+        ok: true,
+        chapter: { id: ch.id, seriesId: ch.seriesId, seriesTitle: ch.seriesTitle, num: ch.num, label: ch.label }
+      }));
+      return;
+    }
+    const coverMatch = pathname.match(/^\/api\/manga\/series\/([^/]+)\/cover$/);
+    if (coverMatch && req.method === "GET") {
+      const seriesId = decodeURIComponent(coverMatch[1]);
+      const width = Number(url.searchParams.get("w") || 420) || 420;
+      const buf = await mangaStore.renderCoverPng(seriesId, width);
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "cache-control": "public, max-age=3600"
+      });
+      res.end(buf);
+      return;
+    }
+    const pageMatch = pathname.match(/^\/api\/manga\/chapter\/([^/]+)\/page\/(\d+)$/);
+    if (pageMatch && req.method === "GET") {
+      const chapterId = decodeURIComponent(pageMatch[1]);
+      const pageNum = Number(pageMatch[2]) || 1;
+      const width = Number(url.searchParams.get("w") || 1860) || 1860;
+      const height = Number(url.searchParams.get("h") || 2480) || 2480;
+      const rendered = await mangaStore.renderChapterPage(chapterId, pageNum, width, height);
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "cache-control": "no-store",
+        "x-manga-page": String(rendered.page),
+        "x-manga-page-count": String(rendered.pageCount),
+        "x-manga-series-id": rendered.chapter.seriesId,
+        "x-manga-series-title": encodeURIComponent(rendered.chapter.seriesTitle),
+        "x-manga-chapter-label": encodeURIComponent(rendered.chapter.label),
+        "x-manga-prev-chapter": rendered.prevChapterId,
+        "x-manga-next-chapter": rendered.nextChapterId
+      });
+      res.end(rendered.buffer);
+      return;
+    }
+    send(res, 404, JSON.stringify({ ok: false, error: "Unknown Manga route" }));
+  } catch (error) {
+    send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
+async function handleGamesApi(req, res) {
+  const url = new URL(req.url, "http://127.0.0.1");
+  try {
+    if (url.pathname === "/api/games/generate" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 1_000_000) || "{}");
+      const kind = String(body.kind || "connections").trim().toLowerCase();
+      const theme = String(body.theme || "").trim();
+      const promptText = buildGameGeneratePrompt(kind, theme);
+      const aiRes = await callActiveAgentPrompt({
+        req,
+        agentHost: body.agentHost,
+        promptText,
+        sessionKey: `games-gen-${kind}`,
+        maxTokens: 1200
+      });
+      const raw = String(aiRes.text || "");
+      let puzzle;
+      if (kind === "connections") {
+        puzzle = parseGeneratedConnections(raw);
+      } else if (kind === "crossword") {
+        puzzle = parseGeneratedCrossword(raw);
+      } else {
+        puzzle = { hint: raw.trim().slice(0, 240) };
+      }
+      send(res, 200, JSON.stringify({ ok: true, kind, puzzle }));
+      return;
+    }
+    send(res, 404, JSON.stringify({ ok: false, error: "Unknown Games route" }));
+  } catch (error) {
+    send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
 }
 
 async function handleDeployedHtml(req, res) {
@@ -2193,10 +2622,129 @@ async function handleBuilderPagesApi(req, res) {
   }
 }
 
+
+// ---- X.com Feed -----------------------------------------------------------
+// Local-first feed store. Posts live in dataDir/xfeed.json (structured) or
+// dataDir/xfeed.txt (--- separated, first line of each block = @handle).
+// The Scribe reads this over the bridge; in air-gap mode it falls back to its
+// own on-device copy.
+function parseXFeedTxt(raw) {
+  const posts = [];
+  for (const chunk of String(raw || "").split("---")) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+    const lines = trimmed.split("\n");
+    const first = (lines.shift() || "").trim();
+    const rest = lines.join("\n").trim();
+    if (!first && !rest) continue;
+    if (first.startsWith("@")) {
+      posts.push({ handle: first, text: rest, time: "" });
+    } else {
+      posts.push({ handle: "@x.com", text: rest ? `${first}\n${rest}` : first, time: "" });
+    }
+  }
+  return posts;
+}
+
+// ---- Live X profile fetch --------------------------------------------------
+// Best-effort scrape of the configured X profile page. No API key needed;
+// x.com serves a server-rendered page we can parse. Cached briefly so the
+// Scribe can poll without hammering the network.
+const X_HANDLE = (process.env.HERMES_X_HANDLE || "deadForStella").replace(/^@/, "").trim();
+const X_SESSION_COOKIE = (process.env.X_SESSION_COOKIE || "").trim();
+const xFeedCache = { posts: null, source: "none", fetchedAt: 0 };
+const X_FEED_CACHE_MS = 5 * 60 * 1000;
+
+function parseXProfileHtml(html, handle) {
+  const posts = [];
+  const articles = html.match(/<article[^>]*>[\s\S]*?<\/article>/g) || [];
+  for (const article of articles) {
+    const textMatch = article.match(/<div[^>]*whitespace-pre-wrap[^>]*>([\s\S]*?)<\/div>/);
+    if (!textMatch) continue;
+    let text = textMatch[1].replace(/<[^>]+>/g, "");
+    text = text.replace(/\s+/g, " ").trim();
+    if (!text || text.length < 4) continue;
+    const timeMatch = article.match(/href="[^"]*\/status\/([0-9]+)"[^>]*>([^<]+)</);
+    const time = timeMatch ? timeMatch[2].trim() : "";
+    posts.push({ handle: `@${handle}`, text: text.slice(0, 2000), time: time.slice(0, 60) });
+    if (posts.length >= 20) break;
+  }
+  return posts;
+}
+
+async function fetchLiveXFeed() {
+  if (!X_HANDLE) return null;
+  if (xFeedCache.posts && Date.now() - xFeedCache.fetchedAt < X_FEED_CACHE_MS) {
+    return xFeedCache;
+  }
+  const loggedIn = X_SESSION_COOKIE.length > 0;
+  const url = loggedIn ? "https://x.com/home" : `https://x.com/${encodeURIComponent(X_HANDLE)}`;
+  const headers = {
+    "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "accept": "text/html,application/xhtml+xml"
+  };
+  if (loggedIn) headers["cookie"] = X_SESSION_COOKIE;
+  try {
+    const res = await fetchWithTimeout(url, { headers }, 15000, "x.com");
+    if (!res.ok) return null;
+    const html = await res.text();
+    const posts = parseXProfileHtml(html, X_HANDLE);
+    if (posts.length === 0) return null;
+    xFeedCache.posts = posts;
+    xFeedCache.source = loggedIn ? "x.com-home" : "x.com";
+    xFeedCache.auth = loggedIn ? "logged-in" : "public";
+    xFeedCache.fetchedAt = Date.now();
+    return xFeedCache;
+  } catch {
+    return null;
+  }
+}
+
+async function loadXFeed() {
+  const live = await fetchLiveXFeed();
+  if (live && live.posts && live.posts.length > 0) {
+    return { posts: live.posts, source: live.source, auth: live.auth || "public" };
+  }
+  const jsonPath = path.join(dataDir, "xfeed.json");
+  const txtPath = path.join(dataDir, "xfeed.txt");
+  try {
+    const raw = await fs.readFile(jsonPath, "utf8");
+    const parsed = JSON.parse(raw);
+    const posts = Array.isArray(parsed) ? parsed : (parsed.posts || []);
+    const clean = posts.slice(0, 50).map(p => ({
+      handle: String(p.handle || "@x.com").slice(0, 120),
+      text: String(p.text || "").slice(0, 2000),
+      time: String(p.time || "").slice(0, 60)
+    })).filter(p => p.text.trim());
+    if (clean.length > 0) return { posts: clean, source: "xfeed.json", auth: "local" };
+  } catch {
+    /* fall through to txt */
+  }
+  try {
+    const raw = await fs.readFile(txtPath, "utf8");
+    return { posts: parseXFeedTxt(raw).slice(0, 50), source: "xfeed.txt", auth: "local" };
+  } catch {
+    return { posts: [], source: "none", auth: "none" };
+  }
+}
+
 async function handleNewspaperApi(req, res) {
   const url = new URL(req.url, "http://diary.local");
   const pathname = url.pathname;
   try {
+    if (pathname === "/api/xfeed" && req.method === "GET") {
+      const feed = await loadXFeed();
+      send(res, 200, JSON.stringify({ ok: true, ...feed, updatedAt: new Date().toISOString() }));
+      return;
+    }
+
+    if (pathname === "/api/xfeed/refresh" && req.method === "POST") {
+      const feed = await loadXFeed();
+      logSend({ kind: "xfeed-refresh", posts: feed.posts.length, source: feed.source });
+      send(res, 200, JSON.stringify({ ok: true, ...feed, updatedAt: new Date().toISOString() }));
+      return;
+    }
+
     if (pathname === "/api/newspaper" && req.method === "GET") {
       const snap = newspaperStore.snapshot();
       send(res, 200, JSON.stringify({ ok: true, ...snap }));
@@ -2850,8 +3398,9 @@ async function handleHttpRequest(req, res) {
   const requestPath = new URL(req.url, "http://diary.local").pathname;
   const protectedPath = requestPath.startsWith("/api/") || requestPath.startsWith("/img/");
   const localLivePublish = requestPath === "/api/live-page" && req.method === "PUT" && livePageWriteOk(req);
+  const localLiveUrlPublish = requestPath === "/api/live-page/url" && req.method === "POST" && localArtPublishOk(req);
   const localArtPublish = requestPath === "/api/art/current" && req.method === "PUT" && localArtPublishOk(req);
-  if (protectedPath && !requestAuth.protectedRequestOk(req) && !localLivePublish && !localArtPublish) {
+  if (protectedPath && !requestAuth.protectedRequestOk(req) && !localLivePublish && !localLiveUrlPublish && !localArtPublish) {
     logRateLimited(`auth-reject:${requestPath}`, { kind: "auth-reject", method: req.method, path: requestPath, ua: shortUserAgent(req) });
     send(res, 401, JSON.stringify({ ok: false, error: "unauthorized - use a configured diary credential" }));
     return;
@@ -2860,8 +3409,16 @@ async function handleHttpRequest(req, res) {
     await handleDeployedHtml(req, res);
     return;
   }
+  if (requestPath.startsWith("/api/desktop/")) {
+    await handleDesktopApi(req, res);
+    return;
+  }
   if (requestPath.startsWith("/api/fleet/")) {
     await handleFleetApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/xfeed")) {
+    await handleNewspaperApi(req, res);
     return;
   }
   if (requestPath.startsWith("/api/newspaper")) {
@@ -2870,6 +3427,18 @@ async function handleHttpRequest(req, res) {
   }
   if (requestPath.startsWith("/api/paper/")) {
     await handlePaperAttachmentsApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/reader/")) {
+    await handleReaderApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/manga/")) {
+    await handleMangaApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/games/")) {
+    await handleGamesApi(req, res);
     return;
   }
   if (requestPath.startsWith("/api/sheets")) {
@@ -2908,7 +3477,7 @@ async function handleHttpRequest(req, res) {
     await handleLivePageJourneyApi(req, res);
     return;
   }
-  if (requestPath === "/api/live-page" || requestPath === "/api/live-page/content" || requestPath === "/api/live-page/source" || requestPath === "/api/live-page/template" || requestPath === "/api/live-page/render.png") {
+  if (requestPath === "/api/live-page" || requestPath === "/api/live-page/url" || requestPath === "/api/live-page/content" || requestPath === "/api/live-page/source" || requestPath === "/api/live-page/template" || requestPath === "/api/live-page/render.png") {
     await handleLivePageApi(req, res);
     return;
   }
@@ -3032,6 +3601,8 @@ await builderPagesStore.init();
 await builderPagesStore.syncFromLivePage({ title: livePageStore.metadata().title, html: livePageStore.document() });
 await newspaperStore.init();
 await sheetsStore.init();
+await readerStore.init();
+await mangaStore.init();
 liveWriteToken = await loadLiveWriteToken();
 
 server.listen(port, host, () => {

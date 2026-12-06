@@ -442,4 +442,66 @@ impl LocalStore {
             }
         }
     }
+
+    // ---- X.com Feed ----
+    pub fn load_xfeed(&self) -> String {
+        fs::read_to_string(self.drafts_dir().join("xfeed.txt")).unwrap_or_default()
+    }
+
+    pub fn save_xfeed(&self, text: &str) {
+        let _ = fs::write(self.drafts_dir().join("xfeed.txt"), text);
+    }
+
+    pub fn xfeed_path(&self) -> PathBuf {
+        self.drafts_dir().join("xfeed.txt")
+    }
+
+    // ---- Arcade / Games Stats ----
+    pub fn load_game_stats(&self) -> crate::games::GameStats {
+        let path = self.drafts_dir().join("game_stats.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<crate::games::GameStats>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_game_stats(&self, stats: &crate::games::GameStats) {
+        let path = self.drafts_dir().join("game_stats.json");
+        let tmp = self.drafts_dir().join("game_stats.json.tmp");
+        if let Ok(raw) = serde_json::to_string_pretty(stats) {
+            if fs::write(&tmp, raw).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    // ---- Manga Cover Cache ----
+    fn manga_covers_dir(&self) -> PathBuf {
+        self.drafts_dir().join("manga-covers")
+    }
+
+    pub fn load_manga_cover(&self, series_id: &str) -> Option<Canvas> {
+        let safe: String = series_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe.is_empty() {
+            return None;
+        }
+        let bytes = fs::read(self.manga_covers_dir().join(format!("{safe}.png"))).ok()?;
+        Canvas::decode_image(&bytes).ok()
+    }
+
+    pub fn save_manga_cover(&self, series_id: &str, png_bytes: &[u8]) {
+        let safe: String = series_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe.is_empty() {
+            return;
+        }
+        let dir = self.manga_covers_dir();
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join(format!("{safe}.png")), png_bytes);
+    }
 }
