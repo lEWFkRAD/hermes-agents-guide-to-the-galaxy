@@ -15,10 +15,10 @@
   --paper: #fbfaf4;
   --ink: #111;
   --line: #111;
-  --rule: #c9c3b6;
+  --rule: #8f887a;
   --soft: #f1eee5;
   --muted: #45403a;
-  --faint: #7a7468;
+  --faint: #575248;
   --ui: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --read: Georgia, "Times New Roman", serif;
   --tap: 52px;
@@ -30,7 +30,7 @@ html.dark {
   --paper: #15140f;
   --ink: #e9e7e0;
   --line: #e9e7e0;
-  --rule: #4a463d;
+  --rule: #756f63;
   --soft: #23211a;
   --muted: #b3ad9f;
   --faint: #7d786c;
@@ -459,7 +459,7 @@ body.handMode .livingSurface { touch-action: none; -ms-touch-action: none; }
 .liveReply > button {
   float: right;
   min-width: 88px;
-  height: 44px;
+  height: 52px;
   margin-top: 8px;
   padding: 0 16px;
   border: 2px solid var(--line);
@@ -508,7 +508,7 @@ body.handMode .livingSurface { touch-action: none; -ms-touch-action: none; }
 .liveHistory header strong { font: 26px/1.2 var(--read); font-weight: 400; }
 .liveHistory header button {
   min-width: 88px;
-  height: 44px;
+  height: 52px;
   padding: 0 16px;
   border: 2px solid var(--line);
   background: var(--paper);

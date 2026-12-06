@@ -332,6 +332,7 @@ impl LocalStore {
         };
         let label = match (text, intent) {
             (Some(t), _) if !t.trim().is_empty() => format!("Note: {}", t.trim().chars().take(42).collect::<String>()),
+            (_, Some("journal")) => "Private Journal Entry".to_string(),
             (_, Some("build") | Some("redline")) => "HTML Builder Edit (ink)".to_string(),
             (_, Some("meeting-actions")) => "Meeting Actions (ink)".to_string(),
             _ => "Handwritten Paper Note".to_string(),

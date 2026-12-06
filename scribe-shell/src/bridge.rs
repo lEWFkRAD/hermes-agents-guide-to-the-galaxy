@@ -866,15 +866,19 @@ impl BridgeClient {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn create_blank_paper(&mut self, cfg: &ShellConfig, base_rev: &str) -> Result<LivePageMeta, String> {
-        let mut body = json!({ "confirm": "replace", "template": "blank" });
+    pub fn apply_live_page_template(
+        &mut self,
+        cfg: &ShellConfig,
+        template: &str,
+        base_rev: &str,
+    ) -> Result<LivePageMeta, String> {
+        let mut body = json!({ "confirm": "replace", "template": template });
         if !base_rev.is_empty() {
             body["baseRevision"] = json!(base_rev);
         }
         let val = self.call_json(cfg, "POST", "/api/live-page/template", Some(&body), 15)?;
         if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Reset failed").to_string());
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Template reset failed").to_string());
         }
         serde_json::from_value(val.get("page").cloned().unwrap_or_default()).map_err(|e| e.to_string())
     }

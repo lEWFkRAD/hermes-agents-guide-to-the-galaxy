@@ -324,6 +324,7 @@ enum BtnAction {
     OpenSettings,
     OpenMorningBrief,
     OpenMeetingPad,
+    OpenJournal,
     // Fleet Host Dropdown
     OpenHostDropdown,
     CloseHostDropdown,
@@ -984,6 +985,7 @@ impl App {
         }
         write_frontlight(0, 0);
         self.sleeping = true;
+        self.toast = None;
         self.last_power_at = Some(Instant::now());
         self.keyboard = None;
         self.draw_sleep_cover(display);
@@ -1319,8 +1321,10 @@ impl App {
         }
         if toast_expired {
             self.toast = None;
-            self.render(display, Waveform::Du);
-        } else if toast_needs_redraw {
+            if !self.sleeping {
+                self.render(display, Waveform::Du);
+            }
+        } else if toast_needs_redraw && !self.sleeping {
             let w = display.width();
             let h = display.height();
             self.paint_toast_box(&mut display.canvas, w, h);
@@ -1660,7 +1664,7 @@ impl App {
         let row_gap = 148;
         let start_y = top + 46;
 
-        let apps: [(&str, &str, &str, bool, BtnAction); 14] = [
+        let apps: [(&str, &str, &str, bool, BtnAction); 15] = [
             ("paper", "Paper", "Ink & Rich AI", true, BtnAction::OpenNewPaper),
             ("reader", "Reader", "PDF & Margin AI", false, BtnAction::OpenReader),
             ("manga", "Manga", "Series Library", false, BtnAction::OpenManga),
@@ -1675,6 +1679,7 @@ impl App {
             ("chats", "Chats", "Fleet Threads", false, BtnAction::OpenChatHistory),
             ("xfeed", "X Feed", "X.com Posts", false, BtnAction::OpenXFeed),
             ("desktop", "Desktop", "Remote PC", false, BtnAction::OpenRemoteDesktop),
+            ("paper", "Journal", "Daily Check-In", true, BtnAction::OpenJournal),
         ];
 
         let total_apps = apps.len();
@@ -1725,7 +1730,7 @@ impl App {
         let pad = 72;
         let show_dock = self.cfg.air_gap || queued > 0;
         let art_top = start_y + 4 * (icon_sz + row_gap) - 34;
-        let art_bottom = if show_dock { h - 210 } else { h - 42 };
+        let art_bottom = if show_dock { h - 210 } else { h - 126 };
         let art_h = art_bottom - art_top;
         if art_h >= 240 {
             let frame_r = Rect::new(pad, art_top, w - pad * 2, art_h);
@@ -5401,8 +5406,9 @@ impl App {
                 self.handle_tap(x, y, display);
             }
             InputEvent::FingerSwipe { dx, dy, start_x: _, start_y } => {
-                // Pull-down Quick Settings shade from top bezel/header on ANY screen!
-                if !self.quick_shade_open
+                // Pull-down Quick Settings shade from top bezel/header (never on PinLock!)
+                if self.screen != Screen::PinLock
+                    && !self.quick_shade_open
                     && !self.host_dropdown_open
                     && start_y <= 240
                     && dy >= 90
@@ -5523,7 +5529,7 @@ impl App {
                 }
             }
             InputEvent::PenDown { x, y, pressure, tool } => {
-                if self.host_dropdown_open {
+                if self.host_dropdown_open || self.quick_shade_open {
                     self.handle_tap(x, y, display);
                     return;
                 }
@@ -5911,7 +5917,7 @@ impl App {
     fn refresh_canvas_header_only(&self, display: &mut Display) {
         let w = display.width();
         let text_left = 266;
-        let text_right = w - 280;
+        let text_right = if self.screen == Screen::Paper { w - 518 } else { w - 280 };
         let avail_w = (text_right - text_left).max(200);
         let patch = Rect::new(text_left - 8, 8, avail_w + 16, 114);
         display.canvas.fill_rect(patch, WHITE);
@@ -6011,7 +6017,11 @@ impl App {
         };
         if changed {
             match kind {
-                "paper" => self.store.save_strokes("paper", &self.paper_strokes),
+                "paper" => {
+                    self.paper_sent_count = self.paper_sent_count.min(self.paper_strokes.len());
+                    self.sync_current_paper_page();
+                    self.store.save_paper_pages(&self.paper_pages);
+                }
                 "reader" => {}
                 "builder" => self.store.save_strokes("builder", &self.builder_strokes),
                 _ => self.store.save_strokes("art", &self.art_strokes),
@@ -6356,8 +6366,35 @@ impl App {
             }
             BtnAction::OpenMeetingPad => {
                 self.start_new_paper(display);
-                self.set_toast("Meeting Pad ready · Write notes, then tap Actions.");
+                self.set_toast("Meeting Pad ready · Write notes, then tap Send.");
                 self.render(display, Waveform::Du);
+            }
+            BtnAction::OpenJournal => {
+                if self.cfg.air_gap {
+                    self.start_new_paper(display);
+                    self.set_toast("Air-Gap Journal · Write notes; they will queue for private reflection.");
+                    self.render(display, Waveform::Du);
+                } else {
+                    self.draw_busy_banner(display, "Opening Daily Check-In worksheet…");
+                    match self.bridge.apply_live_page_template(&self.cfg, "journal", &self.live_revision) {
+                        Ok(meta) => {
+                            self.live_title = meta.title;
+                            self.live_revision = meta.revision;
+                            self.live_origin = None;
+                            self.builder_strokes.clear();
+                            self.builder_labels.clear();
+                            self.screen = Screen::Builder;
+                            self.refresh_builder_page(display);
+                            self.set_toast("Private Journal · Circle scores, write notes, then tap Send.");
+                            self.render(display, Waveform::Gc16Full);
+                        }
+                        Err(e) => {
+                            self.start_new_paper(display);
+                            self.set_toast(format!("Journal template offline ({e}) · Write #journal on Paper."));
+                            self.render(display, Waveform::Du);
+                        }
+                    }
+                }
             }
             // Fleet Host Dropdown
             BtnAction::OpenHostDropdown => {
@@ -6414,6 +6451,7 @@ impl App {
             BtnAction::PaperNextPage => self.paper_next_page(display),
             BtnAction::PaperUndo => {
                 if self.paper_strokes.pop().is_some() {
+                    self.paper_sent_count = self.paper_sent_count.min(self.paper_strokes.len());
                     self.sync_current_paper_page();
                     self.store.save_paper_pages(&self.paper_pages);
                     self.render(display, Waveform::Gl16);
@@ -9095,7 +9133,20 @@ impl App {
         };
         self.draw_busy_banner(display, &busy_msg);
         let sess_id = self.cfg.active_builder_session().to_string();
-        let send_intent = if active_origin.is_some() {
+        let is_journal_page = {
+            let t = self.live_title.to_ascii_lowercase();
+            t.contains("daily check-in")
+                || t.contains("daily checkin")
+                || t.contains("private journal")
+                || t.contains("cbt thought record")
+                || t.contains("evening wind-down")
+                || t.contains("grounding reset")
+                || t.contains("weekly reflection")
+                || t.contains("reflection digest")
+        };
+        let send_intent = if is_journal_page {
+            Some("journal")
+        } else if active_origin.is_some() {
             Some("page-reply")
         } else {
             Some("build")
@@ -9781,7 +9832,7 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
     let pad = 36;
     let raw_w = ((max_x - min_x) + pad * 2).max(200);
     let raw_h = ((max_y - min_y) + pad * 2).max(120);
-    let max_dim = 840.0f32;
+    let max_dim = 1280.0f32;
     let scale = if raw_w as f32 > max_dim || raw_h as f32 > max_dim {
         (max_dim / raw_w as f32).min(max_dim / raw_h as f32)
     } else {
