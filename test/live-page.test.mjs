@@ -47,6 +47,9 @@ test("creates simple drawable templates and rejects unknown template names", () 
   assert.match(brainstorm.html, /data-live-region="idea-4"/);
   assert.match(flow.html, /data-live-region="step-3"/);
   assert.match(grid.html, /data-live-region="space-4"/);
+  const journal = createLivePageTemplate("journal");
+  assert.equal(journal.title, "Daily Check-In");
+  assert.match(journal.html, /data-live-region="mood-scale"/);
   assert.throws(() => createLivePageTemplate("invoice"), /Unknown Live Page template/);
 });
 
