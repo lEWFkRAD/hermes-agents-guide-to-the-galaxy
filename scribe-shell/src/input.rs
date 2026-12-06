@@ -15,7 +15,7 @@ pub enum InputEvent {
     PenMove { x: i32, y: i32, pressure: f32, tool: PenTool },
     PenUp,
     FingerTap { x: i32, y: i32 },
-    FingerSwipe { dx: i32, dy: i32 },
+    FingerSwipe { dx: i32, dy: i32, start_x: i32, start_y: i32 },
     PowerButton,
 }
 
@@ -383,7 +383,12 @@ impl InputManager {
                                             let dx = end.0 - start.0;
                                             let dy = end.1 - start.1;
                                             if dx.abs() > 55 || dy.abs() > 55 {
-                                                out.push(InputEvent::FingerSwipe { dx, dy });
+                                                out.push(InputEvent::FingerSwipe {
+                                                    dx,
+                                                    dy,
+                                                    start_x: start.0,
+                                                    start_y: start.1,
+                                                });
                                             } else {
                                                 out.push(InputEvent::FingerTap { x: end.0, y: end.1 });
                                             }

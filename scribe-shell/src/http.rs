@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -5,6 +6,7 @@ use std::time::Duration;
 #[derive(Debug)]
 pub struct HttpResponse {
     pub status: u16,
+    pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
 }
 
@@ -81,6 +83,7 @@ pub fn request(
 
     let mut is_chunked = false;
     let mut content_length: Option<usize> = None;
+    let mut resp_headers = HashMap::new();
     loop {
         let mut line = String::new();
         let n = reader
@@ -97,6 +100,7 @@ pub fn request(
             } else if lower == "content-length" {
                 content_length = v.parse::<usize>().ok();
             }
+            resp_headers.insert(lower, v.to_string());
         }
     }
 
@@ -129,5 +133,5 @@ pub fn request(
         reader.read_to_end(&mut out).map_err(|e| e.to_string())?;
     }
 
-    Ok(HttpResponse { status, body: out })
+    Ok(HttpResponse { status, headers: resp_headers, body: out })
 }

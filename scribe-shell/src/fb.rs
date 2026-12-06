@@ -419,6 +419,34 @@ impl Canvas {
         out
     }
 
+    pub fn rotate_90_cw(&self) -> Canvas {
+        let new_w = self.height;
+        let new_h = self.width;
+        let mut out = Canvas::new(new_w, new_h);
+        for y in 0..self.height {
+            let src_row = y * self.width;
+            let dst_x = self.height - 1 - y;
+            for x in 0..self.width {
+                out.pixels[x * new_w + dst_x] = self.pixels[src_row + x];
+            }
+        }
+        out
+    }
+
+    pub fn rotate_90_ccw(&self) -> Canvas {
+        let new_w = self.height;
+        let new_h = self.width;
+        let mut out = Canvas::new(new_w, new_h);
+        for y in 0..self.height {
+            let src_row = y * self.width;
+            for x in 0..self.width {
+                let dst_y = self.width - 1 - x;
+                out.pixels[dst_y * new_w + y] = self.pixels[src_row + x];
+            }
+        }
+        out
+    }
+
     pub fn encode_png(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         {
