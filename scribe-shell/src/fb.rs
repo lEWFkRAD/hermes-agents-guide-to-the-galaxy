@@ -817,12 +817,23 @@ impl Display {
                 temp: TEMP_USE_AMBIENT,
                 ..Default::default()
             };
-            let rc = unsafe { libc::ioctl(file.as_raw_fd(), MXCFB_SEND_UPDATE_MTK as _, &mut upd) };
-            if rc == 0 {
-                return;
+            let mut rc = -1;
+            for _ in 0..3 {
+                rc = unsafe { libc::ioctl(file.as_raw_fd(), MXCFB_SEND_UPDATE_MTK as _, &mut upd) };
+                if rc == 0 {
+                    return;
+                }
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR || errno == libc::EAGAIN || errno == libc::EBUSY {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    continue;
+                }
+                if errno == libc::ENOTTY || errno == libc::EINVAL {
+                    self.ioctl_failed = true;
+                }
+                break;
             }
             eprintln!("hermes-shell: MXCFB_SEND_UPDATE_MTK failed ({rc}), falling back to fbink");
-            self.ioctl_failed = true;
         }
 
         // Safe fallback: invoke KOReader's bundled fbink binary for refresh.

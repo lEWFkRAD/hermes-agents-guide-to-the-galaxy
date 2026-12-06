@@ -626,11 +626,23 @@
         scheduleInkPoll(5000);
         return;
       }
+      if (xhr.status === 401 || xhr.status === 403) {
+        setText(stateEl, "Sign-in required — reopen bookmark");
+        inkSyncBackoff = 30000;
+        scheduleInkPoll(inkSyncBackoff);
+        return;
+      }
       inkSyncBackoff = Math.min(30000, Math.max(5000, inkSyncBackoff * 2));
       scheduleInkPoll(inkSyncBackoff);
     };
     xhr.onerror = function () {
       inkSyncLoading = false;
+      if (xhr.status === 401 || xhr.status === 403) {
+        setText(stateEl, "Sign-in required — reopen bookmark");
+        inkSyncBackoff = 30000;
+        scheduleInkPoll(inkSyncBackoff);
+        return;
+      }
       inkSyncBackoff = Math.min(30000, Math.max(5000, inkSyncBackoff * 2));
       scheduleInkPoll(inkSyncBackoff);
     };
@@ -696,11 +708,23 @@
         window.setTimeout(flushInkOperations, 0);
         return;
       }
+      if (xhr.status === 401 || xhr.status === 403) {
+        setText(stateEl, "Sign-in required — reopen bookmark");
+        inkSyncBackoff = 30000;
+        scheduleInkPoll(inkSyncBackoff);
+        return;
+      }
       inkSyncBackoff = Math.min(30000, Math.max(5000, inkSyncBackoff * 2));
       scheduleInkPoll(inkSyncBackoff);
     };
     xhr.onerror = function () {
       inkSyncPosting = false;
+      if (xhr.status === 401 || xhr.status === 403) {
+        setText(stateEl, "Sign-in required — reopen bookmark");
+        inkSyncBackoff = 30000;
+        scheduleInkPoll(inkSyncBackoff);
+        return;
+      }
       inkSyncBackoff = Math.min(30000, Math.max(5000, inkSyncBackoff * 2));
       scheduleInkPoll(inkSyncBackoff);
     };
@@ -1367,12 +1391,14 @@
   function hideMessage() {
     messageEl.className = "liveMessage hidden";
   }
+  var activeSendXhr = null;
   function showReply(text, intent) {
     emptyHintDismissed = true;
     if (emptyHintEl) emptyHintEl.hidden = true;
     var isRedline = intent === "redline";
+    var isJournal = intent === "journal";
     replyEl.className = isRedline ? "liveReply redlineReply" : "liveReply";
-    setText(replyKindEl, isRedline ? "Hermes redline suggestion" : "Hermes");
+    setText(replyKindEl, isRedline ? "Hermes redline suggestion" : (isJournal ? "Private Journal Reflection" : "Hermes"));
     setText(replyTextEl, text || "Hermes finished.");
     replyEl.hidden = false;
   }
@@ -1424,13 +1450,21 @@
 
   function setSendBusy(busy) {
     sendBusy = !!busy;
-    setText(liveSendBtn, sendBusy ? "Working..." : "Send");
+    setText(liveSendBtn, sendBusy ? "Cancel" : "Send");
     updateInkButtons();
+    if (sendBusy && liveSendBtn) liveSendBtn.disabled = false;
   }
 
   function requestJson(method, url, body, callback) {
     var xhr = new XMLHttpRequest();
+    var settled = false;
+    function finish(err, json) {
+      if (settled) return;
+      settled = true;
+      callback(err, json);
+    }
     xhr.open(method, url, true);
+    xhr.timeout = 20000;
     xhr.setRequestHeader("accept", "application/json");
     if (body !== null) xhr.setRequestHeader("content-type", "application/json");
     setAuth(xhr);
@@ -1438,8 +1472,10 @@
       if (xhr.readyState !== 4) return;
       var json = null;
       try { json = JSON.parse(xhr.responseText || "{}"); } catch (error) {}
-      callback(xhr.status >= 200 && xhr.status < 300 ? null : new Error((json && json.error) || "Request failed"), json);
+      finish(xhr.status >= 200 && xhr.status < 300 ? null : new Error((json && json.error) || "Request failed"), json);
     };
+    xhr.onerror = function () { finish(new Error("Network error"), null); };
+    xhr.ontimeout = function () { finish(new Error("Request timed out"), null); };
     xhr.send(body === null ? null : JSON.stringify(body));
   }
 
@@ -1459,34 +1495,38 @@
     });
   }
 
-  function newPage() {
+  function newPage(templateName) {
     if (sendBusy || drawing || newPageBusy) return;
-    newPageBusy=true;
-    var previousThreadId=hermesThreadId;
-    setText(stateEl,"Opening blank page");
-    requestJson("POST", "/api/live-page/template", { template: "blank", baseRevision: revision, confirm: "replace" }, function (error) {
+    var tpl = typeof templateName === "string" && templateName ? templateName : "blank";
+    newPageBusy = true;
+    var previousThreadId = hermesThreadId;
+    setText(stateEl, tpl === "journal" ? "Opening Daily Check-In" : "Opening " + tpl + " page");
+    requestJson("POST", "/api/live-page/template", { template: tpl, baseRevision: revision, confirm: "replace" }, function (error) {
       newPageBusy=false;
       if (error) { setText(stateEl, "Could not open blank page"); return; }
       sessionId="";hermesThreadId=newHermesThreadId();
-      emptyHintDismissed=false;
-      storageRemove("diarySessionId");storageSet("diaryHermesThreadId",hermesThreadId);
-      clearInk();hideReply();setToolsOpen(false);closeMenus("");
+      emptyHintDismissed = false;
+      storageRemove("diarySessionId"); storageSet("diaryHermesThreadId", hermesThreadId);
+      clearInk(); hideReply(); setToolsOpen(false); closeMenus("");
       // Retire the old Hermes lane only after the replacement page exists.
-      if(previousThreadId)requestJson("POST","/api/channel/reset",{chatId:previousThreadId},function(){});
-      loadMetadata(true);setText(stateEl,"New page");
+      if (previousThreadId) requestJson("POST", "/api/channel/reset", { chatId: previousThreadId }, function () {});
+      loadMetadata(true); setText(stateEl, tpl === "journal" ? "Daily Check-In ready" : "New page");
     });
   }
-  function toggleTheme() { darkMode=!darkMode; try { if(darkMode) window.localStorage.setItem("diaryDark","1"); else window.localStorage.removeItem("diaryDark"); } catch(error){} document.documentElement.className=darkMode?"dark":""; setText(liveThemeBtn,darkMode?"Light":"Dark"); if(revision) frameEl.src="/api/live-page/content"+accessQuery(); }
+  function toggleTheme() { darkMode=!darkMode; try { if(darkMode) window.localStorage.setItem("diaryDark","1"); else window.localStorage.removeItem("diaryDark"); } catch(error){} document.documentElement.className=darkMode?"dark":""; setText(liveThemeBtn,darkMode?"Light":"Dark"); redrawInk(); if(revision) frameEl.src="/api/live-page/content"+accessQuery(); }
 
   function startProgress(intent) {
     var phases = ["Received", "Reading the page", "Thinking", "Using Hermes", "Checking for HTML updates"];
     if (intent === "redline") phases = ["Received", "Reading the marked content", "Drafting one suggestion", "Checking the page"];
+    if (intent === "journal") phases = ["Received", "Reading your reflection", "Reflecting privately", "Logging check-in"];
     progressIndex = 0;
+    var startedAt = (new Date()).getTime();
     if (progressTimer) window.clearInterval(progressTimer);
     setText(stateEl, phases[0]);
     progressTimer = window.setInterval(function () {
       progressIndex = Math.min(progressIndex + 1, phases.length - 1);
-      setText(stateEl, phases[progressIndex]);
+      var secs = Math.round(((new Date()).getTime() - startedAt) / 1000);
+      setText(stateEl, phases[progressIndex] + " (" + secs + "s)");
     }, 4500);
   }
 
@@ -1653,10 +1693,12 @@
     hideReply();
     startProgress(requestedIntent);
     var xhr = new XMLHttpRequest();
+    activeSendXhr = xhr;
 
     function finishError(message) {
       if (done) return;
       done = true;
+      if (activeSendXhr === xhr) activeSendXhr = null;
       setSendBusy(false);
       stopProgress("Could not send annotation");
       showReply(message || "The annotation could not be sent. Your ink is still here.");
@@ -1682,7 +1724,8 @@
         return;
       }
       try {
-        var result = useStream ? {
+        var ct = String(xhr.getResponseHeader("content-type") || "").toLowerCase();
+        var result = (useStream && ct.indexOf("application/json") < 0 && streamHeader) ? {
           ok: !(streamTrailer && streamTrailer.error),
           text: streamText,
           error: streamTrailer && streamTrailer.error,
@@ -1693,6 +1736,7 @@
         } : JSON.parse(xhr.responseText);
         if (!result.ok) throw new Error(result.error || "Hermes did not complete the annotation");
         done = true;
+        if (activeSendXhr === xhr) activeSendXhr = null;
         for (var i = 0; i < strokes.length; i += 1) {
           for (var sentIndex = 0; sentIndex < pendingIds.length; sentIndex += 1) {
             if (strokes[i].id === pendingIds[sentIndex]) strokes[i].sent = true;
@@ -1747,10 +1791,25 @@
   addTap(hermesToggleBtn, function () { toggleMenu("hermes", hermesToolsEl, hermesToggleBtn); });
   addTap(moreToggleBtn, function () { toggleMenu("more", moreToolsEl, moreToggleBtn); });
   addTap(drawModeBtn, function () { if (handMode) { setHandMode(false); setDrawMode(true); return; } setDrawMode(!drawMode); });
-  addTap(liveSendBtn, function () { sendInkToHermes(""); });
-  add(liveHistoryCloseBtn, "click", function () { liveHistoryEl.hidden = true; });
-  add(liveNewBtn, "click", newPage);
-  add(liveThemeBtn, "click", toggleTheme);
+  addTap(liveSendBtn, function () {
+    if (sendBusy && activeSendXhr) {
+      try { activeSendXhr.abort(); } catch (error) {}
+      activeSendXhr = null;
+      setSendBusy(false);
+      stopProgress("Cancelled");
+      return;
+    }
+    sendInkToHermes("");
+  });
+  addTap(liveHistoryCloseBtn, function () { liveHistoryEl.hidden = true; });
+  var tplBtns = hermesToolsEl && hermesToolsEl.getElementsByTagName ? hermesToolsEl.getElementsByTagName("button") : [];
+  for (var tplIdx = 0; tplIdx < tplBtns.length; tplIdx += 1) {
+    if (!tplBtns[tplIdx].getAttribute("data-template")) continue;
+    (function (button) {
+      addTap(button, function () { newPage(button.getAttribute("data-template")); });
+    }(tplBtns[tplIdx]));
+  }
+  addTap(liveThemeBtn, toggleTheme);
   add(liveHistoryList, "click", function (event) {
     var target = event.target || event.srcElement;
     if (target && target.getAttribute && target.getAttribute("data-history-back")) { openHistory(); return; }
@@ -1764,19 +1823,20 @@
     });
   });
   for (var intentIndex = 0; intentIndex < intentBtns.length; intentIndex += 1) {
-    add(intentBtns[intentIndex], "click", function (event) {
-      var button = event.currentTarget || event.srcElement;
-      sendInkToHermes(button && button.getAttribute ? button.getAttribute("data-intent") : "");
-    });
+    (function (button) {
+      addTap(button, function () {
+        sendInkToHermes(button.getAttribute("data-intent") || "");
+      });
+    }(intentBtns[intentIndex]));
   }
-  add(closeReplyBtn, "click", hideReply);
-  add(undoInkBtn, "click", undoInk);
-  add(clearInkBtn, "click", function () { closeMenus(""); requestClear(); });
-  add(quickClearBtn, "click", requestClear);
+  addTap(closeReplyBtn, hideReply);
+  addTap(undoInkBtn, undoInk);
+  addTap(clearInkBtn, function () { closeMenus(""); requestClear(); });
+  addTap(quickClearBtn, requestClear);
   addTap(handToggleBtn, function () { closeMenus(""); setHandMode(!handMode); });
-  add(zoomInBtn, "click", function () { stepZoom(1); });
-  add(zoomOutBtn, "click", function () { stepZoom(-1); });
-  add(zoomFitBtn, "click", resetView);
+  addTap(zoomInBtn, function () { stepZoom(1); });
+  addTap(zoomOutBtn, function () { stepZoom(-1); });
+  addTap(zoomFitBtn, resetView);
   var panBtns = viewDockEl && viewDockEl.getElementsByTagName ? viewDockEl.getElementsByTagName("button") : [];
   for (var panIndex = 0; panIndex < panBtns.length; panIndex += 1) {
     if (!panBtns[panIndex].getAttribute("data-pan")) continue;
@@ -1790,13 +1850,13 @@
     return true;
   });
   add(window, "resize", applyView);
-  add(eraserInkBtn, "click", toggleEraser);
-  add(copyInkBtn, "click", copyInk);
-  add(pasteInkBtn, "click", pasteInk);
-  add(lassoInkBtn, "click", toggleLasso);
-  add(rotateInkBtn, "click", rotateSelection);
-  add(deleteSelectionBtn, "click", deleteSelection);
-  add(moveSelectionBtn, "click", toggleMoveSelection);
+  addTap(eraserInkBtn, toggleEraser);
+  addTap(copyInkBtn, copyInk);
+  addTap(pasteInkBtn, pasteInk);
+  addTap(lassoInkBtn, toggleLasso);
+  addTap(rotateInkBtn, rotateSelection);
+  addTap(deleteSelectionBtn, deleteSelection);
+  addTap(moveSelectionBtn, toggleMoveSelection);
   add(window, "focus", function () { refreshInkFromServer(true); });
   add(window, "storage", function (event) {
     var key = event && event.key ? String(event.key) : "";

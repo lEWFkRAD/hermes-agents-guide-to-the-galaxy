@@ -56,6 +56,7 @@ const BTN_STYLUS2: u16 = 332;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 const ABS_PRESSURE: u16 = 0x18;
+const ABS_MT_SLOT: u16 = 0x2f;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
@@ -97,7 +98,9 @@ struct EvDevice {
     eraser: bool,
     side_btn: bool,
     hovering: bool,
+    mt_slot: i32,
     mt_active: bool,
+    palm_rejected: bool,
     touch_start: Option<(i32, i32)>,
     touch_last: Option<(i32, i32)>,
 }
@@ -221,7 +224,9 @@ impl InputManager {
                 eraser: false,
                 side_btn: false,
                 hovering: false,
+                mt_slot: 0,
                 mt_active: false,
+                palm_rejected: false,
                 touch_start: None,
                 touch_last: None,
             });
@@ -356,9 +361,10 @@ impl InputManager {
                         DevKind::Touch => {
                             match ev.type_ {
                                 EV_ABS => match ev.code {
-                                    ABS_MT_POSITION_X | ABS_X => dev.raw_x = ev.value,
-                                    ABS_MT_POSITION_Y | ABS_Y => dev.raw_y = ev.value,
-                                    ABS_MT_TRACKING_ID => {
+                                    ABS_MT_SLOT => dev.mt_slot = ev.value,
+                                    ABS_MT_POSITION_X | ABS_X if dev.mt_slot == 0 => dev.raw_x = ev.value,
+                                    ABS_MT_POSITION_Y | ABS_Y if dev.mt_slot == 0 => dev.raw_y = ev.value,
+                                    ABS_MT_TRACKING_ID if dev.mt_slot == 0 => {
                                         dev.mt_active = ev.value >= 0;
                                     }
                                     _ => {}
@@ -367,30 +373,39 @@ impl InputManager {
                                     dev.mt_active = ev.value != 0;
                                 }
                                 EV_SYN if ev.code == SYN_REPORT => {
-                                    // True hardware palm rejection: suppress touch while pen is active/hovering
-                                    let palm_blocked = self
+                                    // Latched hardware palm rejection: if pen was active within 550ms
+                                    // during touch-down or move, latch palm_rejected until finger lifts
+                                    // so lifting a resting palm never fires phantom taps or swipes.
+                                    let pen_recent = self
                                         .last_pen_activity
-                                        .map(|t| t.elapsed().as_millis() < 320)
+                                        .map(|t| t.elapsed().as_millis() < 550)
                                         .unwrap_or(false);
                                     let pos = dev.map_coords(self.screen_w, self.screen_h);
                                     if dev.mt_active {
+                                        if pen_recent {
+                                            dev.palm_rejected = true;
+                                        }
                                         if dev.touch_start.is_none() {
                                             dev.touch_start = Some(pos);
                                         }
                                         dev.touch_last = Some(pos);
-                                    } else if let (Some(start), Some(end)) = (dev.touch_start.take(), dev.touch_last.take()) {
-                                        if !palm_blocked {
-                                            let dx = end.0 - start.0;
-                                            let dy = end.1 - start.1;
-                                            if dx.abs() > 55 || dy.abs() > 55 {
-                                                out.push(InputEvent::FingerSwipe {
-                                                    dx,
-                                                    dy,
-                                                    start_x: start.0,
-                                                    start_y: start.1,
-                                                });
-                                            } else {
-                                                out.push(InputEvent::FingerTap { x: end.0, y: end.1 });
+                                    } else {
+                                        let suppressed = dev.palm_rejected || pen_recent;
+                                        dev.palm_rejected = false;
+                                        if let (Some(start), Some(end)) = (dev.touch_start.take(), dev.touch_last.take()) {
+                                            if !suppressed {
+                                                let dx = end.0 - start.0;
+                                                let dy = end.1 - start.1;
+                                                if dx.abs() > 55 || dy.abs() > 55 {
+                                                    out.push(InputEvent::FingerSwipe {
+                                                        dx,
+                                                        dy,
+                                                        start_x: start.0,
+                                                        start_y: start.1,
+                                                    });
+                                                } else {
+                                                    out.push(InputEvent::FingerTap { x: end.0, y: end.1 });
+                                                }
                                             }
                                         }
                                     }
