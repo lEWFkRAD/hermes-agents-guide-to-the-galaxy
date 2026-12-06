@@ -21,6 +21,7 @@
         <div class="liveActions">
           <button id="annotationToggleBtn" class="menuPill" type="button" aria-expanded="false" aria-controls="annotationTools">Pen</button>
           <button id="hermesToggleBtn" class="menuPill" type="button" aria-expanded="false" aria-controls="hermesTools">Pages</button>
+          <button class="menuPill intentBtn" type="button" data-intent="journal" aria-label="Send handwritten reflection in private mental-health journal mode">Journal</button>
           <button class="menuPill intentBtn" type="button" data-intent="redline" aria-label="Suggest a redline for the marked page content">Redline</button>
           <button id="quickClearBtn" class="menuPill" type="button" aria-label="Clear all ink" disabled>Clear</button>
           <button id="handToggleBtn" class="menuPill" type="button" aria-pressed="false" aria-label="Hand: drag to move the page">Hand</button>
@@ -59,7 +60,11 @@
           </div>
           <div id="hermesTools" class="pillMenu" role="toolbar" aria-label="Pages" hidden>
             <button id="backBtn" class="cornerIcon" type="button" aria-label="History" title="History">&#9719;</button>
-            <button id="liveNewBtn" class="cornerIcon primaryIcon" type="button" aria-label="New page" title="New page">+</button>
+            <button id="liveNewBtn" class="cornerIcon primaryIcon" type="button" aria-label="New blank page" title="New blank page" data-template="blank">+</button>
+            <button class="templateBtn" type="button" data-template="journal" aria-label="Open Daily Check-In journal worksheet">Check-In</button>
+            <button class="templateBtn" type="button" data-template="brainstorm" aria-label="Open Brainstorm template">Brainstorm</button>
+            <button class="templateBtn" type="button" data-template="flow" aria-label="Open Flow template">Flow</button>
+            <button class="templateBtn" type="button" data-template="grid" aria-label="Open Grid template">Grid</button>
           </div>
           <div id="moreTools" class="pillMenu" role="toolbar" aria-label="More options" hidden>
             <button id="liveThemeBtn" type="button">Dark mode</button>

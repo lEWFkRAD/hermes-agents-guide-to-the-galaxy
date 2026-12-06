@@ -253,6 +253,8 @@ const useDirectHermesApi = process.env.DIARY_USE_DIRECT_HERMES === "1";
 const directOcrEndpoint = process.env.DIARY_DIRECT_OCR_ENDPOINT || "";
 const directOcrModel = process.env.DIARY_DIRECT_OCR_MODEL || defaultVisionModel;
 const directOcrToken = process.env.DIARY_DIRECT_OCR_TOKEN || visionToken || "none";
+const tesseractOcrUrl = process.env.DIARY_TESSERACT_OCR_URL || "";
+let directOcrDownUntil = 0;
 let visionEndpointDownUntil = 0;
 let hermesToken = "";
 
@@ -439,7 +441,7 @@ const KINDLE_INTENTS = new Map([
   ["build", "Build or update a clean, high-contrast e-ink HTML page for the Kindle Scribe Builder. Publish the resulting standalone HTML to the Live Page, OR include the complete standalone HTML document inside a single ```html ... ``` code block so the Builder canvas renders it immediately."],
   ["page-reply", "Respond naturally in our ongoing conversation to the user's handwritten markups on the Kindle Scribe page you sent them. If their markups request revising or updating the page itself, also publish the updated standalone HTML via the kindle/live page tool or include it inside a single ```html ... ``` code block."],
   ["meeting-actions", "Turn these handwritten meeting notes into an executive summary formatted concisely for e-ink: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a short Ready-to-Send Follow-Up Email Draft."],
-  ["journal", "Respond in private mental-health journaling mode (personal scope, no_rsi_export). Be grounded, warm, CBT/ACT-informed, concise for e-ink, and non-preachy: acknowledge what stands out, reflect patterns gently, ask 1-2 Socratic follow-up questions, and quietly log structured entries via kindle_journal_log when helpful."]
+  ["journal", "Respond in private mental-health journaling mode (personal scope, no_rsi_export). Be grounded, warm, CBT/ACT-informed, concise for e-ink, and non-preachy: acknowledge what stands out, reflect patterns gently, ask 1-2 Socratic follow-up questions, and quietly log structured entries via mcp__kindle-pages__kindle_journal_log when helpful."]
 ]);
 
 const JOURNAL_TAG_SET = new Set([
@@ -663,55 +665,89 @@ async function callChat({ endpoint, model, token, text, imageDataUrl, mode, hist
   return { text: choiceText(json), endpoint, model, mode };
 }
 
-async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "") {
-  if (!directOcrEndpoint || !imageDataUrl) return null;
+async function transcribeTesseractInk(imageDataUrl) {
+  if (!tesseractOcrUrl || !imageDataUrl) return null;
   const started = Date.now();
-  const ctxHint = lastAssistantSnippet
-    ? ` Previous assistant reply (for disambiguating short/messy words only): "${lastAssistantSnippet.slice(0, 220)}"`
-    : "";
-  const systemPrompt = [
-    "Read this Kindle Scribe e-ink stylus input.",
-    "If it is handwritten words/text (even messy, cursive, or a single short word like 'png' or 'yes'), output ONLY raw JSON: {\"kind\":\"text\",\"text\":\"<exact transcription>\"}.",
-    "If it is a sketch, drawing, picture, diagram, or visual markup over a document (not just handwritten words), output ONLY raw JSON: {\"kind\":\"drawing\",\"text\":\"<any handwritten words if present, else empty>\"}.",
-    "Never answer the note. Output ONLY valid JSON.",
-    ctxHint
-  ].filter(Boolean).join(" ");
-  const resp = await fetchWithTimeout(directOcrEndpoint, {
+  const comma = imageDataUrl.indexOf(",");
+  const b64 = comma >= 0 ? imageDataUrl.slice(comma + 1) : imageDataUrl;
+  const resp = await fetchWithTimeout(tesseractOcrUrl, {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(directOcrToken ? { authorization: `Bearer ${directOcrToken}` } : {})
-    },
-    body: JSON.stringify({
-      model: directOcrModel,
-      temperature: 0.0,
-      max_tokens: 220,
-      thinking: { type: "disabled" },
-      messages: [
-        { role: "system", content: systemPrompt },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: "Transcribe or classify:" },
-            { type: "image_url", image_url: { url: imageDataUrl } }
-          ]
-        }
-      ]
-    })
-  }, 15_000, "direct OCR request");
-  if (!resp.ok) throw new Error(`Direct OCR HTTP ${resp.status}`);
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ image_base64: b64, lang: "eng" })
+  }, 12_000, "local Tesseract OCR");
+  if (!resp.ok) throw new Error(`Tesseract OCR HTTP ${resp.status}`);
   const data = await resp.json();
-  const msgContent = data?.choices?.[0]?.message?.content;
-  const raw = Array.isArray(msgContent)
-    ? msgContent.map(p => p?.text || p?.content || "").join("\n").trim()
-    : String(msgContent || "").trim();
-  const jsonMatch = raw.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) return null;
-  const parsed = JSON.parse(jsonMatch[0]);
-  if (parsed.kind !== "text" && parsed.kind !== "drawing") return null;
-  const kind = parsed.kind;
-  const text = normalizeKindleTranscription(String(parsed.text || "").trim());
-  return { kind, text, durationMs: Date.now() - started };
+  const text = normalizeKindleTranscription(String(data?.text || "").trim());
+  if (!text) return null;
+  return { kind: "text", text, durationMs: Date.now() - started };
+}
+
+async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "") {
+  if (!imageDataUrl) return null;
+  if (directOcrEndpoint && Date.now() >= directOcrDownUntil) {
+    const started = Date.now();
+    const ctxHint = lastAssistantSnippet
+      ? ` Previous assistant reply (for disambiguating short/messy words only): "${lastAssistantSnippet.slice(0, 220)}"`
+      : "";
+    const systemPrompt = [
+      "Read this Kindle Scribe e-ink stylus input.",
+      "If it is handwritten words/text (even messy, cursive, or a single short word like 'png' or 'yes'), output ONLY raw JSON: {\"kind\":\"text\",\"text\":\"<exact transcription>\"}.",
+      "If it is a sketch, drawing, picture, diagram, or visual markup over a document (not just handwritten words), output ONLY raw JSON: {\"kind\":\"drawing\",\"text\":\"<any handwritten words if present, else empty>\"}.",
+      "Never answer the note. Output ONLY valid JSON.",
+      ctxHint
+    ].filter(Boolean).join(" ");
+    try {
+      const resp = await fetchWithTimeout(directOcrEndpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(directOcrToken ? { authorization: `Bearer ${directOcrToken}` } : {})
+        },
+        body: JSON.stringify({
+          model: directOcrModel,
+          temperature: 0.0,
+          max_tokens: 220,
+          messages: [
+            { role: "system", content: systemPrompt },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Transcribe or classify:" },
+                { type: "image_url", image_url: { url: imageDataUrl } }
+              ]
+            }
+          ]
+        })
+      }, 15_000, "direct OCR request");
+      if (!resp.ok) throw new Error(`Direct OCR HTTP ${resp.status}`);
+      const data = await resp.json();
+      const msgContent = data?.choices?.[0]?.message?.content;
+      const raw = Array.isArray(msgContent)
+        ? msgContent.map(p => p?.text || p?.content || "").join("\n").trim()
+        : String(msgContent || "").trim();
+      const startIdx = raw.indexOf("{");
+      const endIdx = raw.lastIndexOf("}");
+      if (startIdx >= 0 && endIdx > startIdx) {
+        const parsed = JSON.parse(raw.slice(startIdx, endIdx + 1));
+        if (parsed.kind === "text" || parsed.kind === "drawing") {
+          const kind = parsed.kind;
+          const text = normalizeKindleTranscription(String(parsed.text || "").trim());
+          return { kind, text, durationMs: Date.now() - started };
+        }
+      }
+    } catch (err) {
+      directOcrDownUntil = Date.now() + 60_000;
+      logSend({ kind: "direct-ocr-fallback", error: err.message });
+    }
+  }
+  if (tesseractOcrUrl) {
+    try {
+      return await transcribeTesseractInk(imageDataUrl);
+    } catch (err) {
+      logSend({ kind: "tesseract-ocr-fallback", error: err.message });
+    }
+  }
+  return null;
 }
 
 async function cleanHandwritingTranscription(rawText) {
@@ -897,7 +933,7 @@ async function reconcileHandwritingReadings(readings) {
     const text = normalizeKindleTranscription(await cleanHandwritingTranscription(usable[0]).catch(() => usable[0]));
     return calibrateHandwritingResult({ text, alternatives: [], confidence: 0.65 }, usable);
   }
-  const response = await fetch(ocrCleanupEndpoint, {
+  const response = await fetchWithTimeout(ocrCleanupEndpoint, {
     method: "POST",
     headers: { "content-type": "application/json", ...(visionToken ? { authorization: `Bearer ${visionToken}` } : {}) },
     body: JSON.stringify({
@@ -913,7 +949,7 @@ async function reconcileHandwritingReadings(readings) {
         { role: "user", content: JSON.stringify({ readings: usable }) }
       ]
     })
-  });
+  }, 10_000, "OCR reconciliation");
   const raw = await response.text();
   if (!response.ok) throw new Error(`OCR reconciliation returned ${response.status}`);
   const envelope = JSON.parse(raw);
@@ -1371,7 +1407,8 @@ async function handleLivePageApi(req, res) {
         html: renderLivingDocument(snapshot.html, theme),
         revision: `${snapshot.page.revision}:${theme}`,
         width: Number(w),
-        height: Number(h)
+        height: Number(h),
+        preserveDesign: theme === "dark"
       });
       res.writeHead(200, {
         "content-type": "image/png",
@@ -1585,7 +1622,7 @@ async function handleSend(req, res) {
       // Turns handwritten words into pure conversational text (identical to typing!) so Hermes
       // keeps smooth conversational flow & full text history, while still passing the raw image
       // whenever the user drew a sketch, diagram, or marked up an attached document!
-      if (hasInk && !isBuilderReq && !isLivePageSource && !body.text && directOcrEndpoint) {
+      if (hasInk && !isBuilderReq && !isLivePageSource && !body.text && (directOcrEndpoint || tesseractOcrUrl)) {
         const lastAssistant = [...priorHistory].reverse().find(m => m.role === "assistant")?.content || "";
         try {
           const ocr = await transcribeDirectPaperInk(body.imageDataUrl, lastAssistant);
@@ -1632,14 +1669,19 @@ async function handleSend(req, res) {
                     ? "Respond naturally to the user's hand-drawn sketch or note in this image, keeping full context from our ongoing conversation above."
                     : "Respond naturally and concisely to the user's hand-drawn sketch or note in this image.")))))
           : ""));
+      const pageSnapContext = (isLivePageSource && !isBuilderReq)
+        ? (livePageSnapshot
+          ? formatLivePageSnapshot(livePageSnapshot.page, livePageSnapshot.html, 8000)
+          : await withLiveState(() => formatLivePageSnapshot(livePageStore.metadata(), livePageStore.document(), 8000)))
+        : "";
       if (isJournalReq) {
         const pageTitle = currentLiveMeta?.title ? ` "${currentLiveMeta.title}"` : "";
         const anchorNote = liveDomAnchors.length ? `\n${formatLiveDomAnchors(liveDomAnchors)}` : "";
-        promptText = `[Kindle Scribe Private Journal${pageTitle}]\nThis is a private mental-health journaling entry (personal scope, no_rsi_export). Read the user's handwriting/markups charitably, respond in grounded, concise e-ink prose with 1-2 Socratic questions, and privately log structured check-in data via kindle_journal_log when appropriate.${anchorNote}\n\nEntry:\n${promptText}`;
+        promptText = `[Kindle Scribe Private Journal${pageTitle}]\nThis is a private mental-health journaling entry (personal scope, no_rsi_export). Read the user's handwriting/markups charitably, respond in grounded, concise e-ink prose with 1-2 Socratic questions, and privately log structured check-in data via mcp__kindle-pages__kindle_journal_log when appropriate.\n${pageSnapContext}${anchorNote}\nEntry:\n${promptText}`;
       } else if (isPageReply) {
         const pageTitle = currentLiveMeta?.title ? ` "${currentLiveMeta.title}"` : "";
         const pageUrlNote = currentLiveMeta?.sourceUrl ? ` (Web page: ${currentLiveMeta.sourceUrl})` : "";
-        promptText = `[Kindle Scribe Page Reply${pageTitle}${pageUrlNote}]\nThe user marked up the Kindle Scribe page${pageTitle}${pageUrlNote} from this session and sent it back. Read their handwritten annotations/markups on the attached image (and any text note below) and reply naturally in this conversation. If their markup asks to revise or update the Kindle page, publish the updated HTML using your kindle/live page tool or include the updated standalone HTML inside a \`\`\`html ... \`\`\` code block.\n\nUser note / markup:\n${promptText}`;
+        promptText = `[Kindle Scribe Page Reply${pageTitle}${pageUrlNote}]\nThe user marked up the Kindle Scribe page${pageTitle}${pageUrlNote} from this session and sent it back. Read their handwritten annotations/markups on the attached image (and any text note below) and reply naturally in this conversation. If their markup asks to revise or update the Kindle page, publish the updated HTML using your kindle/live page tool or include the updated standalone HTML inside a \`\`\`html ... \`\`\` code block.\n${pageSnapContext}${liveDomAnchors.length ? `\n${formatLiveDomAnchors(liveDomAnchors)}` : ""}\nUser note / markup:\n${promptText}`;
       } else if (isBuilderReq) {
         const curSnap = await withLiveState(() => ({ page: livePageStore.metadata(), html: livePageStore.document() }));
         const hasExistingHtml = curSnap?.page?.title
@@ -1653,9 +1695,24 @@ async function handleSend(req, res) {
         promptText = `[Kindle Scribe Meeting Mode]\n${promptText}\nTurn these handwritten meeting notes into: 1) Key Decisions, 2) Action Items (Owner & Due Date), and 3) a concise Ready-to-Send Follow-Up Email Draft.`;
       }
       if (!promptText && !directImageUrl) {
+        if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
         send(res, 400, JSON.stringify({ ok: false, error: "Nothing to send" }));
         return;
       }
+      const wantStream = body.stream === true;
+      const sendDirectStreamHeader = () => {
+        if (!wantStream || res.headersSent) return;
+        res.writeHead(200, {
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "no-store",
+          "x-accel-buffering": "no"
+        });
+        res.write(JSON.stringify({
+          sessionId: session.id,
+          hermesThreadId: session.channelThreadId,
+          intent: isJournalReq ? "journal" : intent
+        }) + "\n");
+      };
       try {
         const beforeRev = await withLiveState(() => livePageStore.metadata().revision);
         const directSessionKey = pageOrigin?.sessionId
@@ -1665,6 +1722,10 @@ async function handleSend(req, res) {
           ...(pageOrigin?.sessionId ? { "x-modesty-session-id": pageOrigin.sessionId } : {}),
           ...(isJournalReq ? { "x-modesty-scope": "personal", "x-modesty-persona": "journal" } : {})
         };
+        if (wantStream) sendDirectStreamHeader();
+        if (liveInkClaimId) {
+          await withLiveState(() => liveInkStore.markDispatched(liveInkClaimId));
+        }
         const directRes = await callChat({
           endpoint: activeEndpoint,
           model: activeModel,
@@ -1680,7 +1741,10 @@ async function handleSend(req, res) {
         });
         let replyText = (directRes.text || "").trim();
         if (!replyText) {
-          send(res, 502, JSON.stringify({ ok: false, error: "Hermes returned an empty reply" }));
+          if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
+          const emsg = "Hermes returned an empty reply";
+          if (wantStream) { res.write(RS + JSON.stringify({ error: emsg })); res.end(); }
+          else send(res, 502, JSON.stringify({ ok: false, error: emsg }));
           return;
         }
         let afterPage = await withLiveState(() => livePageStore.metadata());
@@ -1713,8 +1777,20 @@ async function handleSend(req, res) {
           }
         }
         if (!session.title) {
-          session.title = (body.text || extractedHandwriting || "Handwritten note").slice(0, 60);
+          session.title = (body.text || extractedHandwriting || (isJournalReq ? "Private Journal Entry" : "Handwritten note")).slice(0, 60);
         }
+        const directPayload = {
+          ok: true,
+          text: replyText,
+          sessionId: session.id,
+          title: session.title,
+          pageChanged,
+          page: pageChanged ? afterPage : undefined,
+          attachments: paperAttachments,
+          agentHost: useFleetRemote ? resolvedFleetHost.id : (fleetRegistry?.localId || "local"),
+          routedOrigin: pageOrigin || undefined
+        };
+        if (liveInkClaimId) await withLiveState(() => liveInkStore.completeSend(liveInkClaimId, directPayload));
         await commitSession(replyText, body.text || extractedHandwriting || "[handwritten note]");
         logSend({
           kind: "send",
@@ -1731,19 +1807,28 @@ async function handleSend(req, res) {
           pageChanged,
           durationMs: Date.now() - startedDirect
         });
-        send(res, 200, JSON.stringify({
-          ok: true,
-          text: replyText,
-          sessionId: session.id,
-          title: session.title,
-          pageChanged,
-          attachments: paperAttachments,
-          agentHost: useFleetRemote ? resolvedFleetHost.id : (fleetRegistry?.localId || "local"),
-          routedOrigin: pageOrigin || undefined
-        }));
+        if (wantStream) {
+          res.write(replyText);
+          res.write(RS + JSON.stringify({
+            title: session.title,
+            pageChanged,
+            page: pageChanged ? afterPage : undefined
+          }));
+          res.end();
+        } else {
+          send(res, 200, JSON.stringify(directPayload));
+        }
       } catch (error) {
+        if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
         logSend({ kind: "error", target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct", error: error.message });
-        send(res, 502, JSON.stringify({ ok: false, error: `${activeAgentLabel}: ${error.message}` }));
+        const emsg = `${activeAgentLabel}: ${error.message}`;
+        if (wantStream) {
+          sendDirectStreamHeader();
+          res.write(RS + JSON.stringify({ error: emsg, retryable: true, inkPreserved: !!liveInkClaimId }));
+          res.end();
+        } else {
+          send(res, 502, JSON.stringify({ ok: false, error: emsg }));
+        }
       }
       return;
     }
@@ -2042,7 +2127,7 @@ async function handleSend(req, res) {
 
       if (!session.title) {
         const wrote = result.text.match(/^You wrote:\s*"([^"\n]{1,60})/i);
-        session.title = (body.text || (wrote && wrote[1]) || "Handwritten entry").slice(0, 60);
+        session.title = (body.text || cleanedTranscription || rawTranscription || (wrote && wrote[1]) || "Handwritten entry").slice(0, 60);
       }
       const hermesResponse = {
         ok: true,
@@ -2134,14 +2219,15 @@ async function handleFleetApi(req, res) {
     const wantProbe = url.searchParams.get("probe") === "1";
     if (wantProbe && fleetRegistry) {
       const fullHosts = fleetRegistry.loadAll();
+      const publicById = new Map(hosts.map(h => [h.id, h]));
       const probed = await Promise.all(
         fullHosts.map(async h => {
           const status = await fleetRegistry.probeHost(h);
+          const pub = publicById.get(h.id);
           return {
             id: h.id,
             label: h.label,
-            machine: h.machine,
-            baseUrl: h.baseUrl,
+            machine: pub ? pub.machine : "",
             hasKey: Boolean(h.token),
             isLocal: Boolean(h.isLocal),
             reachable: status.ok,
@@ -2391,6 +2477,7 @@ async function handleDeployedHtml(req, res) {
     const { html } = await builderPagesStore.readDeployedBySlug(slug);
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; sandbox",
       "cache-control": "no-store",
       "referrer-policy": "no-referrer",
       "x-content-type-options": "nosniff"
@@ -3395,8 +3482,14 @@ async function handleHttpRequest(req, res) {
   }
   // Every data/tool route uses one server-side credential policy. Peer IP,
   // Host, Origin, and forwarding headers never grant browser access.
-  const requestPath = new URL(req.url, "http://diary.local").pathname;
-  const protectedPath = requestPath.startsWith("/api/") || requestPath.startsWith("/img/");
+  let requestPath;
+  try {
+    requestPath = new URL(req.url, "http://diary.local").pathname;
+  } catch {
+    send(res, 400, JSON.stringify({ ok: false, error: "Malformed request URL" }));
+    return;
+  }
+  const protectedPath = requestPath.startsWith("/api/") || requestPath.startsWith("/img/") || requestPath.startsWith("/deployed/");
   const localLivePublish = requestPath === "/api/live-page" && req.method === "PUT" && livePageWriteOk(req);
   const localLiveUrlPublish = requestPath === "/api/live-page/url" && req.method === "POST" && localArtPublishOk(req);
   const localArtPublish = requestPath === "/api/art/current" && req.method === "PUT" && localArtPublishOk(req);
@@ -3481,7 +3574,7 @@ async function handleHttpRequest(req, res) {
     await handleLivePageApi(req, res);
     return;
   }
-  if (req.method === "POST" && req.url === "/api/warm") {
+  if (req.method === "POST" && requestPath === "/api/warm") {
     // Wake the model in the background so a real send doesn't pay cold start.
     // Respond immediately; the warm-up runs fire-and-forget.
     (async () => {
@@ -3503,7 +3596,7 @@ async function handleHttpRequest(req, res) {
     send(res, 200, JSON.stringify({ ok: true }));
     return;
   }
-  if (req.method === "POST" && req.url === "/api/clientlog") {
+  if (req.method === "POST" && requestPath === "/api/clientlog") {
     try {
       const body = JSON.parse(await readBody(req));
       logSend({ kind: "clientlog", where: body.where, message: body.message, ua: body.ua });
@@ -3513,16 +3606,21 @@ async function handleHttpRequest(req, res) {
     send(res, 200, JSON.stringify({ ok: true }));
     return;
   }
-  if (req.method === "POST" && req.url === "/api/send") {
+  if (req.method === "POST" && requestPath === "/api/send") {
     await handleSend(req, res);
     return;
   }
-  if (req.method === "POST" && req.url === "/api/channel/reset") {
+  if (req.method === "POST" && requestPath === "/api/channel/reset") {
     try {
       const body = JSON.parse(await readBody(req));
       const chatId = typeof body.chatId === "string" ? body.chatId.trim() : "";
       if (!/^[A-Za-z0-9_-]{1,160}$/.test(chatId)) {
         send(res, 400, JSON.stringify({ ok: false, error: "Invalid channel thread" }));
+        return;
+      }
+      if (useDirectHermesApi) {
+        logSend({ kind: "channel-reset", chatId, skipped: true });
+        send(res, 200, JSON.stringify({ ok: true, skipped: true }));
         return;
       }
       const result = await callKindleChannel({ text: "/new", chatId, rawText: true });
@@ -3534,11 +3632,11 @@ async function handleHttpRequest(req, res) {
     }
     return;
   }
-  if (req.url.startsWith("/api/sessions")) {
+  if (requestPath.startsWith("/api/sessions")) {
     await handleSessions(req, res);
     return;
   }
-  if (req.method === "POST" && req.url.startsWith("/api/maintenance/archive")) {
+  if (req.method === "POST" && requestPath.startsWith("/api/maintenance/archive")) {
     try {
       const u = new URL(req.url, "http://diary.local");
       const raw = u.searchParams.get("days");
@@ -3552,7 +3650,7 @@ async function handleHttpRequest(req, res) {
     }
     return;
   }
-  if (req.url.startsWith("/img/")) {
+  if (requestPath.startsWith("/img/")) {
     await serveImage(req, res);
     return;
   }
