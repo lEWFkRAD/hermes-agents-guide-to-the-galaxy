@@ -98,8 +98,8 @@ test("createRemoteDesktopController discovers configured PCs and proxies remote 
       path.join(hermesHome, "notebook-desktop-hosts.json"),
       JSON.stringify({
         hosts: [{
-          id: "shatner",
-          label: "Shatner Windows PC",
+          id: "workstation",
+          label: "Windows Workstation",
           platform: "win32",
           baseUrl: `http://127.0.0.1:${port}`,
           remoteKey: "pc-secret-key"
@@ -107,21 +107,21 @@ test("createRemoteDesktopController discovers configured PCs and proxies remote 
       })
     );
 
-    const ctrl = createRemoteDesktopController({ dataDir, hermesHome, localLabel: "Onyx Linux" });
+    const ctrl = createRemoteDesktopController({ dataDir, hermesHome, localLabel: "Linux Host" });
     const hosts = ctrl.listHosts();
     assert.equal(hosts.length, 2);
     assert.equal(hosts[0].id, "local");
-    assert.equal(hosts[1].id, "shatner");
-    assert.equal(hosts[1].label, "Shatner Windows PC");
+    assert.equal(hosts[1].id, "workstation");
+    assert.equal(hosts[1].label, "Windows Workstation");
 
-    const frame = await ctrl.captureFrame({ host: "shatner", width: 1200, height: 1400 });
+    const frame = await ctrl.captureFrame({ host: "workstation", width: 1200, height: 1400 });
     assert.equal(frame.screenWidth, 2560);
     assert.equal(frame.screenHeight, 1440);
     assert.deepEqual(frame.buffer, fakePng);
 
-    const inputRes = await ctrl.sendInput({ host: "shatner", action: "click", x: 0.5, y: 0.5 });
+    const inputRes = await ctrl.sendInput({ host: "workstation", action: "click", x: 0.5, y: 0.5 });
     assert.equal(inputRes.ok, true);
-    assert.equal(inputRes.host, "shatner");
+    assert.equal(inputRes.host, "workstation");
     assert.equal(receivedInputs.length, 1);
     assert.equal(receivedInputs[0].action, "click");
     assert.equal(receivedInputs[0].x, 0.5);
