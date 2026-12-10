@@ -1,62 +1,42 @@
 # Changelog
 
-All notable changes to Hermes Notebook and its Kindle Scribe plugin are
-documented here. The project follows Semantic Versioning for repository tags.
+All notable changes to Hermes Notebook, Scribe OS, KOReader plugins, and the Kindle Scribe Hermes adapter are documented here. The project follows Semantic Versioning for repository tags.
 
 ## [0.2.0] - Unreleased
 
 ## Delivery recovery and device revocation
 
-Live Page sends are persisted as uncertain before dispatch. A timeout or bridge
-restart never silently releases them for replay, even with a new send ID or
-resend flag. Completed replies still replay from the cache. Ink remains visible;
-check Hermes history before explicitly beginning new work after an uncertain
-delivery. This protects Live Page sends; older notebook send paths do not yet
-provide the same durable delivery contract.
+Live Page sends are persisted as uncertain before dispatch. A timeout or bridge restart never silently releases them for replay, even with a new send ID or resend flag. Completed replies still replay from the cache. Ink remains visible; check Hermes history before explicitly beginning new work after an uncertain delivery. This protects Live Page sends; older notebook send paths do not yet provide the same durable delivery contract.
 
-`DIARY_DEVICE_KEYS` is an optional private JSON array of `{id,key,revoked}` entries
-(maximum 32). Generate independent random keys of at least 32 characters. Use
-`/remote/<device-key>` bookmarks. Set one entry's `revoked` to true and restart
-the owned bridge to revoke that device without rotating the others. Device keys
-must differ from each other and from legacy credentials. Legacy shared keys
-remain valid until separately removed. All device keys grant the same notebook
-access; none grants the private Live Page publisher capability. Never commit keys.
+`DIARY_DEVICE_KEYS` is an optional private JSON array of `{id,key,revoked}` entries (maximum 32). Generate independent random keys of at least 32 characters. Use `/remote/<device-key>` bookmarks. Set one entry's `revoked` to true and restart the owned bridge to revoke that device without rotating the others. Device keys must differ from each other and from legacy credentials. Legacy shared keys remain valid until separately removed. All device keys grant the same notebook access; none grants the private Live Page publisher capability. Never commit keys.
 
-Physical acceptance remains pending: stock Kindle sleep/wake, airplane-mode
-reconnect, browser reload, lost server response, and ink restoration. Desktop
-synthetic tests do not certify Kindle storage or e-ink behavior.
+Physical acceptance remains pending for stock Kindle sleep/wake, airplane-mode reconnect, browser reload, lost server response, and ink restoration. Desktop synthetic tests do not certify Kindle storage or e-ink behavior.
 
 ### Added
 
-- Locked Node validation plus exact direct Python tooling and a reviewed Hermes source pin.
-- Merge-gating DCO, dependency-audit, package, and aggregate CI checks.
-- Whole-product and root-layout plugin release archives with checksums and provenance attestations.
-- Multi-profile ownership, profile-scoped companion paths, and authenticated
-  cross-runtime health attestation for the Kindle adapter.
-- A verified, non-destructive migration command for v0.1 checkout-local data
-  and backups, with startup refusal before an unresolved path transition or a
-  post-migration write to the preserved legacy tree.
-- Cross-process data-root ownership plus mutation-detecting, uniquely staged
-  backup generations for profile-safe bridge operations.
+- **Multi-Page Site Review Studio & CLI (`/review`, `lib/site-review.mjs`, `public/review.*`, `scripts/scribe-review/`)** — Capture every route of a website via Playwright into Kindle Scribe-proportioned (`1488x1984`) e-ink markup sheets and a bookmarked write-on PDF; annotate across pages with auto-saved per-page ink; submit crimson redline composites, optional vision OCR readings, and `EDITS.md` + `edits.json` bundles straight back to the target workspace.
+- **Native Rust Scribe OS (`scribe-shell/`)** — Direct Linux `/dev/fb0` e-ink workstation featuring Paper, Builder, Art Studio, Morning Newspaper, Executive Daily Agenda, Sheets, Reader, Manga, Remote Desktop, Games, Fleet Ops, PIN lock, palm rejection, and Air-Gap mode.
+- **KOReader Lua Plugin Suite (`koreader/`)** — Native `hermes-deck`, `notebook`, and `artstudio` plugins with offline Lua regression tests.
+- **Workstation Bridge Modules (`lib/`)** — Added `paper-attachments`, `art-studio`, `builder-pages`, `artifact-renderer`, `live-page-render`, `newspaper`, `sheets-store`, `reader-store`, `manga-store`, `remote-desktop`, `games-ai`, `fleet-hosts`, `fleet-ops`, and `site-review`.
+- **Private Journal Mode & Live Page URL Capture** — Added non-destructive mental-health reflection journal mode (`intent: "journal"`, Daily Check-In template) and `/api/live-page/url` webpage capture with origin metadata.
+- **Configurable Environment Controls** — Added `DIARY_OCR_VOCAB`, `DIARY_WEATHER_LAT`, `DIARY_WEATHER_LON`, `DIARY_WEATHER_CITY`, `DIARY_EXCEL_DIRS`, `DIARY_FLEET_LOCAL_ID`, `DIARY_FLEET_LOCAL_LABEL`, and `DIARY_PYTHON_BIN` so personal/regional settings stay strictly out of source code.
+- **Release & CI Infrastructure** — Locked Node validation, exact Python dev pins, merge-gating DCO/audit/package CI workflows, whole-product + root-layout plugin archives with SHA-256 checksums, multi-profile ownership locks, and verified `npm run migrate:profile` migration.
 
 ### Changed
 
-- Kindle plugin resolves the active profile through the public
-  `hermes_constants` helpers instead of `hermes_cli.profiles`, declares
-  `requires_hermes: ">=0.23"`, and ships its own README with a disclosure
-  section for the Hermes plugin catalog.
+- Overhauled `README.md`, `scribe-shell/README.md`, `docs/USER_GUIDE.md`, and `site/index.html` to document all current surfaces, studios, environment variables, and Site Review workflows.
+- Kindle plugin resolves the active profile through the public `hermes_constants` helpers instead of `hermes_cli.profiles`, declares `requires_hermes: ">=0.23"`, and ships its own README with a disclosure section for the Hermes plugin catalog.
 - Aligned repository, plugin manifest, and runtime version metadata at `0.2.0`.
 - Migrated the plugin's credential prompt to Hermes's `password: true` manifest contract.
 
 ### Security
 
+- Removed hardcoded personal hostnames, local vault directories, city coordinates, firm OCR vocabulary, and tracked session plan artifacts from public source code; replaced with explicit environment variables.
+- Protected `/api/review/*` behind the unified credential policy (`requestAuth.protectedRequestOk`), restricted packet publishing (`PUT /api/review/packets`) to loopback + `x-diary-live-write`, and authorized `/remote/<key>/review` bookmarks using exact timing-safe credential checks.
 - Hardened archive hygiene and the release path against mutable dependencies and unreviewed tags.
-- Removed shared HKCU credential reloading from the Windows bridge wrapper so
-  one profile cannot overwrite another profile's adapter identity.
-- Restricted retention deletion to bounded counts of receipt-owned backup
-  generations, preserving unrelated directories under custom backup roots.
-- Required an explicit browser credential for every API/image request and
-  removed peer IP, Host, Origin, and forwarding headers from authorization.
+- Removed shared HKCU credential reloading from the Windows bridge wrapper so one profile cannot overwrite another profile's adapter identity.
+- Restricted retention deletion to bounded counts of receipt-owned backup generations, preserving unrelated directories under custom backup roots.
+- Required an explicit browser credential for every API/image request and removed peer IP, Host, Origin, and forwarding headers from authorization.
 
 ## [0.1.0] - 2026-07-11
 
