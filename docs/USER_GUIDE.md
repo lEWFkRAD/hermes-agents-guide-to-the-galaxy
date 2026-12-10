@@ -10,8 +10,10 @@ You can use it to:
 
 - ask questions in handwriting;
 - circle, underline, or point at exact parts of a Live Page;
+- capture an entire multi-page website and mark up every route in **Site Review Studio** (`/review`), then send crimson redlines straight back to your workspace;
+- reflect in **Private Journal Mode** using the Check-In template;
 - turn notes into tasks, email drafts, summaries, or workpaper notes;
-- ask Hermes to create or update a visual Live Page;
+- ask Hermes to create or update a visual Live Page, Builder artifact, Art Studio sketch, Morning Newspaper, or formula spreadsheet;
 - request a Redline suggestion without changing the original page; and
 - revisit earlier page and ink revisions through Journey.
 
@@ -108,6 +110,22 @@ The suggestion appears in a separate Redline response card. Redline does not app
 - see ink in the context where it was originally written.
 
 Journey is a review and recovery aid. It does not rewrite the current page.
+
+## Multi-Page Site Review (`/review`)
+
+Site Review lets you capture an entire live website onto your Kindle Scribe, flip through every route as clean 3:4 e-ink sheets, mark edits with your pen, and return a structured redline bundle back to your codebase.
+
+1. On your host computer, capture and publish the site:
+   `node scripts/scribe-review/send-site-to-scribe.mjs --url https://example.com --source ./my-site`
+2. On your Kindle Scribe, tap **Review** in the Live Page toolbar (or open `/remote/<key>/review`).
+3. Flip sheets with **← / →** or tap the page counter (`1 / N`) to jump straight to any route or filter to **Marked only** sheets.
+4. Circle, cross out, or write edits directly on the page or in the dot-grid **Edit Notes** margin below each sheet. Strokes auto-save per sheet.
+5. Tap **Send Edits** -> **Send All Edits Back**. The bridge renders bold crimson redline PNGs (`annotated/sheet-NNN-redline.png`), runs optional vision OCR, and writes `EDITS.md` + `edits.json` to both the bridge data folder and your project's `scribe-reviews/returns/latest/`.
+
+## Private Journal Mode & Scribe OS
+
+- **Journal Mode:** Tap **Journal** on the Live Page toolbar (or open the **Check-In** template under **Pages**) for reflective journaling without altering live documents.
+- **Native Rust Scribe OS (`scribe-shell/`) & KOReader (`koreader/`):** For jailbroken Kindle Scribe devices, see [scribe-shell/README.md](../scribe-shell/README.md) and [koreader/README.md](../koreader/README.md) for the direct framebuffer workstation (Paper, Builder, Art Studio, Newspaper, Sheets, Reader, Manga, Remote Desktop, Games, Fleet Ops, PIN lock, and Air-Gap mode).
 
 ## What happens when you tap Send
 

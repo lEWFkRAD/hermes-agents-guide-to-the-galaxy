@@ -21,14 +21,14 @@ mcp_servers:
     env:
       FLEET_HOST_MINI: 100.64.0.21
       FLEET_KEY_MINI: secret-mini-token
-  agent-jude:
+  agent-worker:
     command: python
     args:
       - hermes-fleet-bridge.py
-      - jude
+      - worker
       - '8643'
     env:
-      FLEET_KEY_JUDE: secret-jude-token
+      FLEET_KEY_WORKER: secret-worker-token
 bot_peers:
   omarchy:
     url: http://100.64.0.30:8642
@@ -38,7 +38,7 @@ bot_peers:
   assert.equal(parsed[0].id, "mini");
   assert.equal(parsed[0].endpoint, "http://100.64.0.21:8642/v1/chat/completions");
   assert.equal(parsed[0].token, "secret-mini-token");
-  assert.equal(parsed[1].id, "jude");
+  assert.equal(parsed[1].id, "worker");
   assert.equal(parsed[1].endpoint, "http://127.0.0.1:8643/v1/chat/completions");
   assert.equal(parsed[2].id, "omarchy");
 
@@ -47,14 +47,14 @@ bot_peers:
     await fs.writeFile(path.join(tmp, "config.yaml"), sampleYaml, "utf8");
     const reg = createFleetHostRegistry({
       hermesHome: tmp,
-      localId: "shatner",
-      localLabel: "Shatner (Primary)",
+      localId: "primary",
+      localLabel: "Primary Host",
       localEndpoint: "http://127.0.0.1:8642/v1/chat/completions",
       localToken: "local-secret"
     });
     const pub = reg.listPublicHosts();
     assert.ok(pub.length >= 4);
-    assert.equal(pub[0].id, "shatner");
+    assert.equal(pub[0].id, "primary");
     for (const h of pub) {
       assert.equal("token" in h, false);
       assert.equal("baseUrl" in h, false);

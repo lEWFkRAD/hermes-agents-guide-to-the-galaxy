@@ -262,8 +262,7 @@ impl LivePageOrigin {
         match s.to_ascii_lowercase().as_str() {
             "modesty" => "Modesty".to_string(),
             "hermes" => "Hermes".to_string(),
-            "onyx" => "Onyx".to_string(),
-            "shatner" => "Shatner".to_string(),
+            "primary" => "Primary".to_string(),
             other => {
                 let mut chars = other.chars();
                 match chars.next() {
