@@ -253,6 +253,96 @@ def test_plugin_registration_enables_dynamic_platform_member() -> None:
     assert entry is not None
     assert entry.adapter_factory is adapter_module._build_adapter
     assert Platform("kindle").value == "kindle"
+    assert "hermes pm repair" in entry.install_hint
+    assert "pip install" not in entry.install_hint
+
+
+def test_env_enablement_seeds_home_channel_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_profile(monkeypatch, tmp_path / "default", "default")
+    _set_env(monkeypatch, KINDLE_INGEST_TOKEN=None, KINDLE_INSECURE=None)
+    assert adapter_module._env_enablement() is None
+
+    _set_env(
+        monkeypatch,
+        KINDLE_INGEST_TOKEN="token-123",
+        KINDLE_INGEST_PORT="8799",
+        KINDLE_USER="jeff",
+    )
+    monkeypatch.setenv("KINDLE_HOME_CHANNEL", "notebook-main")
+    monkeypatch.setenv("KINDLE_HOME_CHANNEL_NAME", "Scribe Home")
+    try:
+        seed = adapter_module._env_enablement()
+    finally:
+        monkeypatch.delenv("KINDLE_HOME_CHANNEL", raising=False)
+        monkeypatch.delenv("KINDLE_HOME_CHANNEL_NAME", raising=False)
+    assert seed is not None
+    assert seed["host"] == "127.0.0.1"
+    assert seed["port"] == 8799
+    assert seed["user_id"] == "jeff"
+    assert "token" not in seed
+    assert seed["home_channel"] == {"chat_id": "notebook-main", "name": "Scribe Home"}
+
+
+def test_live_reconcile_hot_reload_swaps_adapter_on_same_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def case() -> None:
+        port = _free_port()
+        profile_home = tmp_path / "default"
+        _set_profile(monkeypatch, profile_home, "default")
+        _set_env(
+            monkeypatch,
+            KINDLE_INGEST_TOKEN="token-v1",
+            KINDLE_INGEST_PORT=str(port),
+            KINDLE_REPLY_TIMEOUT="1",
+        )
+        first = KindleAdapter(PlatformConfig(enabled=True, token="", extra={}))
+        lifecycle_events: list[str] = []
+        orig_connected = first._mark_connected
+        orig_disconnected = first._mark_disconnected
+
+        def track_connected(**kwargs):
+            lifecycle_events.append(f"connected:{kwargs.get('listener_base', '')}")
+            return orig_connected(**kwargs)
+
+        def track_disconnected():
+            lifecycle_events.append("disconnected")
+            return orig_disconnected()
+
+        monkeypatch.setattr(first, "_mark_connected", track_connected)
+        monkeypatch.setattr(first, "_mark_disconnected", track_disconnected)
+
+        assert await first.connect() is True
+        assert lifecycle_events == [f"connected:http://127.0.0.1:{port}"]
+        await first.disconnect()
+        assert lifecycle_events == [f"connected:http://127.0.0.1:{port}", "disconnected"]
+
+        _set_env(
+            monkeypatch,
+            KINDLE_INGEST_TOKEN="token-v2",
+            KINDLE_INGEST_PORT=str(port),
+            KINDLE_REPLY_TIMEOUT="1",
+        )
+        second = KindleAdapter(PlatformConfig(enabled=True, token="", extra={}))
+        try:
+            assert await second.connect() is True
+            async with ClientSession() as session:
+                old_resp = await session.get(
+                    f"http://127.0.0.1:{port}/health",
+                    headers={"X-Kindle-Token": "token-v1"},
+                )
+                assert old_resp.status == 401
+                new_resp = await session.get(
+                    f"http://127.0.0.1:{port}/health",
+                    headers={"X-Kindle-Token": "token-v2"},
+                )
+                assert new_resp.status == 200
+        finally:
+            await second.disconnect()
+
+    asyncio.run(case())
 
 
 @pytest.mark.parametrize(

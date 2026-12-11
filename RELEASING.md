@@ -54,3 +54,16 @@ attestations for both ZIPs.
 
 Never retag, overwrite release assets, or publish from a side branch. Correct a
 bad release with a new patch version.
+
+## Native Scribe shell (`scribe-shell/`)
+
+`scribe-shell/` (the optional Rust ARMv7 `hermes-shell` binary for jailbroken
+Kindle Scribe devices) is maintained as source-only in this repository and built
+locally via `scribe-shell/scripts/deploy.sh`. It is never bundled into
+`kindle-plugin/` or committed as a compiled binary (preserving Hermes 1.0
+Plugin Catalog Rule 17 source-only admission).
+
+If future GitHub Releases attach prebuilt `hermes-shell` binaries, they must be
+cross-compiled inside public GitHub Actions from the tagged source commit and
+signed with `actions/attest-build-provenance` so consumers can verify them with
+`gh attestation verify --repo lEWFkRAD/hermes-agents-guide-to-the-galaxy --source-digest <sha>`.

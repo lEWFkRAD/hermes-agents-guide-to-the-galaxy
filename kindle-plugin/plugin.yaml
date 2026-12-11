@@ -10,6 +10,8 @@ description: >
   used by the companion diary bridge.
 author: Jeffrey Watts
 requires_hermes: ">=0.23"
+python_dependencies:
+  - "aiohttp>=3.9,<4"
 requires_env:
   - name: KINDLE_INGEST_TOKEN
     description: "Shared secret used between the diary bridge and Kindle adapter"
