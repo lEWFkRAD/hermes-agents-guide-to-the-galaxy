@@ -8,6 +8,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -56,10 +57,66 @@ def _watch_gateway_ancestors() -> None:
     threading.Thread(target=watch, args=(os.getppid(),), daemon=True).start()
 
 
-_watch_gateway_ancestors()
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = Path(os.environ.get("DIARY_DATA_DIR") or REPO_ROOT / "data")
+
+
+def _expand_path(raw: str) -> Path:
+    return Path(os.path.expanduser(os.path.expandvars(raw)))
+
+
+def _resolve_hermes_home(
+    environ: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+    home_dir: Path | None = None,
+) -> Path:
+    """Resolve the active Hermes home across POSIX and Windows packaged 1.0 installs."""
+    if environ is None and platform is None and home_dir is None:
+        try:
+            from hermes_constants import get_hermes_home
+
+            return Path(get_hermes_home())
+        except Exception:
+            pass
+    env = os.environ if environ is None else environ
+    plat = sys.platform if platform is None else platform
+    raw_home = str(env.get("HERMES_HOME") or "").strip()
+    if raw_home:
+        return _expand_path(raw_home)
+    suffix = str(env.get("HERMES_DATA_DIR_SUFFIX") or "")
+    user_home = Path.home() if home_dir is None else Path(home_dir)
+    if plat == "win32":
+        local_appdata = str(env.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_appdata) if local_appdata else user_home / "AppData" / "Local"
+        return base / f"hermes{suffix}"
+    return user_home / f".hermes{suffix}"
+
+
+def _resolve_data_dir(
+    environ: Mapping[str, str] | None = None,
+    *,
+    repo_root: Path | None = None,
+    platform: str | None = None,
+    home_dir: Path | None = None,
+) -> Path:
+    """Resolve the Notebook data directory for explicit, profile, or packaged Hermes 1.0 layouts."""
+    env = os.environ if environ is None else environ
+    root = REPO_ROOT if repo_root is None else Path(repo_root)
+    explicit = str(env.get("DIARY_DATA_DIR") or "").strip()
+    if explicit:
+        return _expand_path(explicit)
+    if str(env.get("HERMES_HOME") or "").strip():
+        return _resolve_hermes_home(env, platform=platform, home_dir=home_dir) / "notebook" / "data"
+    legacy_dir = root / "data"
+    if legacy_dir.is_dir():
+        return legacy_dir
+    profile_data = _resolve_hermes_home(env, platform=platform, home_dir=home_dir) / "notebook" / "data"
+    if profile_data.is_dir():
+        return profile_data
+    return legacy_dir
+
+
+DATA_DIR = _resolve_data_dir()
 SOURCE_FILE = DATA_DIR / "live-page-source.html"
 TOKEN_FILE = DATA_DIR / "live-page-write.token"
 PORT = int(os.environ.get("DIARY_PORT") or "8791")
@@ -270,4 +327,5 @@ def art_studio_publish(file_path: str, title: str = "", prompt: str = "") -> dic
 
 
 if __name__ == "__main__":
+    _watch_gateway_ancestors()
     mcp.run(transport="stdio")
