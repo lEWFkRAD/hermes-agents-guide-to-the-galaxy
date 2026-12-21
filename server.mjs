@@ -19,13 +19,14 @@ import {
 } from "./lib/artifact-renderer.mjs";
 import {
   createNewspaperStore,
-  fetchDaltonWeather,
+  fetchLocalWeather,
   injectBlackletterMasthead,
   loadUpcomingDeadlines,
   renderExecutiveDailyAgendaHtml
 } from "./lib/newspaper.mjs";
 import { createSheetsStore } from "./lib/sheets-store.mjs";
 import { createPaperAttachmentsStore } from "./lib/paper-attachments.mjs";
+import { createSiteReviewStore } from "./lib/site-review.mjs";
 import { createReaderStore } from "./lib/reader-store.mjs";
 import { createMangaStore } from "./lib/manga-store.mjs";
 import { buildFleetOpsSnapshot } from "./lib/fleet-ops.mjs";
@@ -94,6 +95,7 @@ const sheetsStore = createSheetsStore(dataDir);
 const livePagePngRenderer = createLivePagePngRenderer({ dataDir });
 const remoteDesktop = createRemoteDesktopController({ dataDir, hermesHome: notebookRuntime.hermesHome || "" });
 const paperAttachmentsStore = createPaperAttachmentsStore(dataDir, { livePagePngRenderer });
+const siteReviewStore = createSiteReviewStore(dataDir);
 const readerStore = createReaderStore(dataDir, { livePagePngRenderer });
 const mangaStore = createMangaStore(dataDir);
 const bridgeStartedAt = Date.now();
@@ -248,6 +250,7 @@ const visionToken = process.env.DIARY_VISION_TOKEN || "";
 const visionSessionKey = process.env.DIARY_VISION_SESSION_KEY || "kindle-scribe-ocr";
 const ocrCleanupEndpoint = process.env.DIARY_OCR_CLEANUP_ENDPOINT || "http://127.0.0.1:8020/v1/chat/completions";
 const ocrCleanupModel = process.env.DIARY_OCR_CLEANUP_MODEL || "qwen3.6-27b-nvfp4";
+const ocrVocabHint = String(process.env.DIARY_OCR_VOCAB || "").trim();
 const hermesEndpoint = process.env.HERMES_ENDPOINT || "http://127.0.0.1:8642/v1/chat/completions";
 const useDirectHermesApi = process.env.DIARY_USE_DIRECT_HERMES === "1";
 const directOcrEndpoint = process.env.DIARY_DIRECT_OCR_ENDPOINT || "";
@@ -299,6 +302,10 @@ function localArtPublishOk(req) {
   const a = crypto.createHash("sha256").update(header, "utf8").digest();
   const b = crypto.createHash("sha256").update(liveWriteToken, "utf8").digest();
   return crypto.timingSafeEqual(a, b);
+}
+
+function localReviewPublishOk(req) {
+  return localArtPublishOk(req);
 }
 
 async function loadHermesToken() {
@@ -387,7 +394,7 @@ function send(res, status, body, type = "application/json; charset=utf-8", extra
     "content-type": type,
     "cache-control": "no-store",
     "access-control-allow-origin": "*",
-    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-methods": "GET,POST,PUT,OPTIONS",
     "access-control-allow-headers": "content-type,authorization,x-diary-auth,x-diary-remote-key",
     ...extraHeaders
   });
@@ -762,11 +769,11 @@ async function cleanHandwritingTranscription(rawText) {
         {
           role: "system",
           content: [
-            "You correct OCR from a Kindle Scribe for a CPA firm notebook.",
+            "You correct OCR from a Kindle Scribe notebook.",
             "Return only the corrected transcription, with no preface or quotation marks.",
             "Make the smallest defensible corrections to spacing, capitalization, and likely proper names.",
             "Do not answer the note and do not add facts. If a name, date, dollar amount, or command is uncertain, preserve the original wording and add bracketed alternatives inline, for example [possibly: ...].",
-            "Firm and notebook vocabulary includes Bearden, Hermes, Onyx, Jameson Bearden, client, engagement, tax, audit, D&D, Dungeons & Dragons, campaign, character, and game.",
+            `Notebook vocabulary includes Hermes, Modesty, Onyx, notebook, checklist, agenda, project, meeting, D&D, Dungeons & Dragons, campaign, character, and game.${ocrVocabHint ? ` Custom domain terms: ${ocrVocabHint}.` : ""}`,
             "In game-related wording, OCR forms such as DTD, D and D, or D + D usually mean D&D."
           ].join(" ")
         },
@@ -1857,7 +1864,7 @@ async function handleSend(req, res) {
               sessionKey: visionSessionKey,
               text: isLivePageSource
                 ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
-                : "Transcribe the handwriting exactly. Output only the transcription. Preserve proper names; Bearden is a likely firm surname and must not be split into 'Bear den'.",
+                : `Transcribe the handwriting exactly. Output only the transcription. Preserve proper names, acronyms, and numbers verbatim.${ocrVocabHint ? ` Domain vocabulary hint: ${ocrVocabHint}.` : ""}`,
               imageDataUrl: body.imageDataUrl,
               mode: "vision",
               maxTokens: 256,
@@ -2870,7 +2877,7 @@ async function handleNewspaperApi(req, res) {
       const body = JSON.parse(await readBody(req, 20_000) || "{}");
       const todayStr = new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
       const [weather, deadlines] = await Promise.all([
-        fetchDaltonWeather().catch(() => []),
+        fetchLocalWeather().catch(() => []),
         loadUpcomingDeadlines(notebookRuntime.hermesHome || "").catch(() => [])
       ]);
       // Distinct Executive Daily Agenda (focused checkable action sheet, separate from the Blackletter Newspaper!)
@@ -3368,6 +3375,210 @@ async function handleArtStudioApi(req, res) {
   send(res, 404, JSON.stringify({ ok: false, error: "Unknown Art Studio route" }));
 }
 
+async function transcribeReviewSheet({ redlinePath, pageMeta, packet }) {
+  const endpoint = directOcrEndpoint || defaultVisionEndpoint;
+  if (!endpoint || Date.now() < visionEndpointDownUntil) return "";
+  const pngBuffer = await fs.readFile(redlinePath);
+  const dataUrl = `data:image/png;base64,${pngBuffer.toString("base64")}`;
+  const model = directOcrEndpoint ? directOcrModel : defaultVisionModel;
+  const token = directOcrEndpoint ? directOcrToken : visionToken;
+  const routeLabel = pageMeta.sheetTotal > 1
+    ? `${pageMeta.route} (sheet ${pageMeta.sheetIndex}/${pageMeta.sheetTotal})`
+    : pageMeta.route;
+
+  const response = await fetchWithTimeout(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      max_tokens: 900,
+      reasoning_effort: "none",
+      messages: [
+        {
+          role: "system",
+          content: [
+            "You read website review redlines drawn in bold crimson ink over a grayscale website sheet from a Kindle Scribe.",
+            "List every redline mark, circle, cross-out, arrow, and handwritten edit note concisely as actionable bullet points.",
+            "Transcribe handwritten words verbatim and identify which section, headline, image, or button each crimson mark points to.",
+            "Do not invent edits that are not drawn in crimson ink."
+          ].join(" ")
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `Site: ${packet.title} (${packet.siteUrl}). Route: ${routeLabel}. Source file: ${pageMeta.sourceFile || "cover"}. Read all crimson redlines and handwritten notes on this sheet.`
+            },
+            { type: "image_url", image_url: { url: dataUrl } }
+          ]
+        }
+      ]
+    })
+  }, 22_000, "site review redline OCR");
+
+  const raw = await response.text();
+  if (!response.ok) {
+    throw new Error(`Vision OCR HTTP ${response.status}: ${raw.slice(0, 180)}`);
+  }
+  const parsed = JSON.parse(raw);
+  return choiceText(parsed);
+}
+
+async function handleSiteReviewApi(req, res) {
+  const url = new URL(req.url, "http://diary.local");
+  const pathname = url.pathname;
+
+  try {
+    if (pathname === "/api/review/packets" && req.method === "GET") {
+      const packets = await siteReviewStore.listPackets();
+      send(res, 200, JSON.stringify({ ok: true, packets }));
+      return;
+    }
+
+    if (pathname === "/api/review/packets" && req.method === "PUT") {
+      if (!localReviewPublishOk(req)) {
+        send(res, 403, JSON.stringify({ ok: false, error: "Site review publishing is local-only" }));
+        return;
+      }
+      const body = JSON.parse(await readBody(req, 500_000) || "{}");
+      const published = await siteReviewStore.publishFromDirectory({
+        packetDir: body.packetDir,
+        packetId: body.packetId || "",
+        callbackDir: body.callbackDir || "",
+        clearExistingInk: Boolean(body.clearExistingInk)
+      });
+      logSend({ kind: "site-review-publish", id: published.id, pages: published.pageCount });
+      send(res, 200, JSON.stringify({ ok: true, packet: published }));
+      return;
+    }
+
+    const packetMatch = /^\/api\/review\/packets\/([^/]+)$/.exec(pathname);
+    if (packetMatch && req.method === "GET") {
+      const packetId = decodeURIComponent(packetMatch[1]);
+      const packet = await siteReviewStore.getPacket(packetId);
+      send(res, 200, JSON.stringify({ ok: true, packet }));
+      return;
+    }
+
+    const pdfMatch = /^\/api\/review\/packets\/([^/]+)\/pdf$/.exec(pathname);
+    if (pdfMatch && req.method === "GET") {
+      const packetId = decodeURIComponent(pdfMatch[1]);
+      const pdf = await siteReviewStore.readPacketPdf(packetId);
+      if (!pdf) {
+        send(res, 404, JSON.stringify({ ok: false, error: "PDF not available for packet" }));
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "application/pdf",
+        "content-length": pdf.buffer.length,
+        "content-disposition": `attachment; filename="${pdf.filename}"`,
+        "cache-control": "no-store"
+      });
+      res.end(pdf.buffer);
+      return;
+    }
+
+    const imgMatch = /^\/api\/review\/packets\/([^/]+)\/page\/(\d+)\.png$/.exec(pathname);
+    if (imgMatch && req.method === "GET") {
+      const packetId = decodeURIComponent(imgMatch[1]);
+      const pageNum = Number(imgMatch[2]);
+      const image = await siteReviewStore.readPageImage(packetId, pageNum);
+      if (!image) {
+        send(res, 404, JSON.stringify({ ok: false, error: "Review sheet not found" }));
+        return;
+      }
+      const etag = `"${image.revision}"`;
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, { etag, "cache-control": "private, max-age=300" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": image.contentType,
+        "content-length": image.buffer.length,
+        "cache-control": "private, max-age=300",
+        etag
+      });
+      res.end(image.buffer);
+      return;
+    }
+
+    const inkMatch = /^\/api\/review\/packets\/([^/]+)\/pages\/(\d+)\/ink$/.exec(pathname);
+    if (inkMatch && req.method === "GET") {
+      const packetId = decodeURIComponent(inkMatch[1]);
+      const pageNum = Number(inkMatch[2]);
+      const ink = await siteReviewStore.getPageInk(packetId, pageNum);
+      send(res, 200, JSON.stringify({ ok: true, ...ink }));
+      return;
+    }
+    if (inkMatch && req.method === "PUT") {
+      const packetId = decodeURIComponent(inkMatch[1]);
+      const pageNum = Number(inkMatch[2]);
+      const body = JSON.parse(await readBody(req, 4_000_000) || "{}");
+      const saved = await siteReviewStore.savePageInk(packetId, pageNum, body.strokes || []);
+      send(res, 200, JSON.stringify({ ok: true, ...saved }));
+      return;
+    }
+
+    const returnsMatch = /^\/api\/review\/packets\/([^/]+)\/returns$/.exec(pathname);
+    if (returnsMatch && req.method === "GET") {
+      const packetId = decodeURIComponent(returnsMatch[1]);
+      const returns = await siteReviewStore.listReturns(packetId);
+      send(res, 200, JSON.stringify({ ok: true, returns }));
+      return;
+    }
+
+    const submitMatch = /^\/api\/review\/packets\/([^/]+)\/submit$/.exec(pathname);
+    if (submitMatch && req.method === "POST") {
+      const packetId = decodeURIComponent(submitMatch[1]);
+      const body = JSON.parse(await readBody(req, 200_000) || "{}");
+      const skipOcr = Boolean(body.skipOcr);
+      const result = await siteReviewStore.submitEdits(packetId, {
+        note: body.note || "",
+        transcribePage: skipOcr ? null : transcribeReviewSheet
+      });
+      logSend({
+        kind: "site-review-submit",
+        packetId,
+        returnId: result.returnId,
+        markedCount: result.markedCount,
+        callbackOutputDir: result.callbackOutputDir || ""
+      });
+
+      if (!body.skipNotify && kindleAdapterUrl && !useDirectHermesApi) {
+        const briefLines = [
+          `[Kindle Scribe Site Markup Returned — ${result.title}]`,
+          `Return ID: ${result.returnId}`,
+          `Marked sheets: ${result.markedCount} of ${result.pageCount}`,
+          `Edits file: ${path.join(result.callbackOutputDir || result.outputDir, "EDITS.md")}`,
+          result.note ? `Note: ${result.note}` : "",
+          ...result.items.slice(0, 12).map(item =>
+            `- p.${item.page} (${item.route}${item.sourceFile ? ` -> ${item.sourceFile}` : ""}): ${item.ocrText ? item.ocrText.replace(/\s+/g, " ").slice(0, 180) : item.redlineAbsPath}`
+          )
+        ].filter(Boolean).join("\n").slice(0, 3800);
+        callKindleChannel({
+          text: briefLines,
+          chatId: `site-review-${packetId}`,
+          rawText: true
+        }).catch(() => {});
+      }
+
+      send(res, 200, JSON.stringify({ ok: true, result }));
+      return;
+    }
+
+    send(res, 404, JSON.stringify({ ok: false, error: "Unknown site review route" }));
+  } catch (error) {
+    const status = Number(error.status) || (error instanceof SyntaxError ? 400 : 500);
+    send(res, status, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
 async function handleSessions(req, res) {
   try {
     const url = new URL(req.url, "http://diary.local");
@@ -3433,10 +3644,11 @@ async function serveStatic(req, res) {
       send(res, 401, "Unauthorized", "text/plain; charset=utf-8");
       return;
     }
-    rel = "/live.html";
+    rel = /\/review\/?$/.test(rel) ? "/review.html" : "/live.html";
   }
   if (rel === "/" || rel === "/index.html") rel = "/live.html";
   if (rel === "/live" || rel === "/live/") rel = "/live.html";
+  if (rel === "/review" || rel === "/review/") rel = "/review.html";
   const file = path.normalize(path.join(publicDir, rel));
   const relative = path.relative(publicDir, file);
   if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
@@ -3493,13 +3705,18 @@ async function handleHttpRequest(req, res) {
   const localLivePublish = requestPath === "/api/live-page" && req.method === "PUT" && livePageWriteOk(req);
   const localLiveUrlPublish = requestPath === "/api/live-page/url" && req.method === "POST" && localArtPublishOk(req);
   const localArtPublish = requestPath === "/api/art/current" && req.method === "PUT" && localArtPublishOk(req);
-  if (protectedPath && !requestAuth.protectedRequestOk(req) && !localLivePublish && !localLiveUrlPublish && !localArtPublish) {
+  const localReviewPublish = requestPath === "/api/review/packets" && req.method === "PUT" && localReviewPublishOk(req);
+  if (protectedPath && !requestAuth.protectedRequestOk(req) && !localLivePublish && !localLiveUrlPublish && !localArtPublish && !localReviewPublish) {
     logRateLimited(`auth-reject:${requestPath}`, { kind: "auth-reject", method: req.method, path: requestPath, ua: shortUserAgent(req) });
     send(res, 401, JSON.stringify({ ok: false, error: "unauthorized - use a configured diary credential" }));
     return;
   }
   if (requestPath.startsWith("/deployed/")) {
     await handleDeployedHtml(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/review/")) {
+    await handleSiteReviewApi(req, res);
     return;
   }
   if (requestPath.startsWith("/api/desktop/")) {
@@ -3701,6 +3918,7 @@ await newspaperStore.init();
 await sheetsStore.init();
 await readerStore.init();
 await mangaStore.init();
+await siteReviewStore.init();
 liveWriteToken = await loadLiveWriteToken();
 
 server.listen(port, host, () => {
@@ -3718,7 +3936,8 @@ function stateWriteQueues() {
     sessionsSaveQueue,
     liveStateQueue,
     liveInkStore.writeQueue,
-    liveJourneyStore.writeQueue
+    liveJourneyStore.writeQueue,
+    siteReviewStore.writeQueue
   ];
 }
 

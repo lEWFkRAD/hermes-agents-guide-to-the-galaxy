@@ -72,7 +72,7 @@ test("remote-key mode accepts only an explicit remote or diary credential", () =
 
 test("remote bookmark authentication is host-independent and exact", () => {
   const policy = createRequestAuthPolicy({ remoteAccessKey: "remote-secret" });
-  for (const url of ["/remote/remote-secret", "/remote/remote-secret/", "/remote/remote-secret/live", "/remote/remote-secret/live/"]) {
+  for (const url of ["/remote/remote-secret", "/remote/remote-secret/", "/remote/remote-secret/live", "/remote/remote-secret/live/", "/remote/remote-secret/review", "/remote/remote-secret/review/"]) {
     const req = request({ url, headers: { host: "arbitrary.example." } });
     assert.equal(isRemoteBookmarkRequest(req), true);
     assert.equal(policy.remoteCredentialOk(req), true);
