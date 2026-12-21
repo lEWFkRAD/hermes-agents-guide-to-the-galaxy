@@ -12,8 +12,9 @@ Hermes updates will not replace it.
    distinct `KINDLE_INGEST_PORT` and give each companion bridge a distinct
    `DIARY_PORT`.
 4. Launch the bridge with the matching `HERMES_HOME`, `KINDLE_USER`, token,
-   adapter host/port, and `KINDLE_ADAPTER_URL`, then start or restart the Hermes
-   gateway.
+   adapter host/port, and `KINDLE_ADAPTER_URL`. On Hermes 1.0+, `hermes config set`
+   reconciles the platform live in a running gateway; on older releases, start or
+   restart the Hermes gateway (`hermes gateway restart`).
 5. Authenticate `GET http://127.0.0.1:<port>/health` with the
    `X-Kindle-Token` header. It must return `status: ok` and the expected profile,
    host, port, version, and non-secret owner fingerprint.

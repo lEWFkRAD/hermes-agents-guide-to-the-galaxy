@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createBuilderPagesStore } from "../lib/builder-pages.mjs";
-import { createFleetHostRegistry, parseFleetFromConfigYaml } from "../lib/fleet-hosts.mjs";
+import {
+  createFleetHostRegistry,
+  parseFleetFromConfigYaml,
+  resolveDefaultHermesHome
+} from "../lib/fleet-hosts.mjs";
 import { createNewspaperStore, renderBroadsheetHtml } from "../lib/newspaper.mjs";
 import { createSheetsStore, evaluateSheetFormulas } from "../lib/sheets-store.mjs";
 
@@ -66,6 +70,41 @@ bot_peers:
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("resolveDefaultHermesHome supports HERMES_HOME, Windows LOCALAPPDATA, and POSIX defaults", () => {
+  assert.equal(
+    resolveDefaultHermesHome({
+      environ: { LOCALAPPDATA: "D:\\CustomLocal" },
+      platform: "win32",
+      homedir: "C:\\Users\\Alice"
+    }),
+    "D:\\CustomLocal\\hermes"
+  );
+  assert.equal(
+    resolveDefaultHermesHome({
+      environ: { LOCALAPPDATA: "D:\\CustomLocal", HERMES_DATA_DIR_SUFFIX: "-dev" },
+      platform: "win32",
+      homedir: "C:\\Users\\Alice"
+    }),
+    "D:\\CustomLocal\\hermes-dev"
+  );
+  assert.equal(
+    resolveDefaultHermesHome({
+      environ: { HERMES_HOME: "~/profiles/work" },
+      platform: "linux",
+      homedir: "/home/alice"
+    }),
+    "/home/alice/profiles/work"
+  );
+  assert.equal(
+    resolveDefaultHermesHome({
+      environ: {},
+      platform: "linux",
+      homedir: "/home/alice"
+    }),
+    "/home/alice/.hermes"
+  );
 });
 
 test("BuilderPagesStore separates Build Artifacts and Deployed Artifacts and supports multi-format imports", async () => {
