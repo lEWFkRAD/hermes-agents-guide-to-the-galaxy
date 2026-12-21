@@ -4,7 +4,7 @@ Hermes installed this plugin in its persistent user-plugin directory, so normal
 Hermes updates will not replace it.
 
 1. Set `KINDLE_ALLOWED_USERS` to the stable, profile-scoped `KINDLE_USER` used
-   by the diary bridge (for example, `jeff`). Do not set
+   by the diary bridge (for example, `kindle`). Do not set
    `KINDLE_ALLOW_ALL_USERS` in production.
 2. Set the same profile-scoped `KINDLE_INGEST_TOKEN` for Hermes and the diary
    bridge. Do not put profiles' tokens in one shared machine-wide environment.

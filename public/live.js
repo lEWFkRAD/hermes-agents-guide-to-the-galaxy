@@ -148,6 +148,7 @@
   var deleteSelectionBtn = document.getElementById("deleteSelectionBtn");
   var moveSelectionBtn = document.getElementById("moveSelectionBtn");
   var backBtn = document.getElementById("backBtn");
+  var siteReviewBtn = document.getElementById("siteReviewBtn");
   var liveNewBtn = document.getElementById("liveNewBtn");
   var liveThemeBtn = document.getElementById("liveThemeBtn");
   var hermesToggleBtn = document.getElementById("hermesToggleBtn");
@@ -1789,6 +1790,13 @@
     setToolsOpen(!toolsOpen);
   });
   addTap(hermesToggleBtn, function () { toggleMenu("hermes", hermesToolsEl, hermesToggleBtn); });
+  addTap(siteReviewBtn, function () {
+    if (remoteKey) {
+      window.location.href = "/remote/" + encodeURIComponent(remoteKey) + "/review";
+    } else {
+      window.location.href = "/review";
+    }
+  });
   addTap(moreToggleBtn, function () { toggleMenu("more", moreToolsEl, moreToggleBtn); });
   addTap(drawModeBtn, function () { if (handMode) { setHandMode(false); setDrawMode(true); return; } setDrawMode(!drawMode); });
   addTap(liveSendBtn, function () {

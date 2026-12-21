@@ -50,7 +50,7 @@ pub struct ShellConfig {
 }
 
 fn default_host() -> String {
-    "winhost".to_string()
+    "primary".to_string()
 }
 fn default_true() -> bool {
     true
@@ -108,22 +108,14 @@ impl ShellConfig {
             return self.active_host_label.trim().to_string();
         }
         match self.active_host.to_ascii_lowercase().as_str() {
-            "winhost" | "" => "Winhost".to_string(),
-            "onyx" => "Onyx Linux".to_string(),
+            "primary" | "" => "Primary".to_string(),
+            "secondary" | "onyx" => "Secondary".to_string(),
             "modesty" => "Modesty".to_string(),
-            "onyx-coding" => "Onyx Coding".to_string(),
-            "alex" => "Alex".to_string(),
-            "mini" | "mac-mini" => "Mac Mini".to_string(),
-            "jeff" | "userb" => "Jeff Desktop".to_string(),
-            "omarchy" => "Omarchy".to_string(),
-            "cameron" | "station" => "Cameron / Station".to_string(),
-            "casey" => "Casey PC".to_string(),
-            "robin" => "Robin Work".to_string(),
             other => {
                 let mut chars = other.chars();
                 match chars.next() {
                     Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
-                    None => "Winhost".to_string(),
+                    None => "Primary".to_string(),
                 }
             }
         }
@@ -131,7 +123,7 @@ impl ShellConfig {
 
     pub fn active_agent_header(&self) -> Option<&str> {
         let h = self.active_host.trim();
-        if h.is_empty() || h.eq_ignore_ascii_case("winhost") {
+        if h.is_empty() || h.eq_ignore_ascii_case("primary") {
             return None;
         }
         if h.eq_ignore_ascii_case("onyx") && !self.onyx_bridge_url.trim().is_empty() {
