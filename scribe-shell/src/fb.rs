@@ -419,6 +419,34 @@ impl Canvas {
         out
     }
 
+    pub fn rotate_90_cw(&self) -> Canvas {
+        let new_w = self.height;
+        let new_h = self.width;
+        let mut out = Canvas::new(new_w, new_h);
+        for y in 0..self.height {
+            let src_row = y * self.width;
+            let dst_x = self.height - 1 - y;
+            for x in 0..self.width {
+                out.pixels[x * new_w + dst_x] = self.pixels[src_row + x];
+            }
+        }
+        out
+    }
+
+    pub fn rotate_90_ccw(&self) -> Canvas {
+        let new_w = self.height;
+        let new_h = self.width;
+        let mut out = Canvas::new(new_w, new_h);
+        for y in 0..self.height {
+            let src_row = y * self.width;
+            for x in 0..self.width {
+                let dst_y = self.width - 1 - x;
+                out.pixels[dst_y * new_w + y] = self.pixels[src_row + x];
+            }
+        }
+        out
+    }
+
     pub fn encode_png(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         {
@@ -789,12 +817,23 @@ impl Display {
                 temp: TEMP_USE_AMBIENT,
                 ..Default::default()
             };
-            let rc = unsafe { libc::ioctl(file.as_raw_fd(), MXCFB_SEND_UPDATE_MTK as _, &mut upd) };
-            if rc == 0 {
-                return;
+            let mut rc = -1;
+            for _ in 0..3 {
+                rc = unsafe { libc::ioctl(file.as_raw_fd(), MXCFB_SEND_UPDATE_MTK as _, &mut upd) };
+                if rc == 0 {
+                    return;
+                }
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR || errno == libc::EAGAIN || errno == libc::EBUSY {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    continue;
+                }
+                if errno == libc::ENOTTY || errno == libc::EINVAL {
+                    self.ioctl_failed = true;
+                }
+                break;
             }
             eprintln!("hermes-shell: MXCFB_SEND_UPDATE_MTK failed ({rc}), falling back to fbink");
-            self.ioctl_failed = true;
         }
 
         // Safe fallback: invoke KOReader's bundled fbink binary for refresh.

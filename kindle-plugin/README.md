@@ -14,8 +14,13 @@ notebook page to the Kindle browser and forwards each note to this adapter.
 
 ```bash
 hermes plugins install kindle-scribe --enable
-hermes gateway restart
 ```
+
+On Hermes Agent 1.0+, installing/enabling the plugin or updating `KINDLE_*`
+settings via `hermes config set` reconciles the running gateway's platform
+adapter live without a full gateway restart (on older releases, run
+`hermes gateway restart`). You can also install from Hermes Market
+(`hermes://plugin/install?name=kindle-scribe`).
 
 The installer prompts for `KINDLE_INGEST_TOKEN`. Then follow
 [after-install.md](after-install.md) and the repository
@@ -58,4 +63,6 @@ uses its own values.
 
 ## Requirements
 
-Hermes Agent 0.23 or newer. `aiohttp` (already a Hermes dependency).
+Hermes Agent 0.23 or newer (including Hermes Agent 1.0+). Declares bounded
+`python_dependencies: ["aiohttp>=3.9,<4"]` for Hermes PM admission (run
+`hermes pm repair` if the runtime environment needs repair).

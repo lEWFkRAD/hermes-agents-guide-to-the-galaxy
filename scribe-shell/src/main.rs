@@ -3,13 +3,14 @@ mod bridge;
 mod config;
 mod fb;
 mod font;
+mod games;
 mod http;
 mod input;
 mod keyboard;
 mod remote;
 mod storage;
 
-use app::{App, ExitAction, Screen, Stroke};
+use app::{App, ExitAction, FeedPost, Screen, Stroke};
 use config::ShellConfig;
 use fb::{Display, Waveform, BLACK, DEFAULT_HEIGHT, DEFAULT_WIDTH, MID_GRAY};
 use input::{InputEvent, InputManager};
@@ -44,13 +45,13 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
         ],
     });
     app.paper_replies.push(storage::PaperReply {
-        text: "# Q4 Client Readiness\n## Key Findings\n- **Onyx Linux Tools:** Enabled & verified via live command execution.\n- **Tax Filings:** 3 extensions ready for partner review.\n> Note: Previous replies remain intact as you write down the sheet.\n`status: onyx-linux online · load 0.42`\nWrite a follow-up anywhere below and tap Send.".to_string(),
+        text: "# Q4 Project Readiness\n## Key Findings\n- **Host Tools:** Enabled & verified via live command execution.\n- **Checklist:** 3 deliverables ready for review.\n> Note: Previous replies remain intact as you write down the sheet.\n`status: primary online · load 0.42`\nWrite a follow-up anywhere below and tap Send.".to_string(),
         start_y: 350,
-        host: "Onyx Linux".to_string(),
+        host: "Primary Host".to_string(),
     });
     app.status_log = vec![
-        "> Sending handwritten note (5.8 KB) to Onyx Linux…".to_string(),
-        "> [ ○ ● ○ ]  Onyx Linux running tools & drafting rich reply…  (2.4s)".to_string(),
+        "> Sending handwritten note (5.8 KB) to Primary Host…".to_string(),
+        "> [ ○ ● ○ ]  Primary Host running tools & drafting rich reply…  (2.4s)".to_string(),
     ];
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("02_paper.png"))?;
@@ -160,7 +161,7 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     if let Some(circ) = app::build_shape_stroke(app::BuilderTool::Circle, 1430, 520, 1650, 740) {
         app.builder_strokes.push(circ);
     }
-    app.builder_labels.push(app::BuilderLabel { x: 180, y: 310, text: "DALTON DAILY BRIEF".into() });
+    app.builder_labels.push(app::BuilderLabel { x: 180, y: 310, text: "MORNING DAILY BRIEF".into() });
     app.builder_labels.push(app::BuilderLabel { x: 180, y: 540, text: "STOCKS & METRICS".into() });
     app.builder_labels.push(app::BuilderLabel { x: 970, y: 540, text: "WEATHER".into() });
     app.screen = Screen::Builder;
@@ -249,7 +250,7 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     display.canvas.save_png(&dir.join("16_sheets_numpad.png"))?;
     app.sheet_numpad_open = false;
 
-    // 17. Real Shatner Excel File Browser
+    // 17. Local Excel File Browser
     app.sheet_files = vec![
         bridge::ExcelFileEntry {
             name: "workpaper.xlsx".into(),
@@ -260,9 +261,9 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
             updated_at: "2026-11-29T18:00:00Z".into(),
         },
         bridge::ExcelFileEntry {
-            name: "Q4_Firm_Trial_Balance.xlsx".into(),
-            folder: "Documents/BeardenVault".into(),
-            path: "/demo/Q4_Firm_Trial_Balance.xlsx".into(),
+            name: "Q4_Trial_Balance.xlsx".into(),
+            folder: "Documents/Spreadsheets".into(),
+            path: "/demo/Q4_Trial_Balance.xlsx".into(),
             size: 134500,
             ext: "xlsx".into(),
             updated_at: "2026-11-28T15:30:00Z".into(),
@@ -286,7 +287,184 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     display.canvas.save_png(&dir.join("15_builder_handwrite_prompt.png"))?;
     app.builder_prompt_pad_open = false;
 
-    println!("Rendered 15 simulator screenshots into {}", dir.display());
+    // 16. X.com Feed
+    app.screen = Screen::XFeed;
+    app.feed_posts = vec![
+        FeedPost { handle: "@jack · 2h".to_string(), text: "Building local-first tools. Hermes on the Scribe is coming along nicely — e-ink, keyless, no cloud.".to_string() },
+        FeedPost { handle: "@onyxlinux · 4h".to_string(), text: "RTX PRO 6000 fleet is warm. Paper, Builder and now the X Feed all run offline first.".to_string() },
+        FeedPost { handle: "@darbey · 6h".to_string(), text: "The girls finally settled in with the morning brief. Coffee count: 2.".to_string() },
+        FeedPost { handle: "@modesty · 9h".to_string(), text: "New X Feed app is live on the home grid. Scroll with Up/Down or swipe.".to_string() },
+    ];
+    app.feed_loaded = true;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("16_xfeed.png"))?;
+
+    // 17. Reader with Margin AI Drawer
+    app.screen = Screen::Reader;
+    app.reader_doc = Some(bridge::ReaderDoc {
+        id: "rd-demo00000001".to_string(),
+        title: "Attention Is All You Need (arXiv 1706.03762)".to_string(),
+        name: "1706.03762.pdf".to_string(),
+        path: "~/Downloads/1706.03762.pdf".to_string(),
+        folder: "~/Downloads".to_string(),
+        format: "pdf".to_string(),
+        page_count: 15,
+        last_page: 4,
+    });
+    app.reader_page = 4;
+    app.reader_margin_reply = "Scaled Dot-Product Attention divides QK^T by sqrt(d_k) to prevent large dot products from pushing softmax into tiny-gradient saturation regions. Multi-Head Attention runs h parallel projections so the model attends to multiple subspaces at once.".to_string();
+    app.reader_drawer_open = true;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("17_reader.png"))?;
+    app.reader_drawer_open = false;
+
+    // 18. Fleet Ops Mission Control
+    app.screen = Screen::FleetOps;
+    app.fleet_ops = Some(bridge::FleetOpsSnapshot {
+        local_id: "onyx".to_string(),
+        bridge_uptime_sec: 14200,
+        session_count: 24,
+        online_count: 3,
+        total_count: 4,
+        vitals: bridge::FleetOpsVitals {
+            hostname: "workstation-linux".to_string(),
+            platform: "linux x86_64".to_string(),
+            cpu_count: 32,
+            load1: 1.42,
+            load5: 1.18,
+            mem_used_gb: 28.4,
+            mem_total_gb: 128.0,
+            mem_pct: 22,
+            uptime_sec: 86400 * 3 + 7200,
+            disk: Some(bridge::FleetOpsDisk { total_gb: 2000.0, used_gb: 740.0, avail_gb: 1260.0, used_pct: 37 }),
+            gpus: vec![bridge::FleetOpsGpu {
+                name: "RTX PRO 6000".to_string(),
+                util_pct: 64,
+                mem_used_mb: 34816,
+                mem_total_mb: 98304,
+                temp_c: 58,
+            }],
+        },
+        hosts: vec![
+            bridge::FleetOpsHost { id: "primary".into(), label: "Primary Host".into(), machine: "workstation-linux".into(), is_local: true, reachable: true, status: "online".into(), latency_ms: 2 },
+            bridge::FleetOpsHost { id: "desktop".into(), label: "Desktop Bridge".into(), machine: "desktop-win".into(), is_local: false, reachable: true, status: "online".into(), latency_ms: 14 },
+            bridge::FleetOpsHost { id: "modesty".into(), label: "Modesty".into(), machine: "barbatos-tir".into(), is_local: false, reachable: true, status: "online".into(), latency_ms: 9 },
+            bridge::FleetOpsHost { id: "mini".into(), label: "Mac Mini".into(), machine: "mac-mini".into(), is_local: false, reachable: false, status: "offline".into(), latency_ms: 2200 },
+        ],
+        recent_sessions: vec![
+            bridge::FleetOpsSession { id: "s1".into(), title: "Hermes Scribe OS Release Build".into(), message_count: 18, updated_at: "now".into() },
+            bridge::FleetOpsSession { id: "s2".into(), title: "RTX PRO 6000 Nightly Eval Sweep".into(), message_count: 9, updated_at: "1h ago".into() },
+        ],
+    });
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("18_fleet_ops.png"))?;
+
+    // 19. Hermes Arcade Hub
+    app.games.stats.wordle_won = 14;
+    app.games.stats.wordle_streak = 7;
+    app.games.stats.wordle_best_streak = 11;
+    app.games.stats.best_2048 = 4096;
+    app.games.stats.chess_won = 5;
+    app.screen = Screen::GamesHub;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("19_games_hub.png"))?;
+
+    // 20. Wordle mid-game
+    app.screen = Screen::GamePlay;
+    app.games.active = games::GameKind::Wordle;
+    app.games.wordle.target = *b"SHORE";
+    app.games.wordle.guesses.clear();
+    app.games.wordle.current.clear();
+    for ch in "CRANE".chars() {
+        games::word_games::wordle_key(&mut app.games, ch);
+    }
+    games::word_games::wordle_enter(&mut app.games);
+    for ch in "STONE".chars() {
+        games::word_games::wordle_key(&mut app.games, ch);
+    }
+    games::word_games::wordle_enter(&mut app.games);
+    for ch in "SHO".chars() {
+        games::word_games::wordle_key(&mut app.games, ch);
+    }
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("20_wordle.png"))?;
+
+    // 21. Connections
+    app.games.active = games::GameKind::Connections;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("21_connections.png"))?;
+
+    // 22. Mini Crossword
+    app.games.active = games::GameKind::Crossword;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("22_crossword.png"))?;
+
+    // 23. Chess
+    app.games.active = games::GameKind::Chess;
+    games::board_games::chess_tap(&mut app.games, 6, 4); // select e2 pawn
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("23_chess.png"))?;
+
+    // 24. Sudoku
+    app.games.active = games::GameKind::Sudoku;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("24_sudoku.png"))?;
+
+    // 25. 2048
+    app.games.active = games::GameKind::Game2048;
+    app.games.g2048.grid = [[2, 4, 16, 32], [8, 64, 128, 256], [4, 16, 512, 1024], [2, 0, 8, 2048]];
+    app.games.g2048.score = 18420;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("25_2048.png"))?;
+
+    // 26. Manga Library Series Shelf (loads real covers from ~/manga/covers if available!)
+    app.manga_series = vec![
+        bridge::MangaSeriesSummary { id: "ms-berserk".into(), title: "Berserk".into(), chapter_count: 150, read_count: 14, has_cover: true, last_chapter_id: "mc-b15".into(), last_chapter_label: "Ch. 15".into(), last_page: 8, started: true },
+        bridge::MangaSeriesSummary { id: "ms-vagabond".into(), title: "Vagabond".into(), chapter_count: 112, read_count: 4, has_cover: true, last_chapter_id: "mc-v5".into(), last_chapter_label: "Ch. 5".into(), last_page: 1, started: true },
+        bridge::MangaSeriesSummary { id: "ms-hxh".into(), title: "Hunter x Hunter".into(), chapter_count: 411, read_count: 0, has_cover: true, last_chapter_id: "mc-h1".into(), last_chapter_label: "Ch. 1".into(), last_page: 1, started: false },
+        bridge::MangaSeriesSummary { id: "ms-trigun".into(), title: "Trigun Maximum".into(), chapter_count: 98, read_count: 0, has_cover: true, last_chapter_id: "mc-t1".into(), last_chapter_label: "Ch. 1".into(), last_page: 1, started: false },
+        bridge::MangaSeriesSummary { id: "ms-kenshin".into(), title: "Rurouni Kenshin".into(), chapter_count: 39, read_count: 0, has_cover: true, last_chapter_id: "mc-k1".into(), last_chapter_label: "Ch. 1".into(), last_page: 1, started: false },
+        bridge::MangaSeriesSummary { id: "ms-champloo".into(), title: "Samurai Champloo".into(), chapter_count: 10, read_count: 10, has_cover: true, last_chapter_id: "mc-c10".into(), last_chapter_label: "Ch. 10".into(), last_page: 1, started: true },
+    ];
+    for (id, file) in [
+        ("ms-berserk", "/home/jeffrey-watts/manga/covers/Berserk.jpg"),
+        ("ms-vagabond", "/home/jeffrey-watts/manga/covers/Vagabond.jpg"),
+        ("ms-hxh", "/home/jeffrey-watts/manga/covers/Hunter x Hunter.jpg"),
+        ("ms-trigun", "/home/jeffrey-watts/manga/covers/Trigun Maximum.jpg"),
+        ("ms-kenshin", "/home/jeffrey-watts/manga/covers/Rurouni Kenshin.jpg"),
+        ("ms-champloo", "/home/jeffrey-watts/manga/covers/Samurai Champloo.jpg"),
+    ] {
+        if let Ok(bytes) = std::fs::read(file) {
+            if let Ok(img) = fb::Canvas::decode_image(&bytes) {
+                app.manga_cover_cache.insert(id.to_string(), img);
+            }
+        }
+    }
+    app.screen = Screen::MangaSeries;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("26_manga_shelf.png"))?;
+
+    // 27. Manga Series Chapters screen
+    app.manga_active_series = Some(app.manga_series[0].clone());
+    app.manga_chapters = (1..=18)
+        .map(|n| bridge::MangaChapterSummary {
+            id: format!("mc-b{n}"),
+            series_id: "ms-berserk".into(),
+            num: n as f64,
+            label: format!("Ch. {n}"),
+            kind: "dir".into(),
+            page_count: 24,
+            last_page: if n == 15 { 8 } else { 1 },
+            completed: n < 15,
+        })
+        .collect();
+    app.manga_chapters_page = 1;
+    app.manga_chapters_total_pages = 7;
+    app.screen = Screen::MangaChapters;
+    app.render(&mut display, Waveform::Gc16Full);
+    display.canvas.save_png(&dir.join("27_manga_chapters.png"))?;
+
+    println!("Rendered 27 simulator screenshots into {}", dir.display());
     Ok(())
 }
 
@@ -557,8 +735,8 @@ mod tests {
         assert_eq!(app::sanitize_public_host_info("host.example.ts.net"), None);
         assert_eq!(app::sanitize_public_host_info("localhost"), None);
         assert_eq!(
-            app::sanitize_public_host_info("onyx-linux"),
-            Some("onyx-linux".to_string())
+            app::sanitize_public_host_info("workstation-linux"),
+            Some("workstation-linux".to_string())
         );
     }
 

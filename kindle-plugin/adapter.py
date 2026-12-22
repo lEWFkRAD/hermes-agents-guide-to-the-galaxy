@@ -9,6 +9,7 @@ Request payloads cannot select either identity.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import hmac
 import ipaddress
@@ -703,11 +704,8 @@ class KindleAdapter(BasePlatformAdapter):
             )
             return False
 
-        self._running = True
         self._accepting_requests = True
-        self._fatal_error_code = None
-        self._fatal_error_message = None
-        self._fatal_error_retryable = True
+        self._notify_connected()
         logger.info(
             "[kindle] profile %s listening on %s:%d",
             self._profile_name,
@@ -715,6 +713,31 @@ class KindleAdapter(BasePlatformAdapter):
             self._actual_port,
         )
         return True
+
+    def _listener_base_url(self) -> str:
+        host = f"[{self._host}]" if ":" in self._host else self._host
+        return f"http://{host}:{self._actual_port or self._port}"
+
+    def _notify_connected(self) -> None:
+        mark_connected = getattr(self, "_mark_connected", None)
+        if callable(mark_connected):
+            try:
+                mark_connected(listener_base=self._listener_base_url())
+                return
+            except TypeError:
+                mark_connected()
+                return
+        self._running = True
+        self._fatal_error_code = None
+        self._fatal_error_message = None
+        self._fatal_error_retryable = True
+
+    def _notify_disconnected(self) -> None:
+        mark_disconnected = getattr(self, "_mark_disconnected", None)
+        if callable(mark_disconnected):
+            mark_disconnected()
+        else:
+            self._running = False
 
     async def disconnect(self) -> None:
         self._running = False
@@ -757,6 +780,7 @@ class KindleAdapter(BasePlatformAdapter):
         if not await self._cleanup_owned_listener():
             return
 
+        self._notify_disconnected()
         logger.info("[kindle] profile %s disconnected", self._profile_name)
 
     async def send(
@@ -982,20 +1006,44 @@ def _is_connected(config: PlatformConfig) -> bool:
     return bool(settings.token or settings.insecure)
 
 
+def _env_enablement() -> Optional[dict[str, Any]]:
+    """Seed non-secret profile settings and home channel for Hermes live reconcile."""
+    try:
+        context = _capture_runtime_context()
+        settings = _resolve_settings(context)
+    except Exception:
+        return None
+    if not (settings.token or settings.insecure):
+        return None
+    seed: dict[str, Any] = {
+        "host": settings.host,
+        "port": settings.port,
+        "user_id": settings.user_id,
+    }
+    home_channel = context.secrets.get("KINDLE_HOME_CHANNEL", "").strip()
+    if home_channel:
+        home_name = context.secrets.get("KINDLE_HOME_CHANNEL_NAME", "").strip() or "Home"
+        seed["home_channel"] = {"chat_id": home_channel, "name": home_name}
+    return seed
+
+
 def _build_adapter(config: PlatformConfig) -> KindleAdapter:
     return KindleAdapter(config)
 
 
 def register(ctx) -> None:
     """Plugin entry point called by the Hermes plugin system."""
-    ctx.register_platform(
+    kwargs: dict[str, Any] = dict(
         name="kindle",
         label="Kindle Scribe",
         adapter_factory=_build_adapter,
         check_fn=check_kindle_requirements,
         is_connected=_is_connected,
         required_env=[],  # Runtime permits explicit loopback-only insecure development.
-        install_hint="pip install aiohttp",
+        install_hint=(
+            "Run 'hermes pm repair' (or 'hermes plugins enable kindle-scribe') "
+            "to install aiohttp>=3.9,<4 via Hermes PM"
+        ),
         allowed_users_env="KINDLE_ALLOWED_USERS",
         allow_all_env="KINDLE_ALLOW_ALL_USERS",
         cron_deliver_env_var="KINDLE_HOME_CHANNEL",
@@ -1004,3 +1052,17 @@ def register(ctx) -> None:
         emoji="✍️",
         allow_update_command=True,
     )
+    # Feature-detect additive PlatformEntry fields so older Hermes cores stay compatible.
+    try:
+        from gateway.platform_registry import PlatformEntry
+
+        known_fields = {f.name for f in dataclasses.fields(PlatformEntry)}
+    except Exception:
+        known_fields = set()
+    for field_name, value in (
+        ("env_enablement_fn", _env_enablement),
+        ("allowlist_suppresses_pairing", True),
+    ):
+        if field_name in known_fields:
+            kwargs[field_name] = value
+    ctx.register_platform(**kwargs)

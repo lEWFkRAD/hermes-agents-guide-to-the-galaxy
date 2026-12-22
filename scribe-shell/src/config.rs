@@ -29,6 +29,12 @@ pub struct ShellConfig {
     pub onyx_builder_session_id: String,
     #[serde(default)]
     pub onyx_art_session_id: String,
+    #[serde(default)]
+    pub modesty_notebook_session_id: String,
+    #[serde(default)]
+    pub modesty_builder_session_id: String,
+    #[serde(default)]
+    pub modesty_art_session_id: String,
     #[serde(default = "default_true")]
     pub ruled_paper: bool,
     #[serde(default = "default_brush")]
@@ -44,7 +50,7 @@ pub struct ShellConfig {
 }
 
 fn default_host() -> String {
-    "shatner".to_string()
+    "primary".to_string()
 }
 fn default_true() -> bool {
     true
@@ -71,6 +77,9 @@ impl Default for ShellConfig {
             onyx_notebook_session_id: String::new(),
             onyx_builder_session_id: String::new(),
             onyx_art_session_id: String::new(),
+            modesty_notebook_session_id: String::new(),
+            modesty_builder_session_id: String::new(),
+            modesty_art_session_id: String::new(),
             ruled_paper: true,
             art_brush: 1,
             remote_port: 8799,
@@ -86,26 +95,27 @@ impl ShellConfig {
         self.active_host.eq_ignore_ascii_case("onyx")
     }
 
+    pub fn is_modesty(&self) -> bool {
+        self.active_host.eq_ignore_ascii_case("modesty")
+    }
+
+    pub fn uses_onyx_bridge(&self) -> bool {
+        self.is_onyx() || self.is_modesty()
+    }
+
     pub fn active_host_label(&self) -> String {
         if !self.active_host_label.trim().is_empty() {
             return self.active_host_label.trim().to_string();
         }
         match self.active_host.to_ascii_lowercase().as_str() {
-            "shatner" | "" => "Shatner".to_string(),
-            "onyx" => "Onyx Linux".to_string(),
-            "onyx-coding" => "Onyx Coding".to_string(),
-            "jude" => "Jude".to_string(),
-            "mini" | "mac-mini" => "Mac Mini".to_string(),
-            "jeff" | "jeffb" => "Jeff Desktop".to_string(),
-            "omarchy" => "Omarchy".to_string(),
-            "charles" | "leonard" => "Charles / Leonard".to_string(),
-            "chris" => "Chris PC".to_string(),
-            "susan" => "Susan Work".to_string(),
+            "primary" | "" => "Primary".to_string(),
+            "secondary" | "onyx" => "Secondary".to_string(),
+            "modesty" => "Modesty".to_string(),
             other => {
                 let mut chars = other.chars();
                 match chars.next() {
                     Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
-                    None => "Shatner".to_string(),
+                    None => "Primary".to_string(),
                 }
             }
         }
@@ -113,7 +123,7 @@ impl ShellConfig {
 
     pub fn active_agent_header(&self) -> Option<&str> {
         let h = self.active_host.trim();
-        if h.is_empty() || h.eq_ignore_ascii_case("shatner") {
+        if h.is_empty() || h.eq_ignore_ascii_case("primary") {
             return None;
         }
         if h.eq_ignore_ascii_case("onyx") && !self.onyx_bridge_url.trim().is_empty() {
@@ -123,7 +133,7 @@ impl ShellConfig {
     }
 
     pub fn effective_primary_url(&self) -> &str {
-        if self.is_onyx() && !self.onyx_bridge_url.trim().is_empty() {
+        if self.uses_onyx_bridge() && !self.onyx_bridge_url.trim().is_empty() {
             &self.onyx_bridge_url
         } else if !self.bridge_url.trim().is_empty() {
             &self.bridge_url
@@ -133,7 +143,7 @@ impl ShellConfig {
     }
 
     pub fn effective_lan_url(&self) -> &str {
-        if self.is_onyx() {
+        if self.uses_onyx_bridge() {
             ""
         } else {
             &self.lan_url
@@ -141,7 +151,7 @@ impl ShellConfig {
     }
 
     pub fn effective_remote_key(&self) -> &str {
-        if self.is_onyx() && !self.onyx_remote_key.trim().is_empty() {
+        if self.uses_onyx_bridge() && !self.onyx_remote_key.trim().is_empty() {
             &self.onyx_remote_key
         } else {
             &self.remote_key
@@ -149,11 +159,19 @@ impl ShellConfig {
     }
 
     pub fn active_notebook_session(&self) -> &str {
-        if self.is_onyx() { &self.onyx_notebook_session_id } else { &self.notebook_session_id }
+        if self.is_modesty() {
+            &self.modesty_notebook_session_id
+        } else if self.is_onyx() {
+            &self.onyx_notebook_session_id
+        } else {
+            &self.notebook_session_id
+        }
     }
 
     pub fn set_active_notebook_session(&mut self, id: String) {
-        if self.is_onyx() {
+        if self.is_modesty() {
+            self.modesty_notebook_session_id = id;
+        } else if self.is_onyx() {
             self.onyx_notebook_session_id = id;
         } else {
             self.notebook_session_id = id;
@@ -161,11 +179,19 @@ impl ShellConfig {
     }
 
     pub fn active_builder_session(&self) -> &str {
-        if self.is_onyx() { &self.onyx_builder_session_id } else { &self.builder_session_id }
+        if self.is_modesty() {
+            &self.modesty_builder_session_id
+        } else if self.is_onyx() {
+            &self.onyx_builder_session_id
+        } else {
+            &self.builder_session_id
+        }
     }
 
     pub fn set_active_builder_session(&mut self, id: String) {
-        if self.is_onyx() {
+        if self.is_modesty() {
+            self.modesty_builder_session_id = id;
+        } else if self.is_onyx() {
             self.onyx_builder_session_id = id;
         } else {
             self.builder_session_id = id;
@@ -173,11 +199,19 @@ impl ShellConfig {
     }
 
     pub fn active_art_session(&self) -> &str {
-        if self.is_onyx() { &self.onyx_art_session_id } else { &self.art_session_id }
+        if self.is_modesty() {
+            &self.modesty_art_session_id
+        } else if self.is_onyx() {
+            &self.onyx_art_session_id
+        } else {
+            &self.art_session_id
+        }
     }
 
     pub fn set_active_art_session(&mut self, id: String) {
-        if self.is_onyx() {
+        if self.is_modesty() {
+            self.modesty_art_session_id = id;
+        } else if self.is_onyx() {
             self.onyx_art_session_id = id;
         } else {
             self.art_session_id = id;

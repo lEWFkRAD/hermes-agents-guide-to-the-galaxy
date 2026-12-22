@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createBuilderPagesStore } from "../lib/builder-pages.mjs";
-import { createFleetHostRegistry, parseFleetFromConfigYaml } from "../lib/fleet-hosts.mjs";
+import {
+  createFleetHostRegistry,
+  parseFleetFromConfigYaml,
+  resolveDefaultHermesHome
+} from "../lib/fleet-hosts.mjs";
 import { createNewspaperStore, renderBroadsheetHtml } from "../lib/newspaper.mjs";
 import { createSheetsStore, evaluateSheetFormulas } from "../lib/sheets-store.mjs";
 
@@ -21,14 +25,14 @@ mcp_servers:
     env:
       FLEET_HOST_MINI: 100.64.0.21
       FLEET_KEY_MINI: secret-mini-token
-  agent-jude:
+  agent-worker:
     command: python
     args:
       - hermes-fleet-bridge.py
-      - jude
+      - worker
       - '8643'
     env:
-      FLEET_KEY_JUDE: secret-jude-token
+      FLEET_KEY_WORKER: secret-worker-token
 bot_peers:
   omarchy:
     url: http://100.64.0.30:8642
@@ -38,7 +42,7 @@ bot_peers:
   assert.equal(parsed[0].id, "mini");
   assert.equal(parsed[0].endpoint, "http://100.64.0.21:8642/v1/chat/completions");
   assert.equal(parsed[0].token, "secret-mini-token");
-  assert.equal(parsed[1].id, "jude");
+  assert.equal(parsed[1].id, "worker");
   assert.equal(parsed[1].endpoint, "http://127.0.0.1:8643/v1/chat/completions");
   assert.equal(parsed[2].id, "omarchy");
 
@@ -47,14 +51,14 @@ bot_peers:
     await fs.writeFile(path.join(tmp, "config.yaml"), sampleYaml, "utf8");
     const reg = createFleetHostRegistry({
       hermesHome: tmp,
-      localId: "shatner",
-      localLabel: "Shatner (Primary)",
+      localId: "primary",
+      localLabel: "Primary Host",
       localEndpoint: "http://127.0.0.1:8642/v1/chat/completions",
       localToken: "local-secret"
     });
     const pub = reg.listPublicHosts();
     assert.ok(pub.length >= 4);
-    assert.equal(pub[0].id, "shatner");
+    assert.equal(pub[0].id, "primary");
     for (const h of pub) {
       assert.equal("token" in h, false);
       assert.equal("baseUrl" in h, false);
@@ -66,6 +70,41 @@ bot_peers:
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("resolveDefaultHermesHome supports HERMES_HOME, Windows LOCALAPPDATA, and POSIX defaults", () => {
+  assert.equal(
+    resolveDefaultHermesHome({
+      environ: { LOCALAPPDATA: "D:\\CustomLocal" },
+      platform: "win32",
+      homedir: "C:\\Users\\Alice"
+    }),
+    "D:\\CustomLocal\\hermes"
+  );
+  assert.equal(
+    resolveDefaultHermesHome({
+      environ: { LOCALAPPDATA: "D:\\CustomLocal", HERMES_DATA_DIR_SUFFIX: "-dev" },
+      platform: "win32",
+      homedir: "C:\\Users\\Alice"
+    }),
+    "D:\\CustomLocal\\hermes-dev"
+  );
+  assert.equal(
+    resolveDefaultHermesHome({
+      environ: { HERMES_HOME: "~/profiles/work" },
+      platform: "linux",
+      homedir: "/home/alice"
+    }),
+    "/home/alice/profiles/work"
+  );
+  assert.equal(
+    resolveDefaultHermesHome({
+      environ: {},
+      platform: "linux",
+      homedir: "/home/alice"
+    }),
+    "/home/alice/.hermes"
+  );
 });
 
 test("BuilderPagesStore separates Build Artifacts and Deployed Artifacts and supports multi-format imports", async () => {
