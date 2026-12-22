@@ -379,7 +379,7 @@ enum BtnAction {
     BuilderBackToCanvas,
     CodeScrollUp,
     CodeScrollDown,
-    // Excel / Sheets App (Interactive Grid + Real Shatner .xlsx Browser + Formulas + Citations + Numpad)
+    // Excel / Sheets App (Interactive Grid + Local .xlsx Browser + Formulas + Citations + Numpad)
     SheetNew,
     SheetOpenFiles,
     SheetSearchFiles,
@@ -735,16 +735,8 @@ impl App {
             "Checking…".to_string()
         };
         let default_fleet = vec![
-            FleetHostMeta { id: "shatner".into(), label: "Shatner (Primary)".into(), machine: "shatner".into(), is_local: true, reachable: None },
-            FleetHostMeta { id: "onyx".into(), label: "Onyx Linux".into(), machine: "onyx-linux".into(), is_local: false, reachable: None },
-            FleetHostMeta { id: "modesty".into(), label: "Modesty".into(), machine: "Onyx-Linux · Basalt TIR".into(), is_local: false, reachable: None },
-            FleetHostMeta { id: "onyx-coding".into(), label: "Onyx Coding".into(), machine: "onyx-linux".into(), is_local: false, reachable: None },
-            FleetHostMeta { id: "jude".into(), label: "Jude".into(), machine: "shatner".into(), is_local: false, reachable: None },
-            FleetHostMeta { id: "mini".into(), label: "Mac Mini".into(), machine: "mac-mini".into(), is_local: false, reachable: None },
-            FleetHostMeta { id: "omarchy".into(), label: "Omarchy".into(), machine: "omarchy".into(), is_local: false, reachable: None },
-            FleetHostMeta { id: "charles".into(), label: "Charles / Leonard".into(), machine: "leonard".into(), is_local: false, reachable: None },
-            FleetHostMeta { id: "chris".into(), label: "Chris PC".into(), machine: "chris-pc".into(), is_local: false, reachable: None },
-            FleetHostMeta { id: "susan".into(), label: "Susan Work".into(), machine: "susan-work".into(), is_local: false, reachable: None },
+            FleetHostMeta { id: "primary".into(), label: "Primary Bridge".into(), machine: "primary".into(), is_local: true, reachable: None },
+            FleetHostMeta { id: "modesty".into(), label: "Modesty".into(), machine: "Modesty · Barbatos".into(), is_local: false, reachable: None },
         ];
 
         let home_art = load_home_art(&cfg_path);
@@ -962,7 +954,7 @@ impl App {
                                 FleetHostMeta {
                                     id: "modesty".into(),
                                     label: "Modesty".into(),
-                                    machine: "Onyx-Linux · Basalt TIR".into(),
+                                    machine: "Modesty · Barbatos".into(),
                                     is_local: false,
                                     reachable: None,
                                 },
@@ -1558,7 +1550,7 @@ impl App {
         let mut ry = by + header_h + 12;
         for host in hosts.into_iter().take(max_rows) {
             let is_sel = active_id == host.id.to_ascii_lowercase()
-                || (active_id.is_empty() && host.id == "shatner");
+                || (active_id.is_empty() && host.is_local);
             let rr = Rect::new(bx + 24, ry, box_w - 48, row_h - 12);
             let fill = if is_sel { LIGHT_BG } else { WHITE };
             canvas.fill_rounded_rect(rr, 12, fill, Some((if is_sel { 4 } else { 2 }, BLACK)));
@@ -3156,7 +3148,7 @@ impl App {
                 canvas,
                 w / 2,
                 write_rect.y + 52,
-                "Write with your pen here (e.g. 'Add 5-day Dalton forecast & Bloomberg stock sparklines')…",
+                "Write with your pen here (e.g. 'Add 5-day weather forecast & stock sparklines')…",
                 25.0,
                 false,
                 MID_GRAY,
@@ -4578,7 +4570,7 @@ impl App {
     fn draw_sheet_files(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         let host = self.cfg.active_host_label();
         let sub = if self.sheet_file_query.is_empty() {
-            format!("Real .xlsx / .csv files on {host} (Desktop, Documents, Vault, Filecabinet)")
+            format!("Local .xlsx / .csv files on {host} (Desktop, Documents, Downloads)")
         } else {
             format!("Filter: '{}' · {} file(s) found on {host}", self.sheet_file_query, self.sheet_files.len())
         };
@@ -5135,7 +5127,7 @@ impl App {
         let row_gap = 16;
         let mut y = top + 24;
 
-        // 0. Active Hermes Host (Shatner <-> Onyx-Hermes)
+        // 0. Active Hermes Host (Primary <-> Fleet)
         {
             let r = Rect::new(pad, y, row_w, row_h);
             canvas.fill_rounded_rect(r, 14, LIGHT_BG, Some((4, BLACK)));
@@ -5235,8 +5227,8 @@ impl App {
         };
 
         let rows: [(String, &str, BtnAction); 6] = [
-            (format!("Shatner Bridge:  {}", mask_endpoint(&self.cfg.bridge_url)), "Edit", BtnAction::EditBridgeUrl),
-            (format!("Onyx-Hermes Bridge:  {}", mask_endpoint(&self.cfg.onyx_bridge_url)), "Edit", BtnAction::EditOnyxUrl),
+            (format!("Primary Bridge:  {}", mask_endpoint(&self.cfg.bridge_url)), "Edit", BtnAction::EditBridgeUrl),
+            (format!("Secondary Bridge:  {}", mask_endpoint(&self.cfg.onyx_bridge_url)), "Edit", BtnAction::EditOnyxUrl),
             (format!("Fallback LAN Bridge:  {}", mask_endpoint(&self.cfg.lan_url)), "Edit", BtnAction::EditLanUrl),
             (format!("Remote Key:  {key_masked}"), "Edit", BtnAction::EditRemoteKey),
             (format!("Paper Style:  {}", if self.cfg.ruled_paper { "Ruled Lines" } else { "Blank White" }), "Toggle", BtnAction::ToggleRuled),
@@ -6410,7 +6402,7 @@ impl App {
                                     FleetHostMeta {
                                         id: "modesty".into(),
                                         label: "Modesty".into(),
-                                        machine: "Onyx-Linux · Basalt TIR".into(),
+                                        machine: "Modesty · Barbatos".into(),
                                         is_local: false,
                                         reachable: None,
                                     },
@@ -7536,7 +7528,7 @@ impl App {
             BtnAction::EditBridgeUrl => {
                 let cur = self.cfg.bridge_url.clone();
                 self.keyboard = Some((
-                    OnScreenKeyboard::new("Shatner Bridge URL", "http://100.x.y.z:8791", "Save", &cur),
+                    OnScreenKeyboard::new("Primary Bridge URL", "http://100.x.y.z:8791", "Save", &cur),
                     KeyboardTarget::SettingBridgeUrl,
                 ));
                 self.render(display, Waveform::Du);
@@ -7544,7 +7536,7 @@ impl App {
             BtnAction::EditOnyxUrl => {
                 let cur = self.cfg.onyx_bridge_url.clone();
                 self.keyboard = Some((
-                    OnScreenKeyboard::new("Onyx-Hermes Bridge URL", "http://100.x.y.z:8792", "Save", &cur),
+                    OnScreenKeyboard::new("Secondary Bridge URL", "http://100.x.y.z:8792", "Save", &cur),
                     KeyboardTarget::SettingOnyxUrl,
                 ));
                 self.render(display, Waveform::Du);

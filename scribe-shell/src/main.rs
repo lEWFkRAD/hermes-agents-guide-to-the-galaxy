@@ -45,13 +45,13 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
         ],
     });
     app.paper_replies.push(storage::PaperReply {
-        text: "# Q4 Client Readiness\n## Key Findings\n- **Onyx Linux Tools:** Enabled & verified via live command execution.\n- **Tax Filings:** 3 extensions ready for partner review.\n> Note: Previous replies remain intact as you write down the sheet.\n`status: onyx-linux online · load 0.42`\nWrite a follow-up anywhere below and tap Send.".to_string(),
+        text: "# Q4 Project Readiness\n## Key Findings\n- **Host Tools:** Enabled & verified via live command execution.\n- **Checklist:** 3 deliverables ready for review.\n> Note: Previous replies remain intact as you write down the sheet.\n`status: primary online · load 0.42`\nWrite a follow-up anywhere below and tap Send.".to_string(),
         start_y: 350,
-        host: "Onyx Linux".to_string(),
+        host: "Primary Host".to_string(),
     });
     app.status_log = vec![
-        "> Sending handwritten note (5.8 KB) to Onyx Linux…".to_string(),
-        "> [ ○ ● ○ ]  Onyx Linux running tools & drafting rich reply…  (2.4s)".to_string(),
+        "> Sending handwritten note (5.8 KB) to Primary Host…".to_string(),
+        "> [ ○ ● ○ ]  Primary Host running tools & drafting rich reply…  (2.4s)".to_string(),
     ];
     app.render(&mut display, Waveform::Gc16Full);
     display.canvas.save_png(&dir.join("02_paper.png"))?;
@@ -161,7 +161,7 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     if let Some(circ) = app::build_shape_stroke(app::BuilderTool::Circle, 1430, 520, 1650, 740) {
         app.builder_strokes.push(circ);
     }
-    app.builder_labels.push(app::BuilderLabel { x: 180, y: 310, text: "DALTON DAILY BRIEF".into() });
+    app.builder_labels.push(app::BuilderLabel { x: 180, y: 310, text: "MORNING DAILY BRIEF".into() });
     app.builder_labels.push(app::BuilderLabel { x: 180, y: 540, text: "STOCKS & METRICS".into() });
     app.builder_labels.push(app::BuilderLabel { x: 970, y: 540, text: "WEATHER".into() });
     app.screen = Screen::Builder;
@@ -250,7 +250,7 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
     display.canvas.save_png(&dir.join("16_sheets_numpad.png"))?;
     app.sheet_numpad_open = false;
 
-    // 17. Real Shatner Excel File Browser
+    // 17. Local Excel File Browser
     app.sheet_files = vec![
         bridge::ExcelFileEntry {
             name: "workpaper.xlsx".into(),
@@ -261,9 +261,9 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
             updated_at: "2026-11-29T18:00:00Z".into(),
         },
         bridge::ExcelFileEntry {
-            name: "Q4_Firm_Trial_Balance.xlsx".into(),
-            folder: "Documents/BeardenVault".into(),
-            path: "/demo/Q4_Firm_Trial_Balance.xlsx".into(),
+            name: "Q4_Trial_Balance.xlsx".into(),
+            folder: "Documents/Spreadsheets".into(),
+            path: "/demo/Q4_Trial_Balance.xlsx".into(),
             size: 134500,
             ext: "xlsx".into(),
             updated_at: "2026-11-28T15:30:00Z".into(),
@@ -327,7 +327,7 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
         online_count: 3,
         total_count: 4,
         vitals: bridge::FleetOpsVitals {
-            hostname: "onyx-linux".to_string(),
+            hostname: "workstation-linux".to_string(),
             platform: "linux x86_64".to_string(),
             cpu_count: 32,
             load1: 1.42,
@@ -346,9 +346,9 @@ fn run_sim_shots(out_dir: &str) -> Result<(), String> {
             }],
         },
         hosts: vec![
-            bridge::FleetOpsHost { id: "onyx".into(), label: "Onyx Linux".into(), machine: "onyx-linux".into(), is_local: true, reachable: true, status: "online".into(), latency_ms: 2 },
-            bridge::FleetOpsHost { id: "shatner".into(), label: "Shatner (Primary)".into(), machine: "shatner".into(), is_local: false, reachable: true, status: "online".into(), latency_ms: 14 },
-            bridge::FleetOpsHost { id: "modesty".into(), label: "Modesty".into(), machine: "basalt-tir".into(), is_local: false, reachable: true, status: "online".into(), latency_ms: 9 },
+            bridge::FleetOpsHost { id: "primary".into(), label: "Primary Host".into(), machine: "workstation-linux".into(), is_local: true, reachable: true, status: "online".into(), latency_ms: 2 },
+            bridge::FleetOpsHost { id: "desktop".into(), label: "Desktop Bridge".into(), machine: "desktop-win".into(), is_local: false, reachable: true, status: "online".into(), latency_ms: 14 },
+            bridge::FleetOpsHost { id: "modesty".into(), label: "Modesty".into(), machine: "barbatos-tir".into(), is_local: false, reachable: true, status: "online".into(), latency_ms: 9 },
             bridge::FleetOpsHost { id: "mini".into(), label: "Mac Mini".into(), machine: "mac-mini".into(), is_local: false, reachable: false, status: "offline".into(), latency_ms: 2200 },
         ],
         recent_sessions: vec![
@@ -735,8 +735,8 @@ mod tests {
         assert_eq!(app::sanitize_public_host_info("host.example.ts.net"), None);
         assert_eq!(app::sanitize_public_host_info("localhost"), None);
         assert_eq!(
-            app::sanitize_public_host_info("onyx-linux"),
-            Some("onyx-linux".to_string())
+            app::sanitize_public_host_info("workstation-linux"),
+            Some("workstation-linux".to_string())
         );
     }
 
