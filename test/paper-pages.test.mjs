@@ -57,7 +57,10 @@ test("a cleared page still has what was on it, and a restart remembers everythin
   const own = path.join(dataDir, "paper-pages", "older", "page-7");
   const [older] = await fs.readdir(own);
   assert.equal(JSON.parse(await fs.readFile(path.join(own, older), "utf8")).strokes.length, 3);
-  assert.equal((await fs.stat(path.join(dataDir, "paper-pages", "page-7.json"))).mode & 0o077, 0);
+  // Windows has no owner, group and other bits; the page inherits the folder's access list there.
+  if (process.platform !== "win32") {
+    assert.equal((await fs.stat(path.join(dataDir, "paper-pages", "page-7.json"))).mode & 0o077, 0);
+  }
   assert.deepEqual((await open().list()).map(p => [p.id, p.rev, p.read]), [["page-7", "b", true]]);
 });
 
