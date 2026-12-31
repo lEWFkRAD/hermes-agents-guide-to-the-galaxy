@@ -10,6 +10,9 @@ pub const DEFAULT_HEIGHT: usize = 2480;
 
 pub const WHITE: u8 = 0xFF;
 pub const LIGHT_BG: u8 = 0xF4;
+/// Bead-blasted aluminium: the chrome of the Instrument look.
+pub const PANEL: u8 = 0xE1;
+pub const KEY_EDGE: u8 = 0x2E;
 pub const RULE_GRAY: u8 = 0xD8;
 pub const MID_GRAY: u8 = 0x99;
 pub const DARK_GRAY: u8 = 0x55;
@@ -46,7 +49,7 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Waveform {
     /// Ultra-fast ~30ms monochrome waveform for live Wacom pen strokes.
     A2,
@@ -56,6 +59,96 @@ pub enum Waveform {
     Gl16,
     /// High-fidelity 16-level grayscale full-flash refresh (clears ghosting).
     Gc16Full,
+}
+
+const SPOT: i32 = 40;
+const MOST_SPOTS: usize = 6;
+
+/// The areas in which two pages of the same size differ, as a few boxes that do not overlap.
+fn changed_spots(before: &Canvas, after: &Canvas) -> Vec<Rect> {
+    let (w, h) = (after.width as i32, after.height as i32);
+    let (cols, rows) = ((w + SPOT - 1) / SPOT, (h + SPOT - 1) / SPOT);
+    let mut boxes: Vec<Rect> = Vec::new();
+    for row in 0..rows {
+        let mut differs = vec![false; cols as usize];
+        for y in row * SPOT..((row + 1) * SPOT).min(h) {
+            let line = y as usize * after.width;
+            let (a, b) = (&before.pixels[line..line + after.width], &after.pixels[line..line + after.width]);
+            if a == b {
+                continue;
+            }
+            for (col, (a, b)) in a.chunks(SPOT as usize).zip(b.chunks(SPOT as usize)).enumerate() {
+                differs[col] |= a != b;
+            }
+        }
+        for col in (0..cols).filter(|&c| differs[c as usize]) {
+            boxes.push(Rect::new(col * SPOT, row * SPOT, SPOT, SPOT));
+        }
+    }
+    let around = |a: Rect, b: Rect| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+    };
+    let touch = |a: Rect, b: Rect| a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
+    // Neighbours become one box; a grown box can reach the next one.
+    let mut spots: Vec<Rect> = Vec::new();
+    for mut new in boxes {
+        while let Some(i) = spots.iter().position(|&s| touch(s, new)) {
+            new = around(spots.swap_remove(i), new);
+        }
+        spots.push(new);
+    }
+    // The panel takes only so many updates at a time: join those that waste the least.
+    while spots.len() > MOST_SPOTS {
+        let area = |r: Rect| r.w as i64 * r.h as i64;
+        let (mut best, mut least) = ((0, 1), i64::MAX);
+        for i in 0..spots.len() {
+            for j in i + 1..spots.len() {
+                let waste = area(around(spots[i], spots[j])) - area(spots[i]) - area(spots[j]);
+                if waste < least {
+                    (best, least) = ((i, j), waste);
+                }
+            }
+        }
+        let b = spots.swap_remove(best.1);
+        let mut new = around(spots.swap_remove(best.0), b);
+        while let Some(i) = spots.iter().position(|&s| touch(s, new)) {
+            new = around(spots.swap_remove(i), new);
+        }
+        spots.push(new);
+    }
+    spots
+}
+
+/// For every pixel of a line scaled from `from` to `to`: the first source pixel and how much each
+/// counts, in parts of 16384 (Catmull-Rom, widened when the picture gets smaller).
+fn scale_weights(from: usize, to: usize) -> Vec<(usize, Vec<i32>)> {
+    let ratio = from as f32 / to as f32;
+    let wide = ratio.max(1.0);
+    let curve = |t: f32| {
+        let t = t.abs();
+        if t < 1.0 {
+            (1.5 * t - 2.5) * t * t + 1.0
+        } else if t < 2.0 {
+            ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0
+        } else {
+            0.0
+        }
+    };
+    (0..to)
+        .map(|i| {
+            let center = (i as f32 + 0.5) * ratio - 0.5;
+            let first = ((center - 2.0 * wide).ceil().max(0.0) as usize).min(from - 1);
+            let last = ((center + 2.0 * wide).floor().max(0.0) as usize).clamp(first, from - 1);
+            let raw: Vec<f32> = (first..=last).map(|p| curve((p as f32 - center) / wide)).collect();
+            let sum: f32 = raw.iter().sum();
+            let mut weights: Vec<i32> = raw.iter().map(|v| (v / sum * 16_384.0).round() as i32).collect();
+            let off = 16_384 - weights.iter().sum::<i32>();
+            let biggest = (0..weights.len()).max_by_key(|&k| weights[k]).unwrap_or(0);
+            weights[biggest] += off;
+            (first, weights)
+        })
+        .collect()
 }
 
 /// 8-bit grayscale software canvas (0 = black, 255 = white).
@@ -356,6 +449,108 @@ impl Canvas {
 
     /// Blits a grayscale image scaled cleanly into `dest`, clipped to `clip`.
     /// Used for inline Paper attachments (images, PDFs, DOCX, XLSX) in world coordinates.
+    /// The picture at another size: averaged when it gets smaller, smooth when it gets larger.
+    pub fn resized(&self, w: usize, h: usize) -> Canvas {
+        if (w, h) == (self.width, self.height) || self.width == 0 || self.height == 0 || w == 0 || h == 0 {
+            return self.clone();
+        }
+        // Across first, into wider numbers so that nothing is rounded twice.
+        let across = scale_weights(self.width, w);
+        let mut middle = vec![0i16; w * self.height];
+        for (row, out) in self.pixels.chunks_exact(self.width).zip(middle.chunks_exact_mut(w)) {
+            for (v, (from, weights)) in out.iter_mut().zip(&across) {
+                let sum: i32 = row[*from..].iter().zip(weights).map(|(&p, &k)| p as i32 * k).sum();
+                *v = ((sum + (1 << 9)) >> 10) as i16;
+            }
+        }
+        let mut out = Canvas::new(w, h);
+        let mut sums = vec![0i32; w];
+        for (line, (from, weights)) in out.pixels.chunks_exact_mut(w).zip(&scale_weights(self.height, h)) {
+            sums.fill(1 << 17);
+            for (i, &k) in weights.iter().enumerate() {
+                for (sum, &v) in sums.iter_mut().zip(&middle[(from + i) * w..][..w]) {
+                    *sum += v as i32 * k;
+                }
+            }
+            for (v, sum) in line.iter_mut().zip(&sums) {
+                *v = (sum >> 18).clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
+
+    /// The whole picture as large as it fits into `w` by `h`, on white.
+    pub fn fitted(&self, w: usize, h: usize) -> Canvas {
+        if self.width == 0 || self.height == 0 {
+            return Canvas::new(w, h);
+        }
+        let scale = (w as f32 / self.width as f32).min(h as f32 / self.height as f32);
+        let size = |v: usize, max: usize| ((v as f32 * scale).round() as usize).clamp(1, max);
+        let small = self.resized(size(self.width, w), size(self.height, h));
+        if (small.width, small.height) == (w, h) {
+            return small;
+        }
+        let mut out = Canvas::new(w, h);
+        out.put(&small, ((w - small.width) / 2) as i32, ((h - small.height) / 2) as i32);
+        out
+    }
+
+    /// The picture in the sixteen grays the screen can show, with the difference spread around.
+    pub fn sixteen_grays(&self) -> Canvas {
+        let mut out = self.clone();
+        let (mut here, mut below) = (vec![0i32; self.width + 2], vec![0i32; self.width + 2]);
+        for row in out.pixels.chunks_exact_mut(self.width.max(1)) {
+            for (x, v) in row.iter_mut().enumerate() {
+                let want = *v as i32 * 16 + here[x + 1];
+                let shown = ((want + 136) / 272).clamp(0, 15) * 17;
+                let miss = want - shown * 16;
+                *v = shown as u8;
+                here[x + 2] += miss * 7 / 16;
+                below[x] += miss * 3 / 16;
+                below[x + 1] += miss * 5 / 16;
+                below[x + 2] += miss / 16;
+            }
+            std::mem::swap(&mut here, &mut below);
+            below.fill(0);
+        }
+        out
+    }
+
+    /// Copies a picture onto this one, cut at the edges.
+    pub fn put(&mut self, src: &Canvas, x: i32, y: i32) {
+        let area = Rect::new(x, y, src.width as i32, src.height as i32).clamp(self.width as i32, self.height as i32);
+        for row in area.y..area.y + area.h {
+            let from = (row - y) as usize * src.width + (area.x - x) as usize;
+            let to = row as usize * self.width + area.x as usize;
+            self.pixels[to..to + area.w as usize].copy_from_slice(&src.pixels[from..from + area.w as usize]);
+        }
+    }
+
+    /// Fills a closed shape. An area the line runs around twice is inside too: people circle a spot
+    /// more than once.
+    pub fn fill_poly(&mut self, points: &[(i32, i32)], color: u8) {
+        let (Some(top), Some(bottom)) = (points.iter().map(|p| p.1).min(), points.iter().map(|p| p.1).max()) else { return };
+        let mut cuts: Vec<(i32, i32)> = Vec::new();
+        for y in top.max(0)..=bottom.min(self.height as i32 - 1) {
+            cuts.clear();
+            for (i, &(x0, y0)) in points.iter().enumerate() {
+                let (x1, y1) = points[(i + 1) % points.len()];
+                if (y0 <= y) != (y1 <= y) {
+                    let x = x0 + ((y - y0) as i64 * (x1 - x0) as i64 / (y1 - y0) as i64) as i32;
+                    cuts.push((x, if y1 > y0 { 1 } else { -1 }));
+                }
+            }
+            cuts.sort_unstable();
+            let mut around = 0;
+            for pair in cuts.windows(2) {
+                around += pair[0].1;
+                if around != 0 {
+                    self.fill_rect(Rect::new(pair[0].0, y, pair[1].0 - pair[0].0 + 1, 1), color);
+                }
+            }
+        }
+    }
+
     pub fn blit_scaled_clipped_gray(&mut self, src: &Canvas, dest: Rect, clip: Rect) {
         if src.width == 0 || src.height == 0 || dest.w <= 0 || dest.h <= 0 {
             return;
@@ -448,15 +643,27 @@ impl Canvas {
     }
 
     pub fn encode_png(&self) -> Result<Vec<u8>, String> {
+        self.encode(png::ColorType::Grayscale, &self.pixels)
+    }
+
+    /// A mask for the picture service: see-through where this picture is white.
+    pub fn encode_mask(&self) -> Result<Vec<u8>, String> {
+        let pixels: Vec<u8> = self.pixels.iter().flat_map(|&v| [0, 255 - v]).collect();
+        self.encode(png::ColorType::GrayscaleAlpha, &pixels)
+    }
+
+    fn encode(&self, color: png::ColorType, pixels: &[u8]) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut out, self.width as u32, self.height as u32);
-            enc.set_color(png::ColorType::Grayscale);
+            enc.set_color(color);
             enc.set_depth(png::BitDepth::Eight);
             enc.set_compression(png::Compression::Fast);
-            enc.set_filter(png::FilterType::NoFilter);
+            // The fast encoder only folds runs of zeros, which is what this filter turns blank paper
+            // into. Unfiltered, a page came out at 2 MB and more, too large for an agent to take.
+            enc.set_filter(png::FilterType::Paeth);
             let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-            writer.write_image_data(&self.pixels).map_err(|e| e.to_string())?;
+            writer.write_image_data(pixels).map_err(|e| e.to_string())?;
         }
         Ok(out)
     }
@@ -653,7 +860,16 @@ const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
 const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
 // _IOW('F', 0x2E, struct mxcfb_update_data_mtk [96 bytes]) = 1080051246 = 0x4060462E
 const MXCFB_SEND_UPDATE_MTK: libc::c_ulong = 0x4060_462E;
+// _IOWR('F', 0x2F, struct mxcfb_update_marker_data [8 bytes]) = 3221767727 = 0xC008462F
+const MXCFB_WAIT_FOR_UPDATE_COMPLETE: libc::c_ulong = 0xC008_462F;
+const EPDC_FLAG_FORCE_MONOCHROME: u32 = 2;
 const TEMP_USE_AMBIENT: i32 = 0x1000;
+
+#[repr(C)]
+struct MxcfbUpdateMarkerData {
+    update_marker: u32,
+    collision_test: u32,
+}
 
 static UPDATE_MARKER: AtomicU32 = AtomicU32::new(1);
 
@@ -666,6 +882,9 @@ pub struct Display {
     fb_bpp: u32,
     fb_inverted: bool,
     ioctl_failed: bool,
+    last_marker: u32,
+    /// What the screen shows by now, from the parts that were flushed and how.
+    pub panel: Canvas,
 }
 
 unsafe impl Send for Display {}
@@ -720,6 +939,8 @@ impl Display {
             fb_bpp: var.bits_per_pixel,
             fb_inverted,
             ioctl_failed: false,
+            last_marker: 0,
+            panel: Canvas::new(width, height),
         })
     }
 
@@ -733,6 +954,26 @@ impl Display {
             fb_bpp: 8,
             fb_inverted: false,
             ioctl_failed: true,
+            last_marker: 0,
+            panel: Canvas::new(width, height),
+        }
+    }
+
+    /// Waits for the previous EPDC update marker to finish before issuing a different waveform
+    /// (prevents lab126 MTK `hwtcon_v2` from dropping/under-driving mixed DU -> GL16 transitions).
+    pub fn wait_for_last_update(&self) {
+        if self.ioctl_failed || self.last_marker == 0 {
+            return;
+        }
+        let Some(ref file) = self.fb_file else {
+            return;
+        };
+        let mut md = MxcfbUpdateMarkerData {
+            update_marker: self.last_marker,
+            collision_test: 0,
+        };
+        unsafe {
+            let _ = libc::ioctl(file.as_raw_fd(), MXCFB_WAIT_FOR_UPDATE_COMPLETE as _, &mut md);
         }
     }
 
@@ -748,6 +989,14 @@ impl Display {
         let r = region.clamp(self.width(), self.height());
         if r.w <= 0 || r.h <= 0 {
             return;
+        }
+        for y in r.y..r.y + r.h {
+            let row = y as usize * self.canvas.width + r.x as usize;
+            let to = &mut self.panel.pixels[row..row + r.w as usize];
+            to.copy_from_slice(&self.canvas.pixels[row..row + r.w as usize]);
+            if matches!(waveform, Waveform::A2 | Waveform::Du) {
+                to.iter_mut().for_each(|v| *v = if *v < 128 { BLACK } else { WHITE });
+            }
         }
         let Some(ref file) = self.fb_file else {
             return;
@@ -797,11 +1046,11 @@ impl Display {
         }
 
         if !self.ioctl_failed {
-            let (wf_mode, upd_mode) = match waveform {
-                Waveform::A2 => (6u32, 0u32),
-                Waveform::Du => (1u32, 0u32),
-                Waveform::Gl16 => (3u32, 0u32),
-                Waveform::Gc16Full => (2u32, 1u32),
+            let (wf_mode, upd_mode, flags) = match waveform {
+                Waveform::A2 => (6u32, 0u32, 0u32),
+                Waveform::Du => (1u32, 0u32, EPDC_FLAG_FORCE_MONOCHROME),
+                Waveform::Gl16 => (3u32, 0u32, 0u32),
+                Waveform::Gc16Full => (2u32, 1u32, 0u32),
             };
             let marker = UPDATE_MARKER.fetch_add(1, Ordering::Relaxed);
             let mut upd = MxcfbUpdateDataMtk {
@@ -815,12 +1064,16 @@ impl Display {
                 update_mode: upd_mode,
                 update_marker: marker,
                 temp: TEMP_USE_AMBIENT,
+                flags,
+                hist_bw_waveform_mode: 1,   // MTK_WAVEFORM_MODE_DU
+                hist_gray_waveform_mode: 2, // MTK_WAVEFORM_MODE_GC16
                 ..Default::default()
             };
             let mut rc = -1;
             for _ in 0..3 {
                 rc = unsafe { libc::ioctl(file.as_raw_fd(), MXCFB_SEND_UPDATE_MTK as _, &mut upd) };
                 if rc == 0 {
+                    self.last_marker = marker;
                     return;
                 }
                 let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -866,6 +1119,13 @@ impl Display {
         let r = Rect::new(0, 0, self.width(), self.height());
         self.flush(r, waveform);
     }
+
+    /// Sends only the spots that look different from what the panel shows, with all their grays.
+    pub fn flush_changes(&mut self) {
+        for r in changed_spots(&self.panel, &self.canvas) {
+            self.flush(r, Waveform::Gl16);
+        }
+    }
 }
 
 impl Drop for Display {
@@ -875,5 +1135,83 @@ impl Drop for Display {
                 libc::munmap(self.fb_ptr as *mut libc::c_void, self.fb_len);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_changed_spots_are_sent_and_grays_stay_gray() {
+        let mut d = Display::open_headless(400, 600);
+        d.canvas.clear(RULE_GRAY);
+        d.flush_full(Waveform::Gl16);
+        assert!(changed_spots(&d.panel, &d.canvas).is_empty());
+        for (x, y) in [(10, 10), (300, 20), (15, 500)] {
+            d.canvas.fill_rect(Rect::new(x, y, 50, 50), MID_GRAY);
+        }
+        let spots = changed_spots(&d.panel, &d.canvas);
+        assert_eq!(spots.len(), 3, "{spots:?}");
+        d.flush_changes();
+        assert!(d.panel.pixels == d.canvas.pixels);
+        // A black and white update takes the grays away; the next one has to bring them back.
+        d.flush_full(Waveform::Du);
+        assert!(d.panel.pixels != d.canvas.pixels);
+        d.flush_changes();
+        assert!(d.panel.pixels == d.canvas.pixels);
+        // Many small changes still become few boxes, and none is left out.
+        for i in 0..12 {
+            d.canvas.fill_rect(Rect::new((i % 3) * 130 + 5, (i / 3) * 140 + 5, 20, 20), BLACK);
+        }
+        let spots = changed_spots(&d.panel, &d.canvas);
+        assert!(spots.len() <= MOST_SPOTS, "{spots:?}");
+        d.flush_changes();
+        assert!(d.panel.pixels == d.canvas.pixels);
+    }
+
+    #[test]
+    fn scaling_keeps_flat_areas_brightness_and_place() {
+        let mut c = Canvas::new(300, 200);
+        c.fill_rect(Rect::new(100, 50, 100, 100), 40);
+        for (w, h) in [(90, 60), (900, 600), (300, 60), (123, 457)] {
+            let r = c.resized(w, h);
+            assert_eq!((r.width, r.height), (w, h));
+            assert_eq!(r.pixels[w * (h / 2) + w / 2], 40, "middle at {w}x{h}");
+            assert_eq!(r.pixels[0], WHITE);
+            let mean = |c: &Canvas| c.pixels.iter().map(|&v| v as f64).sum::<f64>() / c.pixels.len() as f64;
+            assert!((mean(&r) - mean(&c)).abs() < 1.0, "{} against {}", mean(&r), mean(&c));
+        }
+        let tall = c.fitted(300, 600);
+        assert_eq!(tall.pixels[300 * 10 + 150], WHITE);
+        assert_eq!(tall.pixels[300 * 300 + 150], 40);
+    }
+
+    #[test]
+    fn sixteen_grays_look_as_bright_as_before() {
+        for v in [0u8, 3, 70, 128, 200, 251, 255] {
+            let mut c = Canvas::new(160, 120);
+            c.clear(v);
+            let g = c.sixteen_grays();
+            assert!(g.pixels.iter().all(|p| p % 17 == 0));
+            let mean = g.pixels.iter().map(|&p| p as f64).sum::<f64>() / g.pixels.len() as f64;
+            assert!((mean - v as f64).abs() < 1.0, "{v} became {mean}");
+        }
+    }
+
+    #[test]
+    fn a_shape_is_filled_inside_only_and_a_mask_is_see_through_there() {
+        let mut c = Canvas::new(100, 80);
+        c.clear(BLACK);
+        c.fill_poly(&[(50, 10), (90, 40), (50, 70), (10, 40)], WHITE);
+        assert_eq!((c.pixels[40 * 100 + 50], c.pixels[40 * 100 + 11], c.pixels[12 * 100 + 20]), (WHITE, WHITE, BLACK));
+        c.fill_poly(&[(-500, -500), (700, -500), (700, -400)], 9);
+        assert!(!c.pixels.contains(&9));
+        let png = c.encode_mask().unwrap();
+        let mut dec = png::Decoder::new(Cursor::new(&png[..])).read_info().unwrap();
+        let mut buf = vec![0; dec.output_buffer_size()];
+        let info = dec.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::GrayscaleAlpha);
+        assert_eq!((buf[(40 * 100 + 50) * 2 + 1], buf[1]), (0, 255));
     }
 }

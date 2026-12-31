@@ -1,11 +1,33 @@
 <!-- project-home:start -->
-**[Hermes Notebook project homepage](https://lewfkrad.github.io/hermes-agents-guide-to-the-galaxy/)** · [Documentation](https://github.com/lEWFkRAD/hermes-agents-guide-to-the-galaxy/blob/main/docs/USER_GUIDE.md)
+[Documentation](https://github.com/lEWFkRAD/hermes-agents-guide-to-the-galaxy/blob/main/docs/USER_GUIDE.md)
 
 A handwriting-first e-ink workstation and companion for Hermes Agent — spanning stock Kindle Scribe browser, native Rust Scribe OS, KOReader plugins, and two-way website redlining.
 
 <!-- project-home:end -->
 
 # Hermes Agents Guide to the Galaxy
+
+![The Archanum Release: a new OS for your Kindle Scribe](docs/assets/archanum-release.jpg)
+
+## Archanum, for Hermes and Modesty
+
+Archanum turns a jailbroken Kindle Scribe into a pen-and-paper desk for your own agents. Write to it and it writes back. It runs with [Hermes Agent](https://github.com/NousResearch/hermes-agent) and with [Modesty](https://github.com/lEWFkRAD/modesty), and you switch between them on the Home screen.
+
+![Eight screens of Archanum](docs/assets/archanum-screens.png)
+
+- **Paper.** Write a question by hand and the answer lands under it. Notes written offline wait and are answered in their place.
+- **All pages.** Every page at a glance, and a search through your own handwriting.
+- **Art.** Draw it badly and get four proofs: ink, pencil, woodcut, manga. Circle a spot, write what should be there, and only that spot changes.
+- **Story Adventure.** A book with pictures that listens: choose, write or draw what you do, and roll the die.
+- **18 games**, from chess and sudoku to Draw and Guess.
+- **The Desk.** Pages your agents build wait here for your pen: mark up, ask, approve.
+- **Today and the sleep screen** show your day while the Kindle rests.
+
+**[Install Archanum](docs/ARCHANUM.md)** · [Download for Kindle Scribe](https://github.com/lEWFkRAD/hermes-agents-guide-to-the-galaxy/releases)
+
+The screens above are real, with example content. Archanum is not affiliated with or endorsed by Amazon. Kindle is a trademark of Amazon.com, Inc. or its affiliates.
+
+## The whole project
 
 ![Hermes Notebook across handwriting-first tablets](docs/assets/hermes-notebook-hero.png)
 
@@ -27,7 +49,7 @@ Run `npm run validate` before contributing. Security-sensitive bugs must be repo
 | Surface | Path | Status | What it provides |
 | --- | --- | --- | --- |
 | **Kindle Scribe (Stock Browser)** | [`public/`](public/) | **Live** | Zero-jailbreak Chrome 80 / Silk client: Live Page, Redline, Journey, Private Journal Mode, and Multi-Page **Site Review Studio** (`/review`) |
-| **Native Rust Scribe OS** | [`scribe-shell/`](scribe-shell/) | **Active (jailbroken Scribe)** | Direct `/dev/fb0` e-ink framebuffer shell with Wacom pen/palm rejection, Paper, Builder, Art Studio, Morning Newspaper, Sheets, Reader, Manga, Remote Desktop, Games, Fleet Ops, PIN lock, and Air-Gap mode |
+| **Archanum (native Scribe OS)** | [`scribe-shell/`](scribe-shell/) | **Active (jailbroken Scribe)** | Direct `/dev/fb0` e-ink framebuffer shell with Wacom pen/palm rejection, Paper, Builder, Art Studio, Morning Newspaper, Sheets, Reader, Manga, Remote Desktop, Games, Fleet Ops, PIN lock, and Air-Gap mode |
 | **KOReader Lua Suite** | [`koreader/`](koreader/) | **Active (jailbroken Scribe)** | Native `hermes-deck`, `notebook`, and `artstudio` KOReader plugins with offline Lua tests |
 | **Notebook Bridge** | [`server.mjs`](server.mjs) + [`lib/`](lib/) | **Live** | Zero-npm-dependency Node.js bridge with strict credential boundaries, multi-profile ownership locks, multi-pass Vision OCR, and 19 modular studio backends |
 | **Hermes Platform Plugin** | [`kindle-plugin/`](kindle-plugin/) | **Live** | Localhost-only (`127.0.0.1:8793`) Hermes Gateway adapter with attested profile health checks |
@@ -54,7 +76,7 @@ Run `npm run validate` before contributing. Security-sensitive bugs must be repo
 
 ```text
 Kindle Scribe Browser (/live, /review)
-Native Rust Scribe OS (scribe-shell)
+Archanum, the native Scribe OS (scribe-shell)
 KOReader Plugins (hermes-deck / notebook / artstudio)
 BOOX / Android Stylus App
         |
@@ -185,6 +207,10 @@ Either `DIARY_AUTH_TOKEN` or `DIARY_REMOTE_KEY` (or `DIARY_DEVICE_KEYS`) is requ
 | `DIARY_WEATHER_LAT` / `DIARY_WEATHER_LON` | *(unset)* | Optional coordinates for live NWS weather in the Executive Daily Agenda |
 | `DIARY_WEATHER_CITY` | `Local Forecast` | Display label for weather header in the Executive Daily Agenda |
 | `DIARY_EXCEL_DIRS` | *(unset)* | Optional comma/semicolon-separated extra local directories scanned by Hermes Sheets |
+| `DIARY_PICTURES_URL` | `http://127.0.0.1:8127` | Picture service for Art and Story Adventure (OpenAI-style `/v1/images/generations` and `/v1/images/edits`) |
+| `DIARY_NOVEL_OS_HOME` | `~/mcp-book-writing` | Folder that holds `Novel-OS/` and its `.venv/`, the library behind Story Adventure |
+| `DIARY_NOVEL_OS_DATA` | *(unset)* | Optional separate data folder for that library |
+| `DIARY_STORY_WORLD_STYLES` | `{}` | Optional JSON with a picture style per book: `{"<book id>":{"picture":"…","ink":"…"}}` |
 | `DIARY_PYTHON_BIN` | `python` / `python3` | Optional Python binary override for Pillow redline compositing and artifact rendering |
 
 ---
@@ -201,10 +227,13 @@ Either `DIARY_AUTH_TOKEN` or `DIARY_REMOTE_KEY` (or `DIARY_DEVICE_KEYS`) is requ
 | `GET/PUT /api/review/packets`, `/api/review/packets/:id/pages/:page/ink`, `POST .../submit` | Site Review packet publishing (loopback write token), per-page ink persistence, PDF download, and crimson redline return submission |
 | `/api/paper/*` | Hermes Paper inline attachments & e-ink renders |
 | `/api/builder/*`, `/deployed/:slug` | Multi-format Build Artifacts (HTML/PDF/DOCX/XLSX) and deployed pages |
-| `/api/art/*` | Art Studio generation, pen-over-art editing, and gallery |
+| `/api/art/*` | Proofs of a sketch, changing one circled spot, and the gallery |
+| `/api/paper/pages` | Copies of the tablet's pages and the words read on them, for the search |
+| `/api/today`, `/api/review/*` | The Today page, and the Desk with its verdicts |
+| `/api/story/*`, `/api/games/*` | Story Adventure, and the games that need a player at the other end |
 | `/api/newspaper/*`, `/api/newspaper/morning-brief` | Morning Newspaper broadsheet & Executive Daily Agenda |
 | `/api/sheets/*` | Formula workbooks, cell citations, local `.xlsx` browsing, and export |
-| `/api/reader/*`, `/api/manga/*`, `/api/games/*`, `/api/desktop/*`, `/api/fleet/*` | Reader, Manga, Games, Remote Desktop, and Fleet Ops backends |
+| `/api/reader/*`, `/api/manga/*`, `/api/desktop/*`, `/api/fleet/*` | Reader, Manga, Remote Desktop, and Fleet Ops backends |
 | `GET /api/sessions`, `POST /api/channel/reset`, `POST /api/maintenance/archive` | Thread history, explicit session rotation, and image archiving |
 
 ---
@@ -233,7 +262,8 @@ Version `0.2` refuses to start a selected profile while legacy checkout `data/` 
 ## Subproject Guides
 
 - [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — Plain-language everyday guide + technical reference
-- [scribe-shell/README.md](scribe-shell/README.md) — Native Rust Kindle Scribe OS (`hermes-shell`)
+- [docs/ARCHANUM.md](docs/ARCHANUM.md) — Install and set up Archanum on a Kindle Scribe
+- [scribe-shell/README.md](scribe-shell/README.md) — Building Archanum (`hermes-shell`) from source
 - [koreader/README.md](koreader/README.md) — Native KOReader Lua plugins (`hermes-deck`, `notebook`, `artstudio`)
 - [scripts/scribe-review/README.md](scripts/scribe-review/README.md) — Two-way Website-to-Kindle-Scribe capture & redline CLI
 - [kindle-plugin/README.md](kindle-plugin/README.md) — Hermes platform adapter documentation

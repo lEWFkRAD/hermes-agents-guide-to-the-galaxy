@@ -1,12 +1,16 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LivePageStore, createLivePageTemplate, normalizeLivingOrigin, renderLivingDocument } from "./lib/live-page.mjs";
 import { LiveInkStore } from "./lib/live-page-ink.mjs";
 import { LivePageJourneyStore } from "./lib/live-page-journey.mjs";
-import { createArtStudioStore, extractMediaPaths } from "./lib/art-studio.mjs";
+import { createArtProofs } from "./lib/art-proofs.mjs";
+import { createPictureService } from "./lib/picture-service.mjs";
+import { createStoryService, storyRoute, createTeller } from "./lib/story-service.mjs";
+import { createArtStudioStore, decodeImageDataUrl, extractMediaPaths } from "./lib/art-studio.mjs";
 import { createBuilderPagesStore, extractHtmlFromReply } from "./lib/builder-pages.mjs";
 import { createFleetHostRegistry } from "./lib/fleet-hosts.mjs";
 import {
@@ -25,6 +29,10 @@ import {
   renderExecutiveDailyAgendaHtml
 } from "./lib/newspaper.mjs";
 import { createSheetsStore } from "./lib/sheets-store.mjs";
+import { createTodayStore } from "./lib/today.mjs";
+import { createReviewDesk } from "./lib/review-desk.mjs";
+import { createPaperPages } from "./lib/paper-pages.mjs";
+import { createSendOnce } from "./lib/send-once.mjs";
 import { createPaperAttachmentsStore } from "./lib/paper-attachments.mjs";
 import { createSiteReviewStore } from "./lib/site-review.mjs";
 import { createReaderStore } from "./lib/reader-store.mjs";
@@ -35,6 +43,7 @@ import {
   parseGeneratedConnections,
   parseGeneratedCrossword
 } from "./lib/games-ai.mjs";
+import { createGameHelper } from "./lib/games-play.mjs";
 import { createLivePagePngRenderer } from "./lib/live-page-render.mjs";
 import { createRemoteDesktopController } from "./lib/remote-desktop.mjs";
 import { acquireDataRootLock } from "./lib/data-root-lock.mjs";
@@ -89,9 +98,60 @@ const livePageStore = new LivePageStore(dataDir);
 const liveInkStore = new LiveInkStore(dataDir);
 const liveJourneyStore = new LivePageJourneyStore(dataDir);
 const artStudioStore = createArtStudioStore({ dataDir });
+const makePicture = createPictureService({ serviceUrl: process.env.DIARY_PICTURES_URL || "http://127.0.0.1:8127" });
+const artProofs = createArtProofs({
+  makePicture,
+  store: artStudioStore,
+  look: lookAtPicture,
+  log: entry => logSend(entry)
+});
+/** Set up at the first visit, when the settings below have been read. */
+let storyService = null;
+const stories = () => storyService ||= createStoryService({
+  dataDir,
+  novelHome: process.env.DIARY_NOVEL_OS_HOME || path.join(os.homedir(), "mcp-book-writing"),
+  novelData: process.env.DIARY_NOVEL_OS_DATA || "",
+  teller: { endpoint: directOcrEndpoint, model: directOcrModel, token: directOcrToken },
+  makePicture,
+  read: transcribeDirectPaperInk,
+  look: lookAtPicture,
+  log: entry => logSend(entry)
+});
+let gameHelper = null;
+const games = () => gameHelper ||= createGameHelper({
+  look: lookAtPicture,
+  ask: createTeller({ endpoint: directOcrEndpoint, model: directOcrModel, token: directOcrToken, timeoutMs: 50_000 })
+});
 const builderPagesStore = createBuilderPagesStore(dataDir);
 const newspaperStore = createNewspaperStore(dataDir, { hermesHome: notebookRuntime.hermesHome || "" });
 const sheetsStore = createSheetsStore(dataDir);
+const reviewDesk = createReviewDesk({ dataDir });
+const paperPages = createPaperPages({
+  dataDir,
+  read: picture => transcribeDirectPaperInk(`data:image/png;base64,${picture.toString("base64")}`),
+  log: entry => logSend(entry)
+});
+const sendOnce = createSendOnce();
+const todayStore = createTodayStore({
+  dataDir,
+  listReviews: () => reviewDesk.list(),
+  fetchWeather: fetchLocalWeather,
+  loadDeadlines: () => loadUpcomingDeadlines(notebookRuntime.hermesHome || ""),
+  listSessions: () => sessions,
+  askAgent: async ({ prompt, agentHost, dateKey }) => {
+    const reply = await callActiveAgentPrompt({
+      agentHost,
+      promptText: prompt,
+      sessionKey: `today-${dateKey}`,
+      maxTokens: 1200
+    });
+    return String(reply?.text || "");
+  }
+});
+// Have the morning's page ready before the tablet is picked up.
+setInterval(() => {
+  if (new Date().getHours() >= 5) todayStore.refreshIfStale();
+}, 20 * 60 * 1000).unref();
 const livePagePngRenderer = createLivePagePngRenderer({ dataDir });
 const remoteDesktop = createRemoteDesktopController({ dataDir, hermesHome: notebookRuntime.hermesHome || "" });
 const paperAttachmentsStore = createPaperAttachmentsStore(dataDir, { livePagePngRenderer });
@@ -647,7 +707,7 @@ function chatHeaders(token, sessionKey, extraHeaders = {}) {
   };
 }
 
-async function callChat({ endpoint, model, token, text, imageDataUrl, mode, history = [], sessionKey = "kindle-scribe-diary", extraHeaders = {}, intent = "", maxTokens = 900, temperature = 0.35 }) {
+async function callChat({ endpoint, model, token, text, imageDataUrl, mode, history = [], sessionKey = "kindle-scribe-diary", extraHeaders = {}, intent = "", maxTokens = 900, temperature = 0.35, reasoningEffort = "" }) {
   const response = await fetchWithTimeout(endpoint, {
     method: "POST",
     headers: chatHeaders(token, sessionKey, extraHeaders),
@@ -655,6 +715,7 @@ async function callChat({ endpoint, model, token, text, imageDataUrl, mode, hist
       model,
       temperature,
       max_tokens: maxTokens,
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       messages: buildMessages({ text, imageDataUrl, history, intent })
     })
   }, OUTBOUND_TIMEOUTS.chat, "model request");
@@ -672,6 +733,375 @@ async function callChat({ endpoint, model, token, text, imageDataUrl, mode, hist
   return { text: choiceText(json), endpoint, model, mode };
 }
 
+function createPaperDeltaFilter(emit, { onVisualStart = null } = {}) {
+  let prefixBuf = "";
+  let prefixResolved = false;
+  let skippingReasoningQuote = false;
+  let lineBuf = "";
+  let suppressMode = ""; // "" | "fence-html" | "raw-html" | "raw-svg"
+  let notifiedVisual = false;
+
+  const notifyVisual = (kind) => {
+    if (!notifiedVisual && onVisualStart) {
+      notifiedVisual = true;
+      onVisualStart(kind);
+    }
+  };
+
+  const emitLine = (lineWithNl) => {
+    const trimmed = lineWithNl.trim();
+    const lower = trimmed.toLowerCase();
+
+    if (suppressMode === "fence-html") {
+      if (/^```/.test(trimmed)) suppressMode = "";
+      return;
+    }
+    if (suppressMode === "raw-html") {
+      if (lower.includes("</html>")) suppressMode = "";
+      return;
+    }
+    if (suppressMode === "raw-svg") {
+      if (lower.includes("</svg>")) suppressMode = "";
+      return;
+    }
+
+    if (/^media\s*:/i.test(trimmed)) return;
+    if (/^```(?:html?|svg)\b/i.test(trimmed)) {
+      suppressMode = "fence-html";
+      notifyVisual(lower.includes("svg") ? "svg" : "html");
+      return;
+    }
+    if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
+      if (!lower.includes("</html>")) suppressMode = "raw-html";
+      notifyVisual("html");
+      return;
+    }
+    if (/^<svg\b/i.test(trimmed)) {
+      if (!lower.includes("</svg>")) suppressMode = "raw-svg";
+      notifyVisual("svg");
+      return;
+    }
+    emit(lineWithNl);
+  };
+
+  const maybeHoldPartialLine = (s) => {
+    const l = s.trimStart().toLowerCase();
+    if (!l) return false;
+    return (
+      "media:".startsWith(l) ||
+      l.startsWith("media:") ||
+      "```html".startsWith(l) ||
+      "```htm".startsWith(l) ||
+      "```svg".startsWith(l) ||
+      l.startsWith("```html") ||
+      l.startsWith("```svg") ||
+      "<!doctype html".startsWith(l) ||
+      l.startsWith("<!doctype") ||
+      "<html".startsWith(l) ||
+      l.startsWith("<html") ||
+      "<svg".startsWith(l) ||
+      l.startsWith("<svg")
+    );
+  };
+
+  const pushClean = (chunk) => {
+    if (!chunk) return;
+    lineBuf += chunk;
+    while (true) {
+      const nl = lineBuf.indexOf("\n");
+      if (nl >= 0) {
+        const oneLine = lineBuf.slice(0, nl + 1);
+        lineBuf = lineBuf.slice(nl + 1);
+        emitLine(oneLine);
+        continue;
+      }
+      if (suppressMode) {
+        // Still inside an HTML/SVG block; keep only a small tail so closing tags match if needed
+        if (lineBuf.length > 256) lineBuf = lineBuf.slice(-128);
+        return;
+      }
+      if (!maybeHoldPartialLine(lineBuf)) {
+        const out = lineBuf;
+        lineBuf = "";
+        if (out) emit(out);
+      }
+      return;
+    }
+  };
+
+  return {
+    push(delta) {
+      if (!delta) return;
+      if (prefixResolved && !skippingReasoningQuote) {
+        pushClean(delta);
+        return;
+      }
+      prefixBuf += delta;
+      if (skippingReasoningQuote) {
+        while (true) {
+          const nl = prefixBuf.indexOf("\n");
+          if (nl < 0) return;
+          const line = prefixBuf.slice(0, nl).trimStart();
+          if (!line || line.startsWith(">")) {
+            prefixBuf = prefixBuf.slice(nl + 1);
+            continue;
+          }
+          skippingReasoningQuote = false;
+          prefixResolved = true;
+          const rem = prefixBuf;
+          prefixBuf = "";
+          pushClean(rem);
+          return;
+        }
+      }
+      const trimmedLeft = prefixBuf.trimStart();
+      if (!trimmedLeft) return;
+      const lower = trimmedLeft.toLowerCase();
+      const maybeYouWrote = "you wrote:".startsWith(lower) || lower.startsWith("you wrote:");
+      const maybeReasoningQuote = trimmedLeft.startsWith(">");
+      if (!maybeYouWrote && !maybeReasoningQuote) {
+        prefixResolved = true;
+        const rem = prefixBuf;
+        prefixBuf = "";
+        pushClean(rem);
+        return;
+      }
+      const nl = prefixBuf.indexOf("\n");
+      if (nl >= 0) {
+        const firstLine = prefixBuf.slice(0, nl).trim();
+        if (/^you wrote:/i.test(firstLine)) {
+          prefixResolved = true;
+          const rem = prefixBuf.slice(nl + 1).replace(/^\r?\n+/, "");
+          prefixBuf = "";
+          if (rem) pushClean(rem);
+          return;
+        }
+        if (firstLine.startsWith(">") && /reasoning:/i.test(firstLine)) {
+          skippingReasoningQuote = true;
+          prefixBuf = prefixBuf.slice(nl + 1);
+          this.push("");
+          return;
+        }
+        prefixResolved = true;
+        const rem = prefixBuf;
+        prefixBuf = "";
+        pushClean(rem);
+        return;
+      }
+      if (prefixBuf.length > 220) {
+        prefixResolved = true;
+        const rem = prefixBuf;
+        prefixBuf = "";
+        pushClean(rem);
+      }
+    },
+    flush() {
+      if (prefixBuf && !skippingReasoningQuote) {
+        const rem = prefixBuf;
+        prefixBuf = "";
+        prefixResolved = true;
+        pushClean(rem);
+      }
+      if (lineBuf && !suppressMode) {
+        const rem = lineBuf;
+        lineBuf = "";
+        emitLine(rem);
+      } else {
+        lineBuf = "";
+      }
+    }
+  };
+}
+
+function formatToolProgressStatus(payload, agentLabel) {
+  if (!payload || typeof payload !== "object") return `${agentLabel} running tools…`;
+  const tool = String(payload.tool || payload.name || payload.tool_name || "").trim();
+  const phase = String(payload.status || payload.phase || payload.kind || "").trim().toLowerCase();
+  if (tool && (phase === "done" || phase === "complete" || phase === "completed")) {
+    return `${agentLabel} finishing ${tool}…`;
+  }
+  if (tool) return `${agentLabel} running ${tool}…`;
+  const txt = String(payload.text || payload.message || "").trim();
+  return txt ? txt.slice(0, 80) : `${agentLabel} running tools…`;
+}
+
+async function callChatStream({
+  endpoint,
+  model,
+  token,
+  text,
+  imageDataUrl,
+  mode,
+  history = [],
+  sessionKey = "kindle-scribe-diary",
+  extraHeaders = {},
+  intent = "",
+  maxTokens = 1600,
+  temperature = 0.35,
+  reasoningEffort = "",
+  agentLabel = "Hermes",
+  signal = null,
+  onDelta = null,
+  onStatus = null
+}) {
+  const timeoutSig = AbortSignal.timeout(OUTBOUND_TIMEOUTS.stream);
+  const combinedSignal = signal && typeof AbortSignal.any === "function"
+    ? AbortSignal.any([timeoutSig, signal])
+    : (signal || timeoutSig);
+
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        ...chatHeaders(token, sessionKey, extraHeaders),
+        accept: "text/event-stream, application/json"
+      },
+      body: JSON.stringify({
+        model,
+        temperature,
+        max_tokens: maxTokens,
+        stream: true,
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        messages: buildMessages({ text, imageDataUrl, history, intent })
+      }),
+      signal: combinedSignal
+    });
+  } catch (error) {
+    if (signal?.aborted) {
+      const abortErr = new Error("Client cancelled stream");
+      abortErr.aborted = true;
+      throw abortErr;
+    }
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new Error(`model stream timed out after ${OUTBOUND_TIMEOUTS.stream} ms`, { cause: error });
+    }
+    throw error;
+  }
+
+  const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+  if (!response.ok) {
+    const raw = await response.text().catch(() => "");
+    let msg = `Model returned ${response.status}: ${raw.slice(0, 600)}`;
+    try {
+      const j = JSON.parse(raw);
+      if (j?.error?.message) msg = j.error.message;
+    } catch { /* keep raw */ }
+    throw new Error(msg);
+  }
+
+  // Graceful fallback if upstream ignores stream:true and returns plain JSON
+  if (!contentType.includes("text/event-stream") || !response.body) {
+    const raw = await response.text();
+    let json;
+    try { json = JSON.parse(raw); } catch {
+      throw new Error(`Model returned ${response.status}: ${raw.slice(0, 600)}`);
+    }
+    const full = choiceText(json);
+    if (full && onDelta) onDelta(full);
+    return { text: full, endpoint, model, mode };
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let currentEvent = "";
+  let fullText = "";
+  let sawReasoningStatus = false;
+  let reasoningBuf = "";
+  let lastReasoningEmit = 0;
+
+  const extractReasoningSnippet = (raw) => {
+    const clean = String(raw || "")
+      .replace(/[*`#_>]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (clean.length < 8) return "";
+    // Prefer the latest sentence/clause so the status strip follows active thought progression
+    const parts = clean.split(/(?<=[.!?;:\n])\s+/).filter(s => s.length >= 8);
+    const tail = parts.length ? parts[parts.length - 1] : clean;
+    if (tail.length <= 44) return tail;
+    const cut = tail.slice(0, 44).replace(/\s+\S*$/, "").trim();
+    return cut.length >= 10 ? cut : tail.slice(0, 44).trim();
+  };
+
+  const processLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line) {
+      currentEvent = "";
+      return;
+    }
+    if (line.startsWith(":")) return; // SSE keepalive comment
+    if (line.startsWith("event:")) {
+      currentEvent = line.slice(6).trim();
+      return;
+    }
+    if (!line.startsWith("data:")) return;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === "[DONE]") return;
+
+    let parsed;
+    try { parsed = JSON.parse(dataStr); } catch { return; }
+
+    if (currentEvent === "hermes.tool.progress" || currentEvent === "hermes.status") {
+      if (onStatus) onStatus({ phase: "tool", text: formatToolProgressStatus(parsed, agentLabel) });
+      return;
+    }
+    if (parsed?.error?.message) {
+      throw new Error(String(parsed.error.message));
+    }
+    const delta = parsed?.choices?.[0]?.delta;
+    if (!delta || typeof delta !== "object") return;
+    if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+      reasoningBuf = (reasoningBuf + delta.reasoning_content).slice(-240);
+      const nowMs = Date.now();
+      if (!sawReasoningStatus) {
+        sawReasoningStatus = true;
+        lastReasoningEmit = nowMs;
+        if (onStatus) onStatus({ phase: "thinking", text: `${agentLabel} thinking…` });
+      } else if (nowMs - lastReasoningEmit >= 1100) {
+        const snippet = extractReasoningSnippet(reasoningBuf);
+        if (snippet && onStatus) {
+          lastReasoningEmit = nowMs;
+          onStatus({ phase: "thinking", text: `${agentLabel}: ${snippet}…` });
+        }
+      }
+    }
+    if (typeof delta.content === "string" && delta.content) {
+      fullText += delta.content;
+      if (onDelta) onDelta(delta.content);
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nlIdx;
+      while ((nlIdx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nlIdx);
+        buf = buf.slice(nlIdx + 1);
+        processLine(line);
+      }
+    }
+    buf += decoder.decode();
+    if (buf.trim()) {
+      for (const line of buf.split("\n")) processLine(line);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    if (signal?.aborted) {
+      const abortErr = new Error("Client cancelled stream");
+      abortErr.aborted = true;
+      throw abortErr;
+    }
+    throw error;
+  }
+
+  return { text: fullText, endpoint, model, mode };
+}
+
 async function transcribeTesseractInk(imageDataUrl) {
   if (!tesseractOcrUrl || !imageDataUrl) return null;
   const started = Date.now();
@@ -686,7 +1116,102 @@ async function transcribeTesseractInk(imageDataUrl) {
   const data = await resp.json();
   const text = normalizeKindleTranscription(String(data?.text || "").trim());
   if (!text) return null;
-  return { kind: "text", text, durationMs: Date.now() - started };
+  return { kind: "text", text, durationMs: Date.now() - started, engine: "tesseract" };
+}
+
+function parseDirectOcrJson(raw) {
+  const cleaned = String(raw || "")
+    .replace(/```json\s*/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  if (!cleaned) return null;
+  // Scan candidate {...} slices from last '{' backwards so preamble text or
+  // quoted examples before the final JSON payload never break parsing.
+  const endIdx = cleaned.lastIndexOf("}");
+  if (endIdx < 0) return null;
+  let searchFrom = endIdx;
+  while (searchFrom >= 0) {
+    const startIdx = cleaned.lastIndexOf("{", searchFrom);
+    if (startIdx < 0) break;
+    try {
+      const parsed = JSON.parse(cleaned.slice(startIdx, endIdx + 1));
+      if (parsed && (parsed.kind === "text" || parsed.kind === "drawing")) {
+        return {
+          kind: parsed.kind,
+          text: normalizeKindleTranscription(String(parsed.text || "").trim())
+        };
+      }
+    } catch {
+      /* keep scanning backwards for the enclosing JSON object */
+    }
+    searchFrom = startIdx - 1;
+  }
+  return null;
+}
+
+function isTransientVisionDeferral(status, detail = "") {
+  if (status === 429 || status === 503) return true;
+  return /thermal|defer|busy|overload|rate.?limit/i.test(String(detail || ""));
+}
+
+async function postDirectOcrCompletion({ systemPrompt, userPrompt, imageDataUrl, maxTokens = 768, timeoutMs = 25_000 }) {
+  const payload = JSON.stringify({
+    model: directOcrModel,
+    temperature: 0.0,
+    max_tokens: maxTokens,
+    reasoning_effort: "none",
+    messages: [
+      { role: "system", content: systemPrompt },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: userPrompt },
+          { type: "image_url", image_url: { url: imageDataUrl } }
+        ]
+      }
+    ]
+  });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const resp = await fetchWithTimeout(directOcrEndpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(directOcrToken ? { authorization: `Bearer ${directOcrToken}` } : {})
+      },
+      body: payload
+    }, timeoutMs, "direct OCR request");
+    const bodyText = await resp.text();
+    if (!resp.ok) {
+      if (attempt === 0 && isTransientVisionDeferral(resp.status, bodyText)) {
+        await new Promise(resolve => setTimeout(resolve, 800));
+        continue;
+      }
+      const err = new Error(`Direct OCR HTTP ${resp.status}: ${bodyText.slice(0, 220)}`);
+      err.transient = isTransientVisionDeferral(resp.status, bodyText);
+      throw err;
+    }
+    const data = JSON.parse(bodyText);
+    const choice = data?.choices?.[0];
+    const msgContent = choice?.message?.content;
+    const raw = Array.isArray(msgContent)
+      ? msgContent.map(p => p?.text || p?.content || "").join("\n").trim()
+      : String(msgContent || "").trim();
+    return { raw, finishReason: String(choice?.finish_reason || "") };
+  }
+  return { raw: "", finishReason: "" };
+}
+
+/** One short answer about a picture from the vision model. Empty when none is set up. */
+async function lookAtPicture(png, question) {
+  if (!directOcrEndpoint) return "";
+  const { raw } = await postDirectOcrCompletion({
+    systemPrompt: "You look at drawings and answer in one short line, without a preamble.",
+    userPrompt: question,
+    imageDataUrl: `data:image/png;base64,${png.toString("base64")}`,
+    maxTokens: 80,
+    timeoutMs: 12_000
+  });
+  return raw.split("\n")[0].trim();
 }
 
 async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "") {
@@ -697,57 +1222,58 @@ async function transcribeDirectPaperInk(imageDataUrl, lastAssistantSnippet = "")
       ? ` Previous assistant reply (for disambiguating short/messy words only): "${lastAssistantSnippet.slice(0, 220)}"`
       : "";
     const systemPrompt = [
-      "Read this Kindle Scribe e-ink stylus input.",
-      "If it is handwritten words/text (even messy, cursive, or a single short word like 'png' or 'yes'), output ONLY raw JSON: {\"kind\":\"text\",\"text\":\"<exact transcription>\"}.",
-      "If it is a sketch, drawing, picture, diagram, or visual markup over a document (not just handwritten words), output ONLY raw JSON: {\"kind\":\"drawing\",\"text\":\"<any handwritten words if present, else empty>\"}.",
+      "You are a precision handwriting transcriber for a Kindle Scribe e-ink stylus notebook.",
+      "Read EVERY handwritten line carefully left-to-right, top-to-bottom.",
+      "Preserve line breaks (\\n), abbreviations (such as w/, RN, @, &, #, $, ->), punctuation, numbers, and proper names verbatim.",
+      `Common notebook terms include Hermes, Modesty, checklist, agenda, project, meeting, D&D.${ocrVocabHint ? ` Custom domain terms: ${ocrVocabHint}.` : ""}`,
+      "If the ink is handwritten words/text (even fast, messy, cursive, or a single short word like 'png' or 'yes'), output ONLY one raw JSON object with no preamble: {\"kind\":\"text\",\"text\":\"<exact transcription>\"}.",
+      "If it is primarily a sketch, drawing, picture, diagram, or visual markup over a document (not just handwritten words), output ONLY one raw JSON object: {\"kind\":\"drawing\",\"text\":\"<any handwritten words if present, else empty>\"}.",
       "Never answer the note. Output ONLY valid JSON.",
       ctxHint
     ].filter(Boolean).join(" ");
     try {
-      const resp = await fetchWithTimeout(directOcrEndpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(directOcrToken ? { authorization: `Bearer ${directOcrToken}` } : {})
-        },
-        body: JSON.stringify({
-          model: directOcrModel,
-          temperature: 0.0,
-          max_tokens: 220,
-          messages: [
-            { role: "system", content: systemPrompt },
-            {
-              role: "user",
-              content: [
-                { type: "text", text: "Transcribe or classify:" },
-                { type: "image_url", image_url: { url: imageDataUrl } }
-              ]
-            }
-          ]
-        })
-      }, 15_000, "direct OCR request");
-      if (!resp.ok) throw new Error(`Direct OCR HTTP ${resp.status}`);
-      const data = await resp.json();
-      const msgContent = data?.choices?.[0]?.message?.content;
-      const raw = Array.isArray(msgContent)
-        ? msgContent.map(p => p?.text || p?.content || "").join("\n").trim()
-        : String(msgContent || "").trim();
-      const startIdx = raw.indexOf("{");
-      const endIdx = raw.lastIndexOf("}");
-      if (startIdx >= 0 && endIdx > startIdx) {
-        const parsed = JSON.parse(raw.slice(startIdx, endIdx + 1));
-        if (parsed.kind === "text" || parsed.kind === "drawing") {
-          const kind = parsed.kind;
-          const text = normalizeKindleTranscription(String(parsed.text || "").trim());
-          return { kind, text, durationMs: Date.now() - started };
-        }
+      const first = await postDirectOcrCompletion({
+        systemPrompt,
+        userPrompt: "Transcribe or classify:",
+        imageDataUrl,
+        maxTokens: 768,
+        timeoutMs: 25_000
+      });
+      const parsed = parseDirectOcrJson(first.raw);
+      if (parsed && (parsed.kind === "drawing" || parsed.text)) {
+        return { kind: parsed.kind, text: parsed.text, durationMs: Date.now() - started, engine: "vision" };
+      }
+      logSend({
+        kind: "direct-ocr-retry",
+        finishReason: first.finishReason,
+        rawChars: first.raw.length,
+        preview: first.raw.slice(0, 80)
+      });
+      // Fallback pass with a dead-simple verbatim prompt (no JSON formatting overhead)
+      // so we never drop down to printed-text Tesseract when the VLM is healthy.
+      const plain = await postDirectOcrCompletion({
+        systemPrompt: "Transcribe all handwritten text in this Kindle Scribe image verbatim, preserving line breaks, symbols, numbers, and abbreviations (w/, RN, @, &, #). Output ONLY the transcribed text with no commentary, quotes, or reply. If there is no handwriting, output nothing.",
+        userPrompt: "Transcribe:",
+        imageDataUrl,
+        maxTokens: 768,
+        timeoutMs: 25_000
+      });
+      const plainText = normalizeKindleTranscription(
+        unwrapVisionTranscription(plain.raw).replace(/^```[a-z]*\s*|\s*```$/gi, "").replace(/^['"]|['"]$/g, "").trim()
+      );
+      if (plainText) {
+        return { kind: "text", text: plainText, durationMs: Date.now() - started, engine: "vision-plain" };
       }
     } catch (err) {
-      directOcrDownUntil = Date.now() + 60_000;
-      logSend({ kind: "direct-ocr-fallback", error: err.message });
+      if (!err?.transient) directOcrDownUntil = Date.now() + 15_000;
+      logSend({ kind: "direct-ocr-fallback", error: err.message, transient: Boolean(err?.transient) });
     }
+    // When direct vision OCR is configured but temporarily unavailable, return null
+    // so handleSend passes the raw ink PNG directly to the multimodal brain rather
+    // than replacing clean handwriting with garbled Tesseract output.
+    return null;
   }
-  if (tesseractOcrUrl) {
+  if (!directOcrEndpoint && tesseractOcrUrl) {
     try {
       return await transcribeTesseractInk(imageDataUrl);
     } catch (err) {
@@ -764,7 +1290,8 @@ async function cleanHandwritingTranscription(rawText) {
     body: JSON.stringify({
       model: ocrCleanupModel,
       temperature: 0,
-      max_tokens: 180,
+      max_tokens: 512,
+      reasoning_effort: "none",
       messages: [
         {
           role: "system",
@@ -946,7 +1473,8 @@ async function reconcileHandwritingReadings(readings) {
     body: JSON.stringify({
       model: ocrCleanupModel,
       temperature: 0,
-      max_tokens: 260,
+      max_tokens: 512,
+      reasoning_effort: "none",
       response_format: { type: "json_object" },
       messages: [
         {
@@ -1097,6 +1625,20 @@ function withLiveState(task) {
   });
   liveStateQueue = run.catch(() => {});
   return run;
+}
+
+// Keep what an agent published so it waits on the review desk.
+function recordForReview(page) {
+  try {
+    reviewDesk.record({
+      title: page?.title,
+      html: livePageStore.document(),
+      origin: page?.origin,
+      revision: page?.revision
+    });
+  } catch (error) {
+    logSend({ kind: "review-desk-record", ok: false, error: error.message });
+  }
 }
 
 function publishLivePage(input, options = {}) {
@@ -1334,6 +1876,8 @@ async function handleLivePageApi(req, res) {
         },
         { sourceHtml: captured.html }
       );
+      // Only an agent's capture goes to the desk, not one the owner asked for on the tablet.
+      if (localArtPublishOk(req)) recordForReview(page);
       logSend({
         kind: "live-page-url-publish",
         url: targetUrl.slice(0, 140),
@@ -1489,6 +2033,7 @@ async function handleLivePageApi(req, res) {
       const body = JSON.parse(await readBody(req, 1_000_000) || "{}");
       const input = body.page && typeof body.page === "object" ? body.page : body;
       const page = await publishLivePage(input, { preserveOrigin: body.preserveOrigin === true });
+      recordForReview(page);
       logSend({ kind: "live-page-publish", revision: page.revision, title: page.title, origin: page.origin || undefined });
       send(res, 200, JSON.stringify({ ok: true, page }), "application/json; charset=utf-8", {
         etag: `"${page.revision}"`
@@ -1506,11 +2051,27 @@ async function handleLivePageApi(req, res) {
 }
 
 async function handleSend(req, res) {
+  const sent = { note: null };
+  try {
+    await answerSend(req, res, sent);
+  } finally {
+    sent.note?.release?.();
+  }
+}
+
+async function answerSend(req, res, sent) {
   let liveInkClaimId = "";
   let liveDomAnchors = [];
   let livePageSnapshot = null;
   try {
     const body = JSON.parse(await readBody(req));
+    const note = sendOnce.claim(body.sendId);
+    if (note?.earlier !== undefined) {
+      const answer = await note.earlier;
+      send(res, answer ? 200 : 502, JSON.stringify(answer || { ok: false, error: "The first try of this note failed. Send it again", retryable: true }));
+      return;
+    }
+    sent.note = note;
     const target = "hermes";
     const hasInk = typeof body.imageDataUrl === "string" && body.imageDataUrl.startsWith("data:image/");
     const imageBytes = hasInk ? imageBytesFromDataUrl(body.imageDataUrl) : 0;
@@ -1624,23 +2185,56 @@ async function handleSend(req, res) {
       let directMode = hasInk ? "vision" : "text";
       let directTranscribed = "";
       let directOcrMs = 0;
+      let directOcrEngine = "";
+
+      const wantNdjson = body.stream === "ndjson" || body.streamFormat === "ndjson";
+      const wantStream = !wantNdjson && body.stream === true;
+      const streamAbort = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) streamAbort.abort();
+      });
+      const emitNdjson = (obj) => {
+        if (!wantNdjson || res.writableEnded || streamAbort.signal.aborted) return;
+        if (!res.headersSent) {
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson; charset=utf-8",
+            "cache-control": "no-store",
+            "x-accel-buffering": "no"
+          });
+        }
+        try {
+          res.write(JSON.stringify(obj) + "\n");
+        } catch { /* client closed */ }
+      };
+      if (wantNdjson) {
+        emitNdjson({
+          type: "meta",
+          sessionId: session.id,
+          hermesThreadId: session.channelThreadId,
+          agent: activeAgentLabel
+        });
+      }
 
       // Fast local OCR-to-text pass for Paper handwriting:
       // Turns handwritten words into pure conversational text (identical to typing!) so Hermes
       // keeps smooth conversational flow & full text history, while still passing the raw image
       // whenever the user drew a sketch, diagram, or marked up an attached document!
       if (hasInk && !isBuilderReq && !isLivePageSource && !body.text && (directOcrEndpoint || tesseractOcrUrl)) {
+        emitNdjson({ type: "status", phase: "ocr", text: "Reading handwriting…" });
         const lastAssistant = [...priorHistory].reverse().find(m => m.role === "assistant")?.content || "";
         try {
           const ocr = await transcribeDirectPaperInk(body.imageDataUrl, lastAssistant);
           if (ocr) {
             directOcrMs = ocr.durationMs;
+            directOcrEngine = ocr.engine || "vision";
             if (ocr.kind === "text" && ocr.text) {
               directTranscribed = ocr.text;
               directImageUrl = "";
               directMode = "text";
+              emitNdjson({ type: "ocr", text: directTranscribed, mode: "text" });
             } else if (ocr.kind === "drawing") {
               directTranscribed = ocr.text ? `${ocr.text} [sketch]` : "[hand-drawn sketch]";
+              emitNdjson({ type: "ocr", text: directTranscribed, mode: "drawing" });
             }
           }
         } catch (ocrErr) {
@@ -1703,10 +2297,14 @@ async function handleSend(req, res) {
       }
       if (!promptText && !directImageUrl) {
         if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
-        send(res, 400, JSON.stringify({ ok: false, error: "Nothing to send" }));
+        if (wantNdjson) {
+          emitNdjson({ type: "error", error: "Nothing to send" });
+          res.end();
+        } else {
+          send(res, 400, JSON.stringify({ ok: false, error: "Nothing to send" }));
+        }
         return;
       }
-      const wantStream = body.stream === true;
       const sendDirectStreamHeader = () => {
         if (!wantStream || res.headersSent) return;
         res.writeHead(200, {
@@ -1733,24 +2331,74 @@ async function handleSend(req, res) {
         if (liveInkClaimId) {
           await withLiveState(() => liveInkStore.markDispatched(liveInkClaimId));
         }
-        const directRes = await callChat({
-          endpoint: activeEndpoint,
-          model: activeModel,
-          token: activeToken,
-          sessionKey: directSessionKey,
-          extraHeaders: directExtraHeaders,
-          text: promptText,
-          imageDataUrl: directImageUrl,
-          history: priorHistory,
-          mode: directMode,
-          intent: isJournalReq ? "journal" : (isPageReply ? "page-reply" : (body.intent || "")),
-          maxTokens: (isBuilderReq || isPageReply) ? 8192 : 900
-        });
+
+        const shouldStreamUpstream = (wantNdjson || wantStream) && !isBuilderReq && !isPageReply;
+        let streamedVisibleChars = 0;
+        let directRes;
+        if (shouldStreamUpstream) {
+          emitNdjson({
+            type: "status",
+            phase: "thinking",
+            text: directMode === "vision"
+              ? `${activeAgentLabel} looking at sketch…`
+              : `${activeAgentLabel} thinking…`
+          });
+          const deltaFilter = createPaperDeltaFilter((cleanChunk) => {
+            if (!cleanChunk || streamAbort.signal.aborted) return;
+            streamedVisibleChars += cleanChunk.length;
+            if (wantNdjson) {
+              emitNdjson({ type: "delta", text: cleanChunk });
+            } else if (wantStream && !res.writableEnded) {
+              res.write(cleanChunk);
+            }
+          }, {
+            onVisualStart: (kind) => {
+              const label = kind === "svg" ? "Drawing SVG diagram…" : "Building HTML visual…";
+              emitNdjson({ type: "status", phase: "html", text: label });
+            }
+          });
+          directRes = await callChatStream({
+            endpoint: activeEndpoint,
+            model: activeModel,
+            token: activeToken,
+            sessionKey: directSessionKey,
+            extraHeaders: directExtraHeaders,
+            text: promptText,
+            imageDataUrl: directImageUrl,
+            history: priorHistory,
+            mode: directMode,
+            intent: isJournalReq ? "journal" : (isPageReply ? "page-reply" : (body.intent || "")),
+            maxTokens: 8192,
+            agentLabel: activeAgentLabel,
+            signal: streamAbort.signal,
+            onDelta: (chunk) => deltaFilter.push(chunk),
+            onStatus: (st) => emitNdjson({ type: "status", phase: st.phase || "status", text: st.text })
+          });
+          deltaFilter.flush();
+        } else {
+          if (wantNdjson) {
+            emitNdjson({ type: "status", phase: "thinking", text: `${activeAgentLabel} drafting…` });
+          }
+          directRes = await callChat({
+            endpoint: activeEndpoint,
+            model: activeModel,
+            token: activeToken,
+            sessionKey: directSessionKey,
+            extraHeaders: directExtraHeaders,
+            text: promptText,
+            imageDataUrl: directImageUrl,
+            history: priorHistory,
+            mode: directMode,
+            intent: isJournalReq ? "journal" : (isPageReply ? "page-reply" : (body.intent || "")),
+            maxTokens: (isBuilderReq || isPageReply) ? 8192 : 4096
+          });
+        }
         let replyText = (directRes.text || "").trim();
         if (!replyText) {
           if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
           const emsg = "Hermes returned an empty reply";
-          if (wantStream) { res.write(RS + JSON.stringify({ error: emsg })); res.end(); }
+          if (wantNdjson) { emitNdjson({ type: "error", error: emsg }); res.end(); }
+          else if (wantStream) { res.write(RS + JSON.stringify({ error: emsg })); res.end(); }
           else send(res, 502, JSON.stringify({ ok: false, error: emsg }));
           return;
         }
@@ -1774,10 +2422,24 @@ async function handleSend(req, res) {
         let paperAttachments = [];
         if (!isBuilderReq && !isLivePageSource) {
           try {
+            if (/```(?:html?|svg)\b|<!doctype\s+html\b|<html\b|<svg\b|\.html?\b|MEDIA:/i.test(replyText)) {
+              emitNdjson({ type: "status", phase: "render", text: "Rendering HTML card…" });
+            }
             const mediaOut = await paperAttachmentsStore.extractAndImportFromReply(replyText);
             if (mediaOut.attachments.length > 0) {
               paperAttachments = mediaOut.attachments;
               replyText = mediaOut.cleanText || "";
+            } else if (pageChanged) {
+              // If the agent updated the Live Page via tool call while chatting on Paper,
+              // also drop the rendered HTML card right onto the Paper sheet!
+              const liveHtml = await withLiveState(() => livePageStore.document());
+              if (liveHtml && String(liveHtml).trim().length > 40) {
+                emitNdjson({ type: "status", phase: "render", text: "Rendering HTML card…" });
+                const att = await paperAttachmentsStore.importFromHtml(liveHtml, {
+                  title: afterPage?.title || "HTML Page"
+                });
+                paperAttachments = [att];
+              }
             }
           } catch {
             /* keep prose reply if attachment extraction fails */
@@ -1798,6 +2460,8 @@ async function handleSend(req, res) {
           routedOrigin: pageOrigin || undefined
         };
         if (liveInkClaimId) await withLiveState(() => liveInkStore.completeSend(liveInkClaimId, directPayload));
+        if (isLivePageSource && currentLiveMeta?.revision) reviewDesk.markAnswered(livePageRevision || currentLiveMeta.revision);
+        sent.note?.finish(directPayload);
         await commitSession(replyText, body.text || extractedHandwriting || "[handwritten note]");
         logSend({
           kind: "send",
@@ -1806,6 +2470,8 @@ async function handleSend(req, res) {
           sessionId: pageOrigin?.sessionId || session.id,
           routedOrigin: pageOrigin || undefined,
           mode: directMode,
+          streamed: shouldStreamUpstream,
+          ocrEngine: directOcrEngine || (directMode === "vision" ? "brain-vision" : ""),
           ocrMs: directOcrMs,
           ocrText: directTranscribed ? directTranscribed.slice(0, 80) : "",
           imageBytes,
@@ -1814,8 +2480,13 @@ async function handleSend(req, res) {
           pageChanged,
           durationMs: Date.now() - startedDirect
         });
-        if (wantStream) {
-          res.write(replyText);
+        if (wantNdjson) {
+          emitNdjson({ type: "done", ...directPayload });
+          res.end();
+        } else if (wantStream) {
+          if (streamedVisibleChars === 0 && replyText) {
+            res.write(replyText);
+          }
           res.write(RS + JSON.stringify({
             title: session.title,
             pageChanged,
@@ -1827,9 +2498,17 @@ async function handleSend(req, res) {
         }
       } catch (error) {
         if (liveInkClaimId) await withLiveState(() => liveInkStore.releaseSend(liveInkClaimId)).catch(() => {});
+        if (error?.aborted || streamAbort.signal.aborted) {
+          logSend({ kind: "send-cancelled", target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct" });
+          if (!res.writableEnded) res.end();
+          return;
+        }
         logSend({ kind: "error", target: useFleetRemote ? `fleet:${resolvedFleetHost.id}` : "hermes-direct", error: error.message });
         const emsg = `${activeAgentLabel}: ${error.message}`;
-        if (wantStream) {
+        if (wantNdjson) {
+          emitNdjson({ type: "error", error: emsg, retryable: true, inkPreserved: !!liveInkClaimId });
+          res.end();
+        } else if (wantStream) {
           sendDirectStreamHeader();
           res.write(RS + JSON.stringify({ error: emsg, retryable: true, inkPreserved: !!liveInkClaimId }));
           res.end();
@@ -1855,33 +2534,37 @@ async function handleSend(req, res) {
           if (skipPrimaryVision) {
             throw new Error("vision circuit open");
           }
-          // Run both independent vision OCR passes in PARALLEL (~2x faster than sequential!)
-          const [vis, secondVision] = await Promise.all([
-            callChat({
-              endpoint: defaultVisionEndpoint,
-              model: defaultVisionModel,
-              token: visionToken,
-              sessionKey: visionSessionKey,
-              text: isLivePageSource
-                ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
-                : `Transcribe the handwriting exactly. Output only the transcription. Preserve proper names, acronyms, and numbers verbatim.${ocrVocabHint ? ` Domain vocabulary hint: ${ocrVocabHint}.` : ""}`,
-              imageDataUrl: body.imageDataUrl,
-              mode: "vision",
-              maxTokens: 256,
-              temperature: 0.1
-            }),
-            callChat({
-              endpoint: defaultVisionEndpoint,
-              model: defaultVisionModel,
-              token: visionToken,
-              sessionKey: visionSessionKey,
-              text: "Independently transcribe this handwriting as ordinary conversational language. Pay special attention to short words, acronyms, ampersands, names, punctuation, and spaces between words. Output only your best complete reading. Do not answer the note.",
-              imageDataUrl: body.imageDataUrl,
-              mode: "vision",
-              maxTokens: 256,
-              temperature: 0.1
-            }).catch(() => ({ text: "" }))
-          ]);
+          // Single fast reasoning-off vision pass first; only run a second pass if empty
+          // or ambiguous, cutting GPU load and latency in half.
+          const vis = await callChat({
+            endpoint: defaultVisionEndpoint,
+            model: defaultVisionModel,
+            token: visionToken,
+            sessionKey: visionSessionKey,
+            text: isLivePageSource
+              ? "This ink was written over a Live Page. Transcribe all handwriting verbatim (preserving line breaks, abbreviations like w/, RN, @, &, #), then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output only the transcription and mark descriptions."
+              : `Transcribe all handwriting in this image verbatim, left-to-right, top-to-bottom. Preserve line breaks, abbreviations (w/, RN, @, &, #, $), numbers, and proper names.${ocrVocabHint ? ` Domain vocabulary hint: ${ocrVocabHint}.` : ""} Output ONLY the transcription.`,
+            imageDataUrl: body.imageDataUrl,
+            mode: "vision",
+            maxTokens: 768,
+            temperature: 0.0,
+            reasoningEffort: "none"
+          });
+          const firstProbe = (vis.text || "").trim();
+          const secondVision = (!firstProbe || /\bD[B6T]D\b|\[\?\]/i.test(firstProbe))
+            ? await callChat({
+                endpoint: defaultVisionEndpoint,
+                model: defaultVisionModel,
+                token: visionToken,
+                sessionKey: visionSessionKey,
+                text: "Independently transcribe this handwriting verbatim as ordinary conversational language. Pay special attention to short words, abbreviations (w/, RN, @, &), acronyms, ampersands, names, punctuation, line breaks, and spaces between words. Output only your best complete reading. Do not answer the note.",
+                imageDataUrl: body.imageDataUrl,
+                mode: "vision",
+                maxTokens: 768,
+                temperature: 0.0,
+                reasoningEffort: "none"
+              }).catch(() => ({ text: "" }))
+            : { text: "" };
           visionEndpointDownUntil = 0;
           const visionOutput = (vis.text || "").trim();
           const quotedTranscription = visionOutput.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
@@ -1912,7 +2595,9 @@ async function handleSend(req, res) {
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           if (msg !== "vision circuit open") {
-            visionEndpointDownUntil = Date.now() + 60_000;
+            if (!isTransientVisionDeferral(0, msg)) {
+              visionEndpointDownUntil = Date.now() + 15_000;
+            }
             logSend({
               kind: "ocr_error",
               target: "hermes",
@@ -1931,12 +2616,13 @@ async function handleSend(req, res) {
                 token: hermesToken,
                 sessionKey: `${visionSessionKey}-fallback`,
                 text: isLivePageSource
-                  ? "This ink was written over a Live Page. Transcribe all handwriting exactly, then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output ONLY the transcription and mark descriptions. Do not answer the note."
-                  : "Transcribe the handwriting in this image verbatim. Output ONLY the exact transcribed text with no commentary or reply.",
+                  ? "This ink was written over a Live Page. Transcribe all handwriting verbatim (preserving line breaks and symbols), then briefly describe any arrows, circles, underlines, or connectors and their approximate position. Output ONLY the transcription and mark descriptions. Do not answer the note."
+                  : "Transcribe all handwriting in this image verbatim, preserving line breaks, symbols, and abbreviations (w/, RN, @, &, #). Output ONLY the exact transcribed text with no commentary or reply.",
                 imageDataUrl: body.imageDataUrl,
                 mode: "vision",
-                maxTokens: 256,
-                temperature: 0.1
+                maxTokens: 768,
+                temperature: 0.0,
+                reasoningEffort: "none"
               });
               const fbRaw = (fb.text || "").trim();
               const fbQuoted = fbRaw.match(/^You wrote:\s*["“]([^"”\n]+)["”]/i);
@@ -2150,6 +2836,7 @@ async function handleSend(req, res) {
         routedOrigin: pageOrigin || undefined
       };
       if (liveInkClaimId) await withLiveState(() => liveInkStore.completeSend(liveInkClaimId, hermesResponse));
+        if (isLivePageSource && currentLiveMeta?.revision) reviewDesk.markAnswered(livePageRevision || currentLiveMeta.revision);
       await commitSession(result.text, noteText, rawTranscription, tags);
       logSend({
         kind: "send", target: "hermes", channel: true, sessionId: session.id,
@@ -2453,7 +3140,8 @@ async function handleGamesApi(req, res) {
         agentHost: body.agentHost,
         promptText,
         sessionKey: `games-gen-${kind}`,
-        maxTokens: 1200
+        // The model thinks first, and that counts too: with less room the puzzle was cut off in the middle.
+        maxTokens: 6000
       });
       const raw = String(aiRes.text || "");
       let puzzle;
@@ -2467,9 +3155,38 @@ async function handleGamesApi(req, res) {
       send(res, 200, JSON.stringify({ ok: true, kind, puzzle }));
       return;
     }
+    if (url.pathname === "/api/games/guess" && req.method === "POST") {
+      const { drawingDataUrl, word, wrong } = JSON.parse(await readBody(req, 8_000_000) || "{}");
+      send(res, 200, JSON.stringify({ ok: true, ...await games().guess({ png: decodeImageDataUrl(drawingDataUrl)?.buffer, word, wrong }) }));
+      return;
+    }
+    if (url.pathname === "/api/games/words" && req.method === "POST") {
+      const { topic } = JSON.parse(await readBody(req, 100_000) || "{}");
+      send(res, 200, JSON.stringify({ ok: true, ...await games().words({ topic }) }));
+      return;
+    }
     send(res, 404, JSON.stringify({ ok: false, error: "Unknown Games route" }));
   } catch (error) {
     send(res, Number(error.status) || 500, JSON.stringify({ ok: false, error: error.message }));
+  }
+}
+
+async function handleStoryApi(req, res) {
+  try {
+    const { json, png } = await storyRoute(stories(), {
+      method: req.method,
+      url: new URL(req.url, "http://diary.local"),
+      body: async () => JSON.parse(await readBody(req, 8_000_000) || "{}"),
+      picture: dataUrl => decodeImageDataUrl(dataUrl)?.buffer
+    });
+    if (png) {
+      res.writeHead(200, { "content-type": "image/png", "content-length": png.length, "cache-control": "no-store" });
+      res.end(png);
+      return;
+    }
+    send(res, 200, JSON.stringify({ ok: true, ...json }));
+  } catch (error) {
+    send(res, Number(error.status || error.statusCode) || 500, JSON.stringify({ ok: false, error: error.message }));
   }
 }
 
@@ -2826,6 +3543,56 @@ async function handleNewspaperApi(req, res) {
   const url = new URL(req.url, "http://diary.local");
   const pathname = url.pathname;
   try {
+    if (pathname === "/api/review" && req.method === "GET") {
+      send(res, 200, JSON.stringify({ ok: true, ...reviewDesk.list(livePageStore.metadata().revision) }));
+      return;
+    }
+
+    if (pathname === "/api/review/verdict" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const item = reviewDesk.setVerdict(body.id, String(body.verdict || ""));
+      if (item) logSend({ kind: "review-verdict", title: item.title, verdict: item.verdict });
+      send(res, item ? 200 : 404, JSON.stringify({ ok: Boolean(item), ...reviewDesk.list(livePageStore.metadata().revision) }));
+      return;
+    }
+
+    if (pathname === "/api/review/open" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const item = reviewDesk.get(body.id, body.version);
+      if (!item) {
+        send(res, 404, JSON.stringify({ ok: false, error: "That page is no longer on the desk" }));
+        return;
+      }
+      const page = await publishLivePage(
+        { html: item.html, title: item.title, ...(item.origin ? { origin: item.origin } : {}) },
+        { sourceHtml: item.html }
+      );
+      reviewDesk.markSeen(item.id, page.revision);
+      logSend({ kind: "review-open", title: item.title, version: item.viewing, revision: page.revision });
+      send(res, 200, JSON.stringify({ ok: true, page, viewing: item.viewing, ...reviewDesk.list(page.revision) }));
+      return;
+    }
+
+    if (pathname === "/api/review/dismiss" && req.method === "POST") {
+      const body = JSON.parse(await readBody(req, 20_000) || "{}");
+      const removed = reviewDesk.dismiss(body.id);
+      send(res, removed ? 200 : 404, JSON.stringify({ ok: removed, ...reviewDesk.list() }));
+      return;
+    }
+
+    if (pathname === "/api/today" && req.method === "GET") {
+      todayStore.refreshIfStale({ agentHost: String(req.headers["x-hermes-agent"] || "") });
+      send(res, 200, JSON.stringify(todayStore.snapshot()));
+      return;
+    }
+
+    if (pathname === "/api/today/refresh" && req.method === "POST") {
+      const snap = await todayStore.refresh({ agentHost: String(req.headers["x-hermes-agent"] || "") });
+      logSend({ kind: "today-refresh", agentOk: snap.agentOk, events: snap.events.length });
+      send(res, 200, JSON.stringify(snap));
+      return;
+    }
+
     if (pathname === "/api/xfeed" && req.method === "GET") {
       const feed = await loadXFeed();
       send(res, 200, JSON.stringify({ ok: true, ...feed, updatedAt: new Date().toISOString() }));
@@ -2995,6 +3762,15 @@ async function handlePaperAttachmentsApi(req, res) {
   const url = new URL(req.url, "http://127.0.0.1");
   const pathname = url.pathname;
   try {
+    if (pathname === "/api/paper/pages" && req.method === "GET") {
+      send(res, 200, JSON.stringify({ ok: true, pages: await paperPages.list() }));
+      return;
+    }
+    if (pathname.startsWith("/api/paper/pages/") && req.method === "PUT") {
+      const saved = await paperPages.put(pathname.slice("/api/paper/pages/".length), JSON.parse(await readBody(req, 24_000_000) || "{}"));
+      send(res, 200, JSON.stringify({ ok: true, ...saved }));
+      return;
+    }
     if (pathname === "/api/paper/files" && req.method === "GET") {
       const q = url.searchParams.get("q") || "";
       const files = await paperAttachmentsStore.listHostFiles({ query: q, limit: 40 });
@@ -3154,6 +3930,56 @@ async function handleSheetsApi(req, res) {
   }
 }
 
+/** Proofs of a sketch, reading a note on a picture, and changing one spot of it. */
+async function handleArtProofs(req, res, url) {
+  const route = `${req.method} ${url.pathname}`;
+  const ok = body => send(res, 200, JSON.stringify({ ok: true, ...body }));
+  if (route === "GET /api/art/proofs") return ok(artProofs.show(url.searchParams.get("round")));
+  if (route === "GET /api/art/proof") {
+    const picture = artProofs.picture(url.searchParams.get("round"), url.searchParams.get("style"));
+    res.writeHead(200, { "content-type": "image/png", "content-length": picture.length, "cache-control": "no-store" });
+    return res.end(picture);
+  }
+  if (req.method !== "POST") throw Object.assign(new Error("Unknown Art Studio route"), { status: 404 });
+  const body = JSON.parse(await readBody(req, 28_000_000) || "{}");
+  const image = name => {
+    const decoded = decodeImageDataUrl(body[name]);
+    if (!decoded) throw Object.assign(new Error(`${name} is not a picture`), { status: 400 });
+    return decoded.buffer;
+  };
+  switch (url.pathname) {
+    case "/api/art/proofs":
+      return ok(artProofs.start({ sketch: body.sketchDataUrl ? image("sketchDataUrl") : null, say: body.say, first: body.first }));
+    case "/api/art/proofs/stop":
+      artProofs.stop(body.round);
+      return ok({});
+    case "/api/art/keep":
+      return ok({ artwork: await artProofs.keep(body.round, body.style) });
+    case "/api/art/read": {
+      const read = await transcribeDirectPaperInk(body.noteDataUrl);
+      return ok({ text: String(read?.text || "").replace(/\s+/g, " ").trim() });
+    }
+    case "/api/art/change": {
+      const { picture, order } = await artProofs.change({
+        cut: image("cutDataUrl"),
+        mask: body.whole === true ? null : image("maskDataUrl"),
+        whole: body.whole === true,
+        marked: body.markedDataUrl ? image("markedDataUrl") : null,
+        want: body.want,
+        marks: body.marks === true,
+        place: String(body.place || "")
+      });
+      return ok({ order, cutDataUrl: `data:image/png;base64,${picture.toString("base64")}` });
+    }
+    case "/api/art/page": {
+      const { entry } = await artStudioStore.importArtworkDataUrl(body.pageDataUrl, { title: body.title, prompt: body.prompt });
+      return ok({ artwork: entry });
+    }
+    default:
+      throw Object.assign(new Error("Unknown Art Studio route"), { status: 404 });
+  }
+}
+
 async function handleArtStudioApi(req, res) {
   const url = new URL(req.url, "http://diary.local");
   const pathname = url.pathname;
@@ -3200,6 +4026,15 @@ async function handleArtStudioApi(req, res) {
       send(res, 200, JSON.stringify({ ok: true, artwork }));
     } catch (error) {
       send(res, Number(error.status) || 400, JSON.stringify({ ok: false, error: error.message }));
+    }
+    return;
+  }
+
+  if (/^\/api\/art\/(proofs?|proofs\/stop|keep|read|change|page)$/.test(pathname)) {
+    try {
+      await handleArtProofs(req, res, url);
+    } catch (error) {
+      send(res, Number(error.status) || 502, JSON.stringify({ ok: false, error: error.message }));
     }
     return;
   }
@@ -3727,6 +4562,14 @@ async function handleHttpRequest(req, res) {
     await handleFleetApi(req, res);
     return;
   }
+  if (requestPath === "/api/review" || requestPath.startsWith("/api/review/")) {
+    await handleNewspaperApi(req, res);
+    return;
+  }
+  if (requestPath === "/api/today" || requestPath.startsWith("/api/today/")) {
+    await handleNewspaperApi(req, res);
+    return;
+  }
   if (requestPath.startsWith("/api/xfeed")) {
     await handleNewspaperApi(req, res);
     return;
@@ -3749,6 +4592,10 @@ async function handleHttpRequest(req, res) {
   }
   if (requestPath.startsWith("/api/games/")) {
     await handleGamesApi(req, res);
+    return;
+  }
+  if (requestPath.startsWith("/api/story/")) {
+    await handleStoryApi(req, res);
     return;
   }
   if (requestPath.startsWith("/api/sheets")) {

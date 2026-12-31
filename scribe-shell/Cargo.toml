@@ -1,6 +1,6 @@
 [package]
 name = "hermes-shell"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native static ARMv7 e-ink shell for Hermes on Kindle Scribe"
 
@@ -14,7 +14,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
-opt-level = "z"
+# Drawing with the pen has to keep up on a slow processor, so speed goes before size.
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

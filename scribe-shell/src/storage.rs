@@ -11,19 +11,24 @@ pub struct CachedLiveMeta {
     pub revision: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PaperReply {
     pub text: String,
     pub start_y: i32,
     #[serde(default)]
     pub host: String,
+    #[serde(default)]
+    pub elapsed_ms: u32,
+    /// The note in the outbox whose answer comes here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting: String,
 }
 
 fn default_page_one() -> usize {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaperAttachment {
     pub id: String,
     #[serde(default)]
@@ -57,6 +62,62 @@ pub struct PaperPage {
     pub attachments: Vec<PaperAttachment>,
     #[serde(default)]
     pub sent_count: usize,
+    /// When something last changed on the page, in ms since 1970. 0 on pages from before this was kept.
+    #[serde(default)]
+    pub changed_ms: u64,
+    /// Changed since it was last written to the disk.
+    #[serde(skip)]
+    pub unsaved: bool,
+}
+
+impl PaperPage {
+    pub fn blank(number: usize) -> Self {
+        Self {
+            id: format!("page-{number}"),
+            title: format!("Page {number}"),
+            session_id: String::new(),
+            strokes: Vec::new(),
+            replies: Vec::new(),
+            attachments: Vec::new(),
+            sent_count: 0,
+            changed_ms: 0,
+            unsaved: false,
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.strokes.is_empty() && self.attachments.is_empty() && self.replies.iter().all(|r| r.text.trim().is_empty())
+    }
+
+    /// Notes a change, so the next save writes this page.
+    pub fn touch(&mut self) {
+        self.changed_ms = now_ms();
+        self.unsaved = true;
+    }
+
+    /// When the page was last written on, as well as it can be told. Older pages only know when
+    /// their conversation began, which its name starts with.
+    pub fn when_ms(&self) -> u64 {
+        if self.changed_ms > 0 {
+            return self.changed_ms;
+        }
+        let stamp = self.session_id.split('-').next().unwrap_or("");
+        u64::from_str_radix(stamp, 36).ok().filter(|ms| (1_600_000_000_000..4_000_000_000_000).contains(ms)).unwrap_or(0)
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Writes a file so that a power cut leaves the old one or the new one, never half of it.
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +128,13 @@ pub enum OutboxKind {
         intent: Option<String>,
         live_rev: String,
         png_file: Option<String>,
+        /// Who the note is for, the page it is on, and the name it is sent under.
+        #[serde(default)]
+        host: String,
+        #[serde(default)]
+        page_id: String,
+        #[serde(default)]
+        send_id: String,
     },
     Art {
         mode: String,
@@ -84,6 +152,19 @@ pub struct OutboxItem {
     pub payload: OutboxKind,
 }
 
+/// A note on its way into the outbox.
+#[derive(Default)]
+pub struct NoteToKeep<'a> {
+    pub text: Option<&'a str>,
+    pub png: Option<&'a [u8]>,
+    pub intent: Option<&'a str>,
+    pub live_rev: &'a str,
+    pub host: &'a str,
+    pub page_id: &'a str,
+    pub send_id: &'a str,
+}
+
+#[derive(Clone)]
 pub struct LocalStore {
     root: PathBuf,
 }
@@ -151,21 +232,88 @@ impl LocalStore {
         Vec::new()
     }
 
-    pub fn save_paper_pages(&self, pages: &[PaperPage]) {
-        let path = self.drafts_dir().join("paper_pages.json");
-        let tmp = self.drafts_dir().join("paper_pages.json.tmp");
-        if let Ok(raw) = serde_json::to_string(pages) {
-            if fs::write(&tmp, raw).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
+    fn paper_pages_dir(&self) -> PathBuf {
+        self.drafts_dir().join("paper-pages")
+    }
+
+    fn safe_page_filename(id: &str) -> String {
+        let safe: String = id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let stem = if safe.is_empty() { "page" } else { &safe };
+        format!("{stem}.json")
+    }
+
+    fn write_paper_page_file(&self, page: &PaperPage) -> bool {
+        let dir = self.paper_pages_dir();
+        let _ = fs::create_dir_all(&dir);
+        serde_json::to_vec(page).is_ok_and(|raw| write_whole(&dir.join(Self::safe_page_filename(&page.id)), &raw).is_ok())
+    }
+
+    fn write_paper_pages_index(&self, pages: &[PaperPage]) {
+        let path = self.paper_pages_dir().join("index.json");
+        let ids: Vec<&str> = pages.iter().map(|p| p.id.as_str()).collect();
+        let Ok(raw) = serde_json::to_vec(&ids) else { return };
+        if fs::read(&path).ok().as_deref() != Some(&raw[..]) {
+            let _ = write_whole(&path, &raw);
         }
     }
 
+    /// Writes the pages that changed since the last time, each to a file of its own.
+    /// A page that could not be written stays marked, so the next save tries again.
+    pub fn save_paper_pages(&self, pages: &mut [PaperPage]) {
+        let dir = self.paper_pages_dir();
+        let _ = fs::create_dir_all(&dir);
+        for page in pages.iter_mut() {
+            if page.unsaved || !dir.join(Self::safe_page_filename(&page.id)).exists() {
+                page.unsaved = !self.write_paper_page_file(page);
+            }
+        }
+        self.write_paper_pages_index(pages);
+    }
+
+    /// The number for a new page: above every page there is, also above files that could not be read,
+    /// so a new page never takes the place of an old one.
+    pub fn next_paper_page_number(&self, pages: &[PaperPage]) -> usize {
+        let number = |name: &str| name.strip_prefix("page-").and_then(|n| n.parse::<usize>().ok());
+        let on_disk = fs::read_dir(self.paper_pages_dir()).into_iter().flatten().flatten().filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            number(name.split('.').next().unwrap_or(""))
+        });
+        pages.iter().filter_map(|p| number(&p.id)).chain(on_disk).max().unwrap_or(0).max(pages.len()) + 1
+    }
+
     pub fn load_paper_pages(&self) -> Vec<PaperPage> {
-        let path = self.drafts_dir().join("paper_pages.json");
-        if let Ok(raw) = fs::read_to_string(&path) {
+        let dir = self.paper_pages_dir();
+        let idx_path = dir.join("index.json");
+        if let Ok(raw_idx) = fs::read_to_string(&idx_path) {
+            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw_idx) {
+                let mut loaded = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let p = dir.join(Self::safe_page_filename(&id));
+                    if let Ok(raw_pg) = fs::read_to_string(&p) {
+                        if let Ok(pg) = serde_json::from_str::<PaperPage>(&raw_pg) {
+                            loaded.push(pg);
+                        }
+                    }
+                }
+                if !loaded.is_empty() {
+                    return loaded;
+                }
+            }
+        }
+
+        // One-time seamless migration from legacy monolithic paper_pages.json -> per-page files
+        // (keeps legacy paper_pages.json intact on disk as an automatic backup).
+        let legacy_path = self.drafts_dir().join("paper_pages.json");
+        if let Ok(raw) = fs::read_to_string(&legacy_path) {
             if let Ok(list) = serde_json::from_str::<Vec<PaperPage>>(&raw) {
                 if !list.is_empty() {
+                    for pg in &list {
+                        self.write_paper_page_file(pg);
+                    }
+                    self.write_paper_pages_index(&list);
                     return list;
                 }
             }
@@ -174,15 +322,7 @@ impl LocalStore {
         let strokes = self.load_strokes("paper");
         let replies = self.load_paper_replies();
         let sent_count = if replies.is_empty() { 0 } else { strokes.len() };
-        vec![PaperPage {
-            id: "page-1".to_string(),
-            title: "Page 1".to_string(),
-            session_id: String::new(),
-            strokes,
-            replies,
-            attachments: Vec::new(),
-            sent_count,
-        }]
+        vec![PaperPage { strokes, replies, sent_count, ..PaperPage::blank(1) }]
     }
 
     fn paper_media_dir(&self) -> PathBuf {
@@ -308,19 +448,11 @@ impl LocalStore {
     // ---- Offline Outbox Queue ---------------------------------------------
 
     fn now_secs() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
+        now_ms() / 1000
     }
 
-    pub fn enqueue_paper(
-        &self,
-        text: Option<&str>,
-        png: Option<&[u8]>,
-        intent: Option<&str>,
-        live_rev: &str,
-    ) -> Result<OutboxItem, String> {
+    pub fn enqueue_paper(&self, note: NoteToKeep) -> Result<OutboxItem, String> {
+        let NoteToKeep { text, png, intent, live_rev, host, page_id, send_id } = note;
         let ts = Self::now_secs();
         let id = format!("ob-{ts:012}-{}", self.outbox_count() + 1);
         let png_file = if let Some(bytes) = png {
@@ -346,50 +478,9 @@ impl LocalStore {
                 intent: intent.map(|s| s.to_string()),
                 live_rev: live_rev.to_string(),
                 png_file,
-            },
-        };
-        let raw = serde_json::to_string_pretty(&item).map_err(|e| e.to_string())?;
-        fs::write(self.outbox_dir().join(format!("{id}.json")), raw).map_err(|e| e.to_string())?;
-        Ok(item)
-    }
-
-    pub fn enqueue_art(
-        &self,
-        mode: &str,
-        prompt: &str,
-        composite_png: Option<&[u8]>,
-        strokes_png: Option<&[u8]>,
-    ) -> Result<OutboxItem, String> {
-        let ts = Self::now_secs();
-        let id = format!("ob-{ts:012}-{}", self.outbox_count() + 1);
-        let composite_file = if let Some(bytes) = composite_png {
-            let name = format!("{id}_comp.png");
-            fs::write(self.outbox_dir().join(&name), bytes).map_err(|e| e.to_string())?;
-            Some(name)
-        } else {
-            None
-        };
-        let strokes_file = if let Some(bytes) = strokes_png {
-            let name = format!("{id}_strokes.png");
-            fs::write(self.outbox_dir().join(&name), bytes).map_err(|e| e.to_string())?;
-            Some(name)
-        } else {
-            None
-        };
-        let label = if !prompt.trim().is_empty() {
-            format!("Art ({mode}): {}", prompt.trim().chars().take(36).collect::<String>())
-        } else {
-            format!("Art Studio ({mode})")
-        };
-        let item = OutboxItem {
-            id: id.clone(),
-            created_ts: ts,
-            label,
-            payload: OutboxKind::Art {
-                mode: mode.to_string(),
-                prompt: prompt.to_string(),
-                composite_file,
-                strokes_file,
+                host: host.to_string(),
+                page_id: page_id.to_string(),
+                send_id: if send_id.is_empty() { format!("{id}-{}", now_ms()) } else { send_id.to_string() },
             },
         };
         let raw = serde_json::to_string_pretty(&item).map_err(|e| e.to_string())?;
@@ -455,6 +546,37 @@ impl LocalStore {
 
     pub fn xfeed_path(&self) -> PathBuf {
         self.drafts_dir().join("xfeed.txt")
+    }
+
+    // ---- Small named text files (Today cache, wallpaper position) ----
+    pub fn load_text(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.drafts_dir().join(name)).ok()
+    }
+
+    pub fn load_blob(&self, name: &str) -> Option<Vec<u8>> {
+        fs::read(self.drafts_dir().join(name)).ok().filter(|b| !b.is_empty())
+    }
+
+    /// Keeps a small file under the drafts. Nothing in it means it can go.
+    pub fn save_blob(&self, name: &str, bytes: &[u8]) {
+        let dir = self.drafts_dir();
+        if bytes.is_empty() {
+            let _ = fs::remove_file(dir.join(name));
+            return;
+        }
+        let tmp = dir.join(format!("{name}.tmp"));
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, dir.join(name));
+        }
+    }
+
+    pub fn save_text(&self, name: &str, text: &str) {
+        let dir = self.drafts_dir();
+        let _ = fs::create_dir_all(&dir);
+        let tmp = dir.join(format!("{name}.tmp"));
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, dir.join(name));
+        }
     }
 
     // ---- Arcade / Games Stats ----

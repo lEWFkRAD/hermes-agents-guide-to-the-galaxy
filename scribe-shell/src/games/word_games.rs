@@ -7,7 +7,7 @@ use serde::Deserialize;
 // 1. WORDLE (5-letter e-ink word puzzle — Daily & Unlimited)
 // ============================================================================
 
-const WORDLE_POOL: &[&str] = &[
+pub(super) const WORDLE_POOL: &[&str] = &[
     // Nature & Weather
     "OCEAN", "RIVER", "SHORE", "BEACH", "CLIFF", "RIDGE", "GROVE", "OASIS",
     "CORAL", "FJORD", "STORM", "FROST", "CLOUD", "FLAME", "SPARK", "EMBER",
@@ -184,12 +184,18 @@ pub fn wordle_enter(g: &mut GamesState) -> GameCommand {
     g.wordle.guesses.push((guess, marks));
     g.wordle.current.clear();
 
+    let counts = !g.wordle.is_daily || g.stats.wordle_daily_done != g.wordle.daily_id;
+    if (exact_all || g.wordle.guesses.len() >= 6) && g.wordle.is_daily {
+        g.stats.wordle_daily_done = g.wordle.daily_id;
+    }
     if exact_all {
         g.wordle.finished = true;
         g.wordle.won = true;
-        g.stats.wordle_played += 1;
-        g.stats.wordle_won += 1;
-        g.stats.wordle_streak += 1;
+        if counts {
+            g.stats.wordle_played += 1;
+            g.stats.wordle_won += 1;
+            g.stats.wordle_streak += 1;
+        }
         if g.stats.wordle_streak > g.stats.wordle_best_streak {
             g.stats.wordle_best_streak = g.stats.wordle_streak;
         }
@@ -209,8 +215,10 @@ pub fn wordle_enter(g: &mut GamesState) -> GameCommand {
     if g.wordle.guesses.len() >= 6 {
         g.wordle.finished = true;
         g.wordle.won = false;
-        g.stats.wordle_played += 1;
-        g.stats.wordle_streak = 0;
+        if counts {
+            g.stats.wordle_played += 1;
+            g.stats.wordle_streak = 0;
+        }
         g.wordle.status_msg = format!("Word was {} — tap New Word to play again!", g.wordle.target_string());
         return GameCommand::StatsChanged;
     }
@@ -222,19 +230,32 @@ pub fn wordle_enter(g: &mut GamesState) -> GameCommand {
 
 pub fn wordle_new_random(g: &mut GamesState) -> GameCommand {
     let prev = g.wordle.target;
+    let mut next = WordleState::new_random(&mut g.rng_state);
     for _ in 0..8 {
-        let next = WordleState::new_random(&mut g.rng_state);
         if next.target != prev {
-            g.wordle = next;
-            return GameCommand::RedrawFull;
+            break;
         }
+        next = WordleState::new_random(&mut g.rng_state);
     }
-    g.wordle = WordleState::new_random(&mut g.rng_state);
+    let old = std::mem::replace(&mut g.wordle, next);
+    if old.is_daily {
+        g.wordle_today = Some(old);
+    }
     GameCommand::RedrawFull
 }
 
 pub fn wordle_daily(g: &mut GamesState) -> GameCommand {
-    g.wordle = WordleState::new_daily();
+    let today = daily_day_number();
+    if g.wordle.is_daily && g.wordle.daily_id == today {
+        if !g.wordle.finished {
+            g.wordle.status_msg = "This is today's word.".to_string();
+        }
+        return GameCommand::Redraw;
+    }
+    g.wordle = match g.wordle_today.take() {
+        Some(kept) if kept.daily_id == today => kept,
+        _ => WordleState::new_daily(),
+    };
     GameCommand::RedrawFull
 }
 
@@ -436,6 +457,7 @@ pub struct ConnectionsState {
     pub selected: Vec<usize>,
     pub solved_groups: Vec<ConnectionsGroup>,
     pub mistakes_left: u8,
+    pub tried: Vec<Vec<String>>,
     pub finished: bool,
     pub won: bool,
     pub status_msg: String,
@@ -551,6 +573,7 @@ impl ConnectionsState {
             selected: Vec::new(),
             solved_groups: Vec::new(),
             mistakes_left: 4,
+            tried: Vec::new(),
             finished: false,
             won: false,
             status_msg: "Select 4 related words, then tap Submit.".to_string(),
@@ -578,12 +601,18 @@ pub fn conn_toggle(g: &mut GamesState, idx: usize) -> GameCommand {
         g.connections.selected.push(idx);
         return GameCommand::Redraw;
     }
-    GameCommand::None
+    g.connections.status_msg = "4 words are picked. Tap Submit, or tap one to put it back.".to_string();
+    GameCommand::Redraw
 }
 
 pub fn conn_shuffle(g: &mut GamesState) -> GameCommand {
-    g.connections.selected.clear();
-    shuffle_slice(&mut g.connections.board_words, &mut g.rng_state);
+    if g.connections.board_words.is_empty() {
+        return GameCommand::None;
+    }
+    let game = &mut g.connections;
+    let picked: Vec<String> = game.selected.iter().map(|&i| game.board_words[i].clone()).collect();
+    shuffle_slice(&mut game.board_words, &mut g.rng_state);
+    game.selected = picked.iter().filter_map(|w| game.board_words.iter().position(|b| b == w)).collect();
     GameCommand::Redraw
 }
 
@@ -600,12 +629,17 @@ pub fn conn_submit(g: &mut GamesState) -> GameCommand {
         g.connections.status_msg = "Pick exactly 4 words first.".to_string();
         return GameCommand::Redraw;
     }
-    let picked: Vec<String> = g
+    let mut picked: Vec<String> = g
         .connections
         .selected
         .iter()
         .map(|&i| g.connections.board_words[i].clone())
         .collect();
+    picked.sort();
+    if g.connections.tried.contains(&picked) {
+        g.connections.status_msg = "You already tried these 4 words.".to_string();
+        return GameCommand::Redraw;
+    }
 
     let mut one_away = false;
     let mut matched: Option<ConnectionsGroup> = None;
@@ -634,12 +668,21 @@ pub fn conn_submit(g: &mut GamesState) -> GameCommand {
             g.connections.finished = true;
             g.connections.won = true;
             g.stats.connections_won += 1;
-            g.connections.status_msg = "Perfect! All 4 categories solved!".to_string();
+            g.connections.status_msg = if g.connections.mistakes_left == 4 {
+                "Perfect! All 4 categories solved!".to_string()
+            } else {
+                "All 4 categories solved!".to_string()
+            };
+            let idx = g.connections.pack_idx;
+            if builtin_connections()[idx].title == g.connections.puzzle.title {
+                g.stats.connections_next = idx + 1;
+            }
             return GameCommand::StatsChanged;
         }
         return GameCommand::Redraw;
     }
 
+    g.connections.tried.push(picked);
     g.connections.mistakes_left = g.connections.mistakes_left.saturating_sub(1);
     if g.connections.mistakes_left == 0 {
         g.connections.finished = true;
@@ -1022,7 +1065,7 @@ impl CrosswordState {
                 }
             }
         }
-        Self {
+        let mut new = Self {
             idx,
             puzzle,
             entries: [[0u8; 5]; 5],
@@ -1033,6 +1076,67 @@ impl CrosswordState {
             across_dir: true,
             solved: false,
             status_msg: "Tap a square & type below. Tap same square to flip Across/Down.".to_string(),
+        };
+        new.face_a_word();
+        new
+    }
+
+    /// The squares of the word through a square.
+    pub(super) fn word_at(&self, r: usize, c: usize, across: bool) -> Vec<(usize, usize)> {
+        let (mut r, mut c) = (r, c);
+        while across && c > 0 && !self.is_block(r, c - 1) {
+            c -= 1;
+        }
+        while !across && r > 0 && !self.is_block(r - 1, c) {
+            r -= 1;
+        }
+        let mut word = Vec::new();
+        while r < 5 && c < 5 && !self.is_block(r, c) {
+            word.push((r, c));
+            if across {
+                c += 1;
+            } else {
+                r += 1;
+            }
+        }
+        word
+    }
+
+    /// Turns to the other direction where this one has no word of its own.
+    fn face_a_word(&mut self) {
+        if self.word_at(self.sel_r, self.sel_c, self.across_dir).len() < 2
+            && self.word_at(self.sel_r, self.sel_c, !self.across_dir).len() > 1
+        {
+            self.across_dir = !self.across_dir;
+        }
+    }
+
+    /// Goes to the next square, or after the last one to the next word with a gap.
+    fn step_on(&mut self) {
+        let here = self.word_at(self.sel_r, self.sel_c, self.across_dir);
+        let at = here.iter().position(|&s| s == (self.sel_r, self.sel_c)).unwrap_or(0);
+        if let Some(&(r, c)) = here.get(at + 1) {
+            (self.sel_r, self.sel_c) = (r, c);
+            return;
+        }
+        let words = |across: bool| -> Vec<Vec<(usize, usize)>> {
+            (0..25)
+                .filter(|i| !self.is_block(i / 5, i % 5))
+                .map(|i| ((i / 5, i % 5), self.word_at(i / 5, i % 5, across)))
+                .filter(|(start, word)| word.len() > 1 && word[0] == *start)
+                .map(|(_, word)| word)
+                .collect()
+        };
+        let mut same = words(self.across_dir);
+        let now = same.iter().position(|w| *w == here).unwrap_or(0);
+        same.rotate_left(now);
+        let same = same.into_iter().map(|w| (self.across_dir, w));
+        let other = words(!self.across_dir).into_iter().map(|w| (!self.across_dir, w));
+        let gap = same.chain(other).find_map(|(across, word)| {
+            word.into_iter().find(|&(r, c)| self.entries[r][c] == 0).map(|(r, c)| (across, r, c))
+        });
+        if let Some((across, r, c)) = gap {
+            (self.across_dir, self.sel_r, self.sel_c) = (across, r, c);
         }
     }
 
@@ -1103,7 +1207,7 @@ impl CrosswordState {
         }
     }
 
-    fn check_solved(&self) -> bool {
+    pub(super) fn check_solved(&self) -> bool {
         for r in 0..5 {
             for c in 0..5 {
                 let target = self.puzzle.grid[r].as_bytes()[c];
@@ -1126,11 +1230,13 @@ pub fn cross_select(g: &mut GamesState, r: usize, c: usize) -> GameCommand {
         g.crossword.sel_r = r;
         g.crossword.sel_c = c;
     }
+    g.crossword.face_a_word();
     GameCommand::Redraw
 }
 
 pub fn cross_flip_dir(g: &mut GamesState) -> GameCommand {
     g.crossword.across_dir = !g.crossword.across_dir;
+    g.crossword.face_a_word();
     GameCommand::Redraw
 }
 
@@ -1140,31 +1246,35 @@ pub fn cross_key(g: &mut GamesState, ch: char) -> GameCommand {
         return GameCommand::None;
     }
     let (r, c) = (g.crossword.sel_r, g.crossword.sel_c);
-    if g.crossword.is_block(r, c) {
+    if g.crossword.solved || g.crossword.is_block(r, c) {
         return GameCommand::None;
     }
     g.crossword.entries[r][c] = up;
     g.crossword.wrong_marks[r][c] = false;
+    g.crossword.step_on();
+    cross_filled(g)
+}
 
-    // Advance along current direction
-    if g.crossword.across_dir {
-        if c + 1 < 5 && !g.crossword.is_block(r, c + 1) {
-            g.crossword.sel_c = c + 1;
-        }
-    } else if r + 1 < 5 && !g.crossword.is_block(r + 1, c) {
-        g.crossword.sel_r = r + 1;
+/// After a letter was put in: is that all?
+fn cross_filled(g: &mut GamesState) -> GameCommand {
+    if g.crossword.solved || !g.crossword.check_solved() {
+        return GameCommand::Redraw;
     }
-
-    if !g.crossword.solved && g.crossword.check_solved() {
-        g.crossword.solved = true;
-        g.stats.crossword_won += 1;
-        g.crossword.status_msg = format!("Solved '{}'!! Tap Next Mini or AI New.", g.crossword.puzzle.title);
-        return GameCommand::StatsChanged;
+    g.crossword.solved = true;
+    g.crossword.wrong_marks = [[false; 5]; 5];
+    g.stats.crossword_won += 1;
+    let idx = g.crossword.idx;
+    if builtin_crosswords()[idx].title == g.crossword.puzzle.title {
+        g.stats.crossword_next = idx + 1;
     }
-    GameCommand::Redraw
+    g.crossword.status_msg = format!("Solved '{}'!! Tap Next Mini or AI New.", g.crossword.puzzle.title);
+    GameCommand::StatsChanged
 }
 
 pub fn cross_back(g: &mut GamesState) -> GameCommand {
+    if g.crossword.solved {
+        return GameCommand::None;
+    }
     let (r, c) = (g.crossword.sel_r, g.crossword.sel_c);
     if g.crossword.entries[r][c] != 0 {
         g.crossword.entries[r][c] = 0;
@@ -1212,13 +1322,14 @@ pub fn cross_check(g: &mut GamesState) -> GameCommand {
 
 pub fn cross_reveal(g: &mut GamesState) -> GameCommand {
     let (r, c) = (g.crossword.sel_r, g.crossword.sel_c);
-    if !g.crossword.is_block(r, c) {
-        let ch = g.crossword.puzzle.grid[r].as_bytes()[c];
-        g.crossword.entries[r][c] = ch;
-        g.crossword.wrong_marks[r][c] = false;
-        g.crossword.status_msg = format!("Revealed '{}'", ch as char);
+    if g.crossword.solved || g.crossword.is_block(r, c) {
+        return GameCommand::None;
     }
-    GameCommand::Redraw
+    let ch = g.crossword.puzzle.grid[r].as_bytes()[c];
+    g.crossword.entries[r][c] = ch;
+    g.crossword.wrong_marks[r][c] = false;
+    g.crossword.status_msg = format!("Revealed '{}'", ch as char);
+    cross_filled(g)
 }
 
 pub fn cross_next(g: &mut GamesState) -> GameCommand {

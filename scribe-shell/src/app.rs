@@ -1,8 +1,8 @@
 use crate::bridge::{
     ArtworkMeta, BridgeClient, BuilderPageSummary, DeployedArtifact, DesktopHostMeta,
     ExcelFileEntry, FleetHostMeta, FleetOpsSnapshot, LivePageOrigin, MangaChapterSummary,
-    MangaSeriesSummary, NewspaperEdition, PaperAttachmentMeta, PaperHostFile, ReaderDoc,
-    ReaderFileEntry, SendReply, SessionSummary, Workbook, WorkbookSummary,
+    MangaSeriesSummary, NewspaperEdition, PaperAttachmentMeta, PaperHostFile, PaperStreamEvent,
+    ReaderDoc, ReaderFileEntry, SendReply, SessionSummary, Workbook, WorkbookSummary,
 };
 use crate::games::{GameCommand, GamesState};
 use crate::config::{
@@ -10,17 +10,32 @@ use crate::config::{
     read_wifi_radio, set_wifi_radio, write_frontlight, ShellConfig,
 };
 use crate::fb::{
-    Canvas, Display, Rect, Waveform, BLACK, DARK_GRAY, LIGHT_BG, MID_GRAY, RULE_GRAY, WHITE,
+    Canvas, Display, Rect, Waveform, BLACK, DARK_GRAY, KEY_EDGE, LIGHT_BG, MID_GRAY, PANEL, RULE_GRAY, WHITE,
 };
 use crate::font::Fonts;
 use crate::input::{InputEvent, PenTool};
 use crate::keyboard::{KeyboardAction, OnScreenKeyboard};
-use crate::storage::{LocalStore, OutboxItem, OutboxKind, PaperAttachment, PaperPage, PaperReply};
+use crate::storage::{LocalStore, NoteToKeep, OutboxItem, OutboxKind, PaperAttachment, PaperPage, PaperReply};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::Instant;
+
+mod art;
+mod desk;
+mod guess;
+mod outbox;
+mod pages;
+mod story;
+mod today;
+
+pub use art::{ArtKey, ArtState};
+pub use guess::{GuessKey, GuessState};
+pub use pages::PagesKey;
+pub use story::{StoryKey, StoryState};
 
 const NOUS_SLEEP_SEAL_PNG: &[u8] = include_bytes!("../assets/nous-sleep-seal.png");
 const HOME_ART_PNG: &[u8] = include_bytes!("../assets/home-art.png");
@@ -30,12 +45,14 @@ pub enum Screen {
     Home,
     Paper,
     PaperFiles,
+    PaperPages,
     Reader,
     ReaderFiles,
     MangaSeries,
     MangaChapters,
     MangaPage,
     Newspaper,
+    Desk,
     Builder,
     BuilderPages,
     BuilderCode,
@@ -45,6 +62,8 @@ pub enum Screen {
     FleetOps,
     GamesHub,
     GamePlay,
+    Story,
+    Guess,
     ChatList,
     ChatView,
     Reply,
@@ -127,16 +146,9 @@ pub enum ExitAction {
     Reboot,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
     pub points: Vec<(i32, i32, i32)>, // (canvas_x, canvas_y, thickness)
-    pub color: u8,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct BrushSpec {
-    pub label: &'static str,
-    pub base_size: i32,
     pub color: u8,
 }
 
@@ -215,22 +227,14 @@ impl CanvasView {
         let cy_world = self.pan_y + (crect.h as f32 * 0.5) / old_zoom;
         self.zoom = new_zoom;
         self.pan_x = (cx_world - (crect.w as f32 * 0.5) / new_zoom).clamp(-1200.0, 3200.0);
-        self.pan_y = (cy_world - (crect.h as f32 * 0.5) / new_zoom).clamp(-600.0, 9000.0);
+        self.pan_y = (cy_world - (crect.h as f32 * 0.5) / new_zoom).clamp(-600.0, 40000.0);
     }
 
     pub fn pan_by_screen(&mut self, dx: i32, dy: i32) {
         self.pan_x = (self.pan_x - dx as f32 / self.zoom).clamp(-1200.0, 3200.0);
-        self.pan_y = (self.pan_y - dy as f32 / self.zoom).clamp(-600.0, 9000.0);
+        self.pan_y = (self.pan_y - dy as f32 / self.zoom).clamp(-600.0, 40000.0);
     }
 }
-
-pub const ART_BRUSHES: [BrushSpec; 5] = [
-    BrushSpec { label: "Fine", base_size: 5, color: BLACK },
-    BrushSpec { label: "Med", base_size: 10, color: BLACK },
-    BrushSpec { label: "Bold", base_size: 18, color: BLACK },
-    BrushSpec { label: "Shade", base_size: 26, color: MID_GRAY },
-    BrushSpec { label: "White", base_size: 18, color: WHITE },
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuilderTool {
@@ -252,8 +256,13 @@ pub struct BuilderLabel {
 
 #[derive(Debug, Clone, Copy)]
 pub enum KeyboardTarget {
+    StoryHero,
+    StoryWords,
+    GuessWord,
+    GamesOwnTopic,
     PaperType,
     PaperFileSearch,
+    PaperPageSearch,
     BuilderPrompt,
     BuilderLabel,
     BuilderSaveName,
@@ -264,7 +273,8 @@ pub enum KeyboardTarget {
     SheetPrompt,
     SheetNewTitle,
     SheetFileSearch,
-    ArtPrompt,
+    ArtSay,
+    ArtWish,
     ReaderSearch,
     ReaderArxiv,
     ReaderAsk,
@@ -290,6 +300,16 @@ struct HitButton {
 #[derive(Debug, Clone)]
 enum BtnAction {
     GoHome,
+    RefreshToday,
+    OpenReview(String),
+    OpenDesk,
+    DeskRefresh,
+    DeskDismiss(String),
+    DeskApprove,
+    DeskVersion(u32),
+    DeskNext,
+    DeskToggleMore,
+    ToggleFollowAgent,
     OpenNewPaper,
     OpenReader,
     OpenManga,
@@ -323,8 +343,6 @@ enum BtnAction {
     FeedRefresh,
     OpenSettings,
     OpenMorningBrief,
-    OpenMeetingPad,
-    OpenJournal,
     // Fleet Host Dropdown
     OpenHostDropdown,
     CloseHostDropdown,
@@ -346,6 +364,8 @@ enum BtnAction {
     PaperType,
     PaperActions,
     PaperSend,
+    PaperCancel,
+    PaperJumpBottom,
     PaperReplyExpand,
     // Curated Newspaper
     NewsRefresh,
@@ -404,15 +424,10 @@ enum BtnAction {
     SheetScrollLeft,
     SheetScrollRight,
     // Art
-    ArtNew,
-    ArtCycleBrush,
-    ArtUndo,
-    ArtClear,
-    ArtPrompt,
-    ArtEdit,
-    ArtMake,
-    ArtGallery,
-    ArtRefresh,
+    Art(ArtKey),
+    Pages(PagesKey),
+    Story(StoryKey),
+    Guess(GuessKey),
     // Reader (PDF / EPUB / MD / arXiv + Margin AI)
     ReaderOpenFiles,
     ReaderSearchFiles,
@@ -508,16 +523,39 @@ struct PaperSendOutcome {
     downloaded_attachments: Vec<(PaperAttachmentMeta, Vec<u8>)>,
 }
 
+enum PaperJobMsg {
+    Status(String),
+    Ocr { text: String, mode: String },
+    Delta(String),
+    Finished(Result<PaperSendOutcome, String>),
+}
+
 struct PendingPaperJob {
-    rx: Receiver<Result<PaperSendOutcome, String>>,
+    rx: Receiver<PaperJobMsg>,
+    cancel: Arc<AtomicBool>,
     started: Instant,
     last_anim: Instant,
+    last_stream_flush: Instant,
     anim_frame: usize,
     host_label: String,
+    phase_label: String,
+    ocr_preview: String,
+    page_idx: usize,
+    reply_idx: usize,
+    stream_raw: String,
+    committed_len: usize,
+    word_count: usize,
+    pending_chars: usize,
+    saw_newline: bool,
+    first_flush_done: bool,
+    prev_reply_bot_sy: i32,
+    user_panned: bool,
+    stroke_watermark: usize,
     from_ink: bool,
     intent: Option<String>,
     fallback_text: Option<String>,
     fallback_png: Option<Vec<u8>>,
+    send_id: String,
     initial_line: String,
 }
 
@@ -589,6 +627,25 @@ pub struct App {
     desktop_last_refresh: Instant,
     // Home Screen Art & Pull-Down Quick Settings Shade
     pub home_art: Option<Canvas>,
+    // Today page, cycling wallpapers
+    pub today: Option<crate::bridge::TodaySnapshot>,
+    pub today_auto: bool,
+    today_rx: Option<Receiver<Result<crate::bridge::TodaySnapshot, String>>>,
+    today_next_check: Option<Instant>,
+    pub wallpaper_idx: usize,
+    modesty_emblem: Option<Canvas>,
+    home_icons: Vec<Canvas>,
+    // The Desk: pages agents built, and the one under the pen
+    pub desk: Option<crate::bridge::DeskList>,
+    pub desk_item: Option<crate::bridge::DeskItem>,
+    pub desk_viewing: u32,
+    pub desk_more: bool,
+    desk_tx: mpsc::Sender<desk::DeskMsg>,
+    desk_rx: Receiver<desk::DeskMsg>,
+    desk_fetching: bool,
+    desk_next_check: Option<Instant>,
+    outbox: outbox::OutboxState,
+    pages: pages::PagesState,
     pub quick_shade_open: bool,
     pub live_html_source: String,
     pub builder_strokes: Vec<Stroke>,
@@ -623,11 +680,9 @@ pub struct App {
     active_sheet_stroke: Option<Stroke>,
 
     // Art Studio state
-    pub art_meta: Option<ArtworkMeta>,
-    pub art_image: Option<Canvas>,
-    pub art_history: Vec<ArtworkMeta>,
-    pub art_strokes: Vec<Stroke>,
-    active_art_stroke: Option<Stroke>,
+    pub art: ArtState,
+    pub story: StoryState,
+    pub guess: GuessState,
 
     // Chat / Reply viewer state
     pub sessions: Vec<SessionSummary>,
@@ -650,6 +705,8 @@ pub struct App {
     pub reader_files: Vec<ReaderFileEntry>,
     pub reader_file_query: String,
     pub reader_strokes: Vec<Stroke>,
+    /// Size of the page frame the reader ink was drawn in.
+    reader_ink_frame: (i32, i32),
     active_reader_stroke: Option<Stroke>,
     pub reader_view: CanvasView,
     pub reader_margin_reply: String,
@@ -664,6 +721,12 @@ pub struct App {
 
     // Native Offline + AI Games Arcade (8 Games!)
     pub games: GamesState,
+    /// Where the pen went down on the 2048 board, and where it is now.
+    game_pen: Option<((i32, i32), (i32, i32))>,
+    /// The line being drawn over the letters of a Word Search.
+    game_line: Vec<(i32, i32)>,
+    /// Set after the shell was too busy to listen: taps made meanwhile are not meant for what is on screen now.
+    pub drop_input: bool,
 
     // Manga Reader (Series-Sorted Library, Covers & Full-Bleed RTL Reader)
     pub manga_series: Vec<MangaSeriesSummary>,
@@ -722,11 +785,9 @@ impl App {
             }
         }
         let builder_strokes = store.load_strokes("builder");
-        let art_strokes = store.load_strokes("art");
         let (live_title, live_revision, live_image) = store.load_cached_live();
         let live_html_source = store.load_cached_html();
         let (news_title, news_image) = store.load_cached_newspaper();
-        let (art_meta, art_image) = store.load_cached_art();
         let game_stats = store.load_game_stats();
         let outbox_items = store.list_outbox();
         let bridge_status = if cfg.air_gap {
@@ -740,6 +801,11 @@ impl App {
         ];
 
         let home_art = load_home_art(&cfg_path);
+        let today_cached = today::load_cached_today(&store);
+        let wallpaper_idx = today::load_wallpaper_idx(&store);
+        let desk_cached = desk::load_desk_cache(&store);
+        let (desk_tx, desk_rx) = mpsc::channel();
+        let pages_state = pages::PagesState::new(&store);
         Self {
             cfg,
             cfg_path,
@@ -797,6 +863,23 @@ impl App {
             desktop_live_auto: false,
             desktop_last_refresh: Instant::now(),
             home_art,
+            today: today_cached,
+            today_auto: true,
+            today_rx: None,
+            today_next_check: None,
+            wallpaper_idx,
+            modesty_emblem: None,
+            home_icons: Vec::new(),
+            desk: desk_cached,
+            desk_item: None,
+            desk_viewing: 0,
+            desk_more: false,
+            desk_tx,
+            desk_rx,
+            desk_fetching: false,
+            desk_next_check: None,
+            outbox: outbox::OutboxState::new(),
+            pages: pages_state,
             quick_shade_open: false,
             live_html_source,
             builder_strokes,
@@ -827,11 +910,9 @@ impl App {
             sheet_numpad_buf: String::new(),
             sheet_strokes: Vec::new(),
             active_sheet_stroke: None,
-            art_meta,
-            art_image,
-            art_history: Vec::new(),
-            art_strokes,
-            active_art_stroke: None,
+            art: ArtState::default(),
+            story: StoryState::default(),
+            guess: GuessState::default(),
             sessions: Vec::new(),
             viewer_title: String::new(),
             viewer_text: String::new(),
@@ -848,6 +929,7 @@ impl App {
             reader_files: Vec::new(),
             reader_file_query: String::new(),
             reader_strokes: Vec::new(),
+            reader_ink_frame: (0, 0),
             active_reader_stroke: None,
             reader_view: CanvasView::default(),
             reader_margin_reply: String::new(),
@@ -858,6 +940,9 @@ impl App {
             fleet_dispatch_reply: String::new(),
             fleet_dispatch_host: String::new(),
             games: GamesState::new(game_stats),
+            game_pen: None,
+            game_line: Vec::new(),
+            drop_input: false,
             manga_series: Vec::new(),
             manga_query: String::new(),
             manga_sort_recent: false,
@@ -924,9 +1009,9 @@ impl App {
             "paper_replies": self.paper_replies.len(),
             "builder_strokes": self.builder_strokes.len(),
             "builder_pages": self.builder_pages.len(),
-            "art_strokes": self.art_strokes.len(),
+            "art_strokes": self.art.sketch.marks.len(),
             "has_html_page": self.live_image.is_some(),
-            "has_artwork": self.art_image.is_some(),
+            "has_artwork": self.has_art_page(),
             "keyboard_open": self.keyboard.is_some(),
         })
         .to_string()
@@ -980,11 +1065,13 @@ impl App {
         self.toast = None;
         self.last_power_at = Some(Instant::now());
         self.keyboard = None;
+        self.advance_wallpaper();
         self.draw_sleep_cover(display);
     }
 
     pub fn wake_from_sleep(&mut self, display: &mut Display) {
         self.sleeping = false;
+        self.today_next_check = None;
         self.last_power_at = Some(Instant::now());
         if self.saved_frontlight.0 > 0 || self.saved_frontlight.1 > 0 {
             write_frontlight(self.saved_frontlight.0, self.saved_frontlight.1);
@@ -992,6 +1079,8 @@ impl App {
         if !self.cfg.air_gap {
             // Gently ensure Wi-Fi + Tailscale come back up cleanly after sleep
             set_wifi_radio(true);
+            self.outbox.hurry(std::time::Duration::from_secs(4));
+            self.pages.hurry();
             let _ = std::process::Command::new("sh")
                 .args(["-c", "if [ -f /mnt/us/koreader/plugins/tailscale.koplugin/tsctl.sh ]; then sh /mnt/us/koreader/plugins/tailscale.koplugin/tsctl.sh start >/dev/null 2>&1 & fi"])
                 .spawn();
@@ -1014,87 +1103,40 @@ impl App {
         self.wake_from_sleep(display);
     }
 
-    fn draw_sleep_cover(&mut self, display: &mut Display) {
-        self.buttons.clear();
-        let w = display.width();
-        let h = display.height();
-        display.canvas.clear(WHITE);
-
-        let clock = read_clock_hhmm();
-        let batt = read_battery_percent()
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "Scribe".to_string());
-        let mode_note = if self.cfg.air_gap {
-            "Air-Gapped"
-        } else {
-            self.bridge_status.as_str()
-        };
-
-        // Museum-grade 300-PPI e-ink Hermes sleep cover with the official Nous Girl Seal
-        display.canvas.fill_rounded_rect(
-            Rect::new(64, 64, w - 128, h - 128),
-            20,
-            WHITE,
-            Some((4, BLACK)),
-        );
-        display.canvas.stroke_rect(Rect::new(80, 80, w - 160, h - 160), 2, BLACK);
-
-        self.fonts.draw_centered(
-            &mut display.canvas,
-            w / 2,
-            210,
-            "H E R M E S",
-            82.0,
-            true,
-            BLACK,
-            Some(w - 240),
-        );
-        display.canvas.fill_rect(Rect::new(w / 2 - 120, 278, 240, 4), BLACK);
-
-        let seal_max_h = (h - 700).max(600);
-        let seal_side = (w - 320).min(seal_max_h).min(1440);
-        let seal_y = 320 + ((h - 680 - seal_side).max(0)) / 2;
-        let seal_rect = Rect::new((w - seal_side) / 2, seal_y, seal_side, seal_side);
-        if let Ok(seal) = Canvas::decode_image(NOUS_SLEEP_SEAL_PNG) {
-            display.canvas.blit_fit_gray(&seal, seal_rect, false);
-        }
-
-        let status_line = if self.outbox_items.is_empty() {
-            format!("{clock}  ·  {batt}  ·  {mode_note}")
-        } else {
-            format!(
-                "{clock}  ·  {batt}  ·  {mode_note}  ·  {} queued offline",
-                self.outbox_items.len()
-            )
-        };
-        display.canvas.fill_rect(Rect::new(w / 2 - 140, h - 322, 280, 3), BLACK);
-        self.fonts.draw_centered(
-            &mut display.canvas,
-            w / 2,
-            h - 252,
-            &status_line,
-            32.0,
-            false,
-            BLACK,
-            Some(w - 240),
-        );
-        self.fonts.draw_centered(
-            &mut display.canvas,
-            w / 2,
-            h - 178,
-            "Tap screen or press power to wake",
-            26.0,
-            false,
-            DARK_GRAY,
-            Some(w - 240),
-        );
-
-        display.flush_full(Waveform::Gc16Full);
-    }
-
     // ---- Rendering --------------------------------------------------------
 
     pub fn render(&mut self, display: &mut Display, waveform: Waveform) {
+        // Black and white only would wipe the ruled lines and the gray strips off the page.
+        let waveform = if matches!(waveform, Waveform::Du) && self.on_pages() && self.keyboard.is_none() { Waveform::Gl16 } else { waveform };
+        self.compose(display);
+        // Black and white only would wipe the grays off a board: squares, marks and used keys vanish.
+        if waveform == Waveform::Du && matches!(self.screen, Screen::GamesHub | Screen::GamePlay | Screen::Story | Screen::Guess) {
+            display.flush_changes();
+        } else {
+            display.flush_full(waveform);
+        }
+    }
+
+    fn on_pages(&self) -> bool {
+        matches!(self.screen, Screen::Paper | Screen::PaperPages)
+    }
+
+    /// Draws the screen anew but sends only `area` to the panel, so the rest stays still.
+    fn render_part(&mut self, display: &mut Display, area: Rect, waveform: Waveform) {
+        self.compose(display);
+        display.flush(area, waveform);
+    }
+
+    /// For the simulator: presses the main key of the question or keyboard that is open.
+    pub fn sim_yes(&mut self, display: &mut Display) {
+        if let Some((kb, target)) = self.keyboard.take() {
+            self.on_keyboard_submit(target, kb.buffer, display);
+        } else {
+            self.art_key_pressed(ArtKey::CardGo, display);
+        }
+    }
+
+    fn compose(&mut self, display: &mut Display) {
         self.buttons.clear();
         let w = display.width();
         let h = display.height();
@@ -1104,12 +1146,14 @@ impl App {
             Screen::Home => self.draw_home(&mut display.canvas, w, h),
             Screen::Paper => self.draw_paper(&mut display.canvas, w, h),
             Screen::PaperFiles => self.draw_paper_files(&mut display.canvas, w, h),
+            Screen::PaperPages => self.draw_paper_pages(&mut display.canvas, w, h),
             Screen::Reader => self.draw_reader(&mut display.canvas, w, h),
             Screen::ReaderFiles => self.draw_reader_files(&mut display.canvas, w, h),
             Screen::MangaSeries => self.draw_manga_series(&mut display.canvas, w, h),
             Screen::MangaChapters => self.draw_manga_chapters(&mut display.canvas, w, h),
             Screen::MangaPage => self.draw_manga_page(&mut display.canvas, w, h),
             Screen::Newspaper => self.draw_newspaper(&mut display.canvas, w, h),
+            Screen::Desk => self.draw_desk(&mut display.canvas, w, h),
             Screen::Builder => self.draw_builder(&mut display.canvas, w, h),
             Screen::BuilderPages => self.draw_builder_pages(&mut display.canvas, w, h),
             Screen::BuilderCode => self.draw_builder_code(&mut display.canvas, w, h),
@@ -1119,6 +1163,8 @@ impl App {
             Screen::FleetOps => self.draw_fleet_ops(&mut display.canvas, w, h),
             Screen::GamesHub => self.games.draw_hub(&mut display.canvas, &self.fonts, w, h),
             Screen::GamePlay => self.games.draw_active(&mut display.canvas, &self.fonts, w, h),
+            Screen::Story => self.draw_story(&mut display.canvas, w, h),
+            Screen::Guess => self.draw_guess(&mut display.canvas, w, h),
             Screen::ChatList => self.draw_chat_list(&mut display.canvas, w, h),
             Screen::ChatView => self.draw_text_viewer(&mut display.canvas, w, h, false),
             Screen::Reply => self.draw_text_viewer(&mut display.canvas, w, h, true),
@@ -1141,8 +1187,6 @@ impl App {
         } else if self.toast.is_some() {
             self.paint_toast_box(&mut display.canvas, w, h);
         }
-
-        display.flush_full(waveform);
     }
 
     /// Single unified sleek black bottom status/response bar (never overlaps zoom pills or draws a second box!).
@@ -1156,22 +1200,7 @@ impl App {
         let Some(ref t) = self.toast else { return };
         let tr = Self::toast_box_rect(w, h);
         canvas.fill_rounded_rect(tr, 16, BLACK, None);
-        let chars: Vec<char> = t.full_text.chars().collect();
-        let window_chars = 66usize;
-        let slice_str: String = if chars.len() <= window_chars {
-            t.full_text.clone()
-        } else {
-            let start = t.char_offset.min(chars.len().saturating_sub(window_chars));
-            let end = (start + window_chars).min(chars.len());
-            let mut s: String = chars[start..end].iter().collect();
-            if start > 0 {
-                s = format!("…{}", s.trim_start());
-            }
-            if end < chars.len() {
-                s = format!("{}…", s.trim_end());
-            }
-            s
-        };
+        let slice_str = toast_window(&t.full_text, t.char_offset, TOAST_WINDOW_CHARS);
         self.fonts.draw_centered(
             canvas,
             tr.x + tr.w / 2,
@@ -1228,53 +1257,231 @@ impl App {
         display.flush(r, Waveform::Du);
     }
 
-    /// Drives the looping e-ink loading animation & completes background Hermes jobs without freezing the UI.
-    pub fn tick_async(&mut self, display: &mut Display) {
+    /// Repaints ONLY the Paper canvas area (ruled lines, attachments, replies, ink, zoom pills, status strip)
+    /// without touching the header/toolbar or duplicating hit-buttons — ideal for zero-flash partial DU streaming.
+    fn repaint_paper_canvas_streaming(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let crect = self.canvas_rect;
+        if crect.w <= 0 || crect.h <= 0 {
+            return;
+        }
+        let saved_buttons = self.buttons.clone();
+        let view = self.paper_view;
+        self.paint_paper_background(canvas, crect, view);
+        self.draw_paper_inline_attachments(canvas, crect);
+        self.draw_paper_inline_replies(canvas, crect);
+        self.paint_paper_strokes(canvas, crect, view);
+        self.draw_zoom_pill(canvas, crect, view);
+        if !self.status_log.is_empty() {
+            self.paint_terminal_status_strip(canvas, w, h);
+        }
+        self.buttons = saved_buttons;
+    }
+
+    /// Drives live token streaming on Paper, e-ink loading status updates, and background completions
+    /// without freezing stylus input. Returns `true` if the display was updated.
+    pub fn tick_async(&mut self, display: &mut Display) -> bool {
+        let mut did_paint = self.poll_today(display);
+        did_paint |= self.poll_desk(display);
+        did_paint |= self.poll_art(display);
+        did_paint |= self.poll_outbox(display);
+        did_paint |= self.poll_pages(display);
+        did_paint |= self.poll_story(display);
+        did_paint |= self.poll_guess(display);
         let mut finished: Option<(Result<PaperSendOutcome, String>, PendingPaperJob)> = None;
         let mut need_anim_flush = false;
+        let mut need_stream_flush: Option<(usize, i32, bool, bool)> = None; // (reply_idx, prev_bot_sy, user_panned, is_first_flush)
 
-        if let Some(ref mut job) = self.pending_paper_job {
-            match job.rx.try_recv() {
-                Ok(res) => {
-                    let taken = self.pending_paper_job.take().unwrap();
-                    finished = Some((res, taken));
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let taken = self.pending_paper_job.take().unwrap();
-                    finished = Some((Err("Worker disconnected".to_string()), taken));
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if job.last_anim.elapsed().as_millis() >= 680 {
-                        job.last_anim = Instant::now();
-                        job.anim_frame = (job.anim_frame + 1) % 4;
-                        let spinner = match job.anim_frame {
-                            0 => "[ ● ○ ○ ]",
-                            1 => "[ ○ ● ○ ]",
-                            2 => "[ ○ ○ ● ]",
-                            _ => "[ ○ ● ○ ]",
-                        };
-                        let secs = job.started.elapsed().as_secs_f32();
-                        let phase = if secs < 1.5 {
-                            format!("Uploading to {}…", job.host_label)
-                        } else if secs < 5.0 {
-                            format!("{} reading & running tools…", job.host_label)
-                        } else {
-                            format!("{} working with tools & drafting rich reply…", job.host_label)
-                        };
-                        self.status_log.clear();
-                        self.status_log.push(job.initial_line.clone());
-                        self.status_log.push(format!("> {spinner}  {phase}  ({secs:.1}s)"));
-                        need_anim_flush = true;
+        if let Some(mut job) = self.pending_paper_job.take() {
+            let mut status_changed = false;
+            loop {
+                match job.rx.try_recv() {
+                    Ok(PaperJobMsg::Status(msg)) => {
+                        if !msg.is_empty() && job.phase_label != msg {
+                            job.phase_label = msg;
+                            status_changed = true;
+                        }
+                    }
+                    Ok(PaperJobMsg::Ocr { text, mode }) => {
+                        let compact: String = text
+                            .replace('\n', " ")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !compact.is_empty() {
+                            let preview = if mode == "drawing" {
+                                "Read sketch".to_string()
+                            } else if compact.chars().count() > 26 {
+                                let head: String = compact.chars().take(25).collect();
+                                format!("Read \"{head}…\"")
+                            } else {
+                                format!("Read \"{compact}\"")
+                            };
+                            job.ocr_preview = preview;
+                            status_changed = true;
+                        }
+                    }
+                    Ok(PaperJobMsg::Delta(chunk)) => {
+                        if !chunk.is_empty() {
+                            job.stream_raw.push_str(&chunk);
+                            job.pending_chars += chunk.chars().count();
+                            job.word_count = job.stream_raw.split_whitespace().count();
+                            if chunk.contains('\n') {
+                                job.saw_newline = true;
+                            }
+                            let writing_lbl = if job.word_count >= 3 {
+                                format!("{} writing · {}w", job.host_label, job.word_count)
+                            } else {
+                                format!("{} writing…", job.host_label)
+                            };
+                            if job.phase_label != writing_lbl {
+                                job.phase_label = writing_lbl;
+                                status_changed = true;
+                            }
+                        }
+                    }
+                    Ok(PaperJobMsg::Finished(res)) => {
+                        finished = Some((res, job));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = Some((Err("Worker disconnected".to_string()), job));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        let can_paint_paper = self.screen == Screen::Paper
+                            && self.paper_page_idx == job.page_idx
+                            && !self.sleeping
+                            && self.keyboard.is_none()
+                            && !self.host_dropdown_open
+                            && !self.quick_shade_open;
+
+                        let elapsed_stream_ms = job.last_stream_flush.elapsed().as_millis();
+                        let should_try_flush = can_paint_paper
+                            && job.pending_chars > 0
+                            && ((!job.first_flush_done
+                                && (job.pending_chars >= 8 || job.saw_newline || elapsed_stream_ms >= 150))
+                                || (elapsed_stream_ms >= 220 && (job.pending_chars >= 12 || job.saw_newline))
+                                || elapsed_stream_ms >= 480);
+
+                        if should_try_flush {
+                            let force_partial = elapsed_stream_ms >= 360;
+                            let next_commit = find_word_boundary_commit_len(
+                                &job.stream_raw,
+                                job.committed_len,
+                                force_partial,
+                            );
+                            if next_commit > job.committed_len {
+                                let new_slice = &job.stream_raw[job.committed_len..next_commit];
+                                if self.paper_page_idx == job.page_idx {
+                                    if let Some(r) = self.paper_replies.get_mut(job.reply_idx) {
+                                        r.text.push_str(new_slice);
+                                    }
+                                } else if let Some(pg) = self.paper_pages.get_mut(job.page_idx) {
+                                    if let Some(r) = pg.replies.get_mut(job.reply_idx) {
+                                        r.text.push_str(new_slice);
+                                    }
+                                }
+                                job.committed_len = next_commit;
+                                job.pending_chars = job.stream_raw[job.committed_len..].chars().count();
+                                job.saw_newline = job.stream_raw[job.committed_len..].contains('\n');
+                                job.last_stream_flush = Instant::now();
+                                let is_first = !job.first_flush_done;
+                                job.first_flush_done = true;
+                                need_stream_flush = Some((
+                                    job.reply_idx,
+                                    job.prev_reply_bot_sy,
+                                    job.user_panned,
+                                    is_first,
+                                ));
+                            }
+                        }
+
+                        if status_changed || job.last_anim.elapsed().as_millis() >= 680 {
+                            job.last_anim = Instant::now();
+                            job.anim_frame = (job.anim_frame + 1) % 4;
+                            let spinner = match job.anim_frame {
+                                0 => "[ ● ○ ○ ]",
+                                1 => "[ ○ ● ○ ]",
+                                2 => "[ ○ ○ ● ]",
+                                _ => "[ ○ ● ○ ]",
+                            };
+                            let secs = job.started.elapsed().as_secs_f32();
+                            let base_phase = if !job.phase_label.is_empty() {
+                                job.phase_label.clone()
+                            } else if secs < 1.5 {
+                                format!("Uploading to {}…", job.host_label)
+                            } else {
+                                format!("{} thinking…", job.host_label)
+                            };
+                            let phase = if !job.ocr_preview.is_empty() && !job.first_flush_done {
+                                format!("{} · {}", job.ocr_preview, base_phase)
+                            } else {
+                                base_phase
+                            };
+                            self.status_log.clear();
+                            self.status_log.push(job.initial_line.clone());
+                            self.status_log.push(format!("> {spinner}  {phase}  ({secs:.1}s)"));
+                            need_anim_flush = true;
+                        }
+                        self.pending_paper_job = Some(job);
+                        break;
                     }
                 }
             }
         }
 
-        if need_anim_flush {
+        if let Some((reply_idx, prev_bot_sy, user_panned, is_first_flush)) = need_stream_flush {
+            let w = display.width();
+            let h = display.height();
+            let crect = self.canvas_rect;
+            if let Some(reply_snap) = self.paper_replies.get(reply_idx).cloned() {
+                let top_wy = reply_snap.start_y.max(80);
+                let bot_wy = self.reply_bottom_world_y(&reply_snap, crect);
+                let mut did_pan = false;
+                if !user_panned && crect.h > 420 {
+                    let (_, bot_sy) = self.paper_view.world_to_screen(crect, 0, bot_wy);
+                    if bot_sy > crect.y + crect.h - 150 {
+                        let target_pan = (bot_wy as f32 - (crect.h - 320) as f32 / self.paper_view.zoom)
+                            .clamp(0.0, 40000.0);
+                        if target_pan > self.paper_view.pan_y + 12.0 {
+                            self.paper_view.pan_y = target_pan;
+                            did_pan = true;
+                        }
+                    }
+                }
+                let (_, top_sy) = self.paper_view.world_to_screen(crect, 0, top_wy - 40);
+                let (_, new_bot_sy) = self.paper_view.world_to_screen(crect, 0, bot_wy + 28);
+                if let Some(ref mut job) = self.pending_paper_job {
+                    job.prev_reply_bot_sy = new_bot_sy;
+                }
+                self.repaint_paper_canvas_streaming(&mut display.canvas, w, h);
+                if did_pan {
+                    display.flush(crect, Waveform::Du);
+                } else {
+                    // Tail-only dirty-band flush: lines already painted above stay 100% shimmer-free!
+                    let min_y = if !is_first_flush && prev_bot_sy > crect.y + 40 {
+                        (prev_bot_sy - 92).max(top_sy)
+                    } else {
+                        top_sy
+                    }
+                    .clamp(crect.y, crect.y + crect.h - 1);
+                    let max_y = new_bot_sy
+                        .max(prev_bot_sy + 24)
+                        .clamp(min_y + 1, crect.y + crect.h);
+                    let dirty = Rect::new(crect.x, min_y, crect.w, (max_y - min_y).max(1));
+                    display.flush(dirty, Waveform::Du);
+                }
+                need_anim_flush = false;
+                did_paint = true;
+            }
+        }
+
+        if need_anim_flush && !self.sleeping {
             let w = display.width();
             let h = display.height();
             self.paint_terminal_status_strip(&mut display.canvas, w, h);
             display.flush(Self::terminal_strip_rect(w, h), Waveform::Du);
+            did_paint = true;
         }
 
         // Smoothly scroll long responses inside the black bottom toast box instead of truncating statically!
@@ -1283,7 +1490,7 @@ impl App {
         if self.keyboard.is_none() && !self.host_dropdown_open && self.status_log.is_empty() {
             if let Some(ref mut t) = self.toast {
                 let total_chars = t.full_text.chars().count();
-                let window_chars = 66usize;
+                let window_chars = TOAST_WINDOW_CHARS;
                 if total_chars <= window_chars {
                     if t.created_at.elapsed().as_secs() >= 5 {
                         toast_expired = true;
@@ -1314,91 +1521,169 @@ impl App {
         if toast_expired {
             self.toast = None;
             if !self.sleeping {
-                self.render(display, Waveform::Du);
+                if self.on_pages() {
+                    let bar = Self::toast_box_rect(display.width(), display.height());
+                    self.render_part(display, bar, Waveform::Gl16);
+                } else {
+                    self.render(display, Waveform::Du);
+                }
+                did_paint = true;
             }
         } else if toast_needs_redraw && !self.sleeping {
             let w = display.width();
             let h = display.height();
             self.paint_toast_box(&mut display.canvas, w, h);
             display.flush(Self::toast_box_rect(w, h), Waveform::Du);
+            did_paint = true;
         }
 
         if let Some((res, job)) = finished {
             self.status_log.clear();
+            let same_page = self.paper_page_idx == job.page_idx;
+            let elapsed_ms = job.started.elapsed().as_millis().min(u32::MAX as u128) as u32;
             match res {
                 Ok(outcome) => {
                     let reply = outcome.reply;
                     self.bridge_status = "Online".to_string();
                     if !reply.session_id.is_empty() {
-                        self.set_active_paper_session_id(reply.session_id.clone());
+                        if same_page {
+                            self.set_active_paper_session_id(reply.session_id.clone());
+                        } else if let Some(pg) = self.paper_pages.get_mut(job.page_idx) {
+                            pg.session_id = reply.session_id.clone();
+                        }
                     }
-                    if job.from_ink {
-                        self.paper_sent_count = self.paper_strokes.len();
+                    // Preserve any brand-new strokes the user already began writing while streaming!
+                    if job.from_ink && same_page {
+                        self.paper_sent_count = self.paper_sent_count.max(job.stroke_watermark);
                     }
                     let crect = self.canvas_rect;
-                    let mut next_y = self.paper_content_bottom_world_y(crect) + 52;
-                    let first_new_y = next_y;
                     let cleaned = clean_reply_for_paper(&reply.text);
-                    if !cleaned.is_empty() {
-                        let inline = PaperReply {
-                            text: cleaned,
-                            start_y: next_y,
-                            host: job.host_label.clone(),
-                        };
-                        next_y = self.reply_bottom_world_y(&inline, crect) + 36;
-                        self.paper_replies.push(inline);
-                    }
-                    for (meta, png_bytes) in outcome.downloaded_attachments {
-                        if let Some(att) = self.build_paper_attachment_from_png(
-                            &meta,
-                            &png_bytes,
-                            next_y,
-                            &job.host_label,
-                            crect,
-                        ) {
-                            next_y = att.start_y + att.world_h + 44;
-                            self.paper_attachments.push(att);
+                    let mut first_new_y = 120;
+                    let mut next_y = 120;
+
+                    if same_page {
+                        if let Some(existing) = self.paper_replies.get_mut(job.reply_idx) {
+                            first_new_y = existing.start_y;
+                            if !cleaned.is_empty() {
+                                existing.text = cleaned;
+                                existing.elapsed_ms = elapsed_ms;
+                                let snap = existing.clone();
+                                next_y = self.reply_bottom_world_y(&snap, crect) + 36;
+                            } else {
+                                self.paper_replies.remove(job.reply_idx);
+                                next_y = first_new_y;
+                            }
+                        } else if !cleaned.is_empty() {
+                            first_new_y = self.paper_content_bottom_world_y(crect) + 44;
+                            let inline = PaperReply {
+                                text: cleaned,
+                                start_y: first_new_y,
+                                host: job.host_label.clone(),
+                                elapsed_ms,
+                                ..Default::default()
+                            };
+                            next_y = self.reply_bottom_world_y(&inline, crect) + 36;
+                            self.paper_replies.push(inline);
+                        }
+
+                        for (meta, png_bytes) in outcome.downloaded_attachments {
+                            if let Some(att) = self.build_paper_attachment_from_png(
+                                &meta,
+                                &png_bytes,
+                                next_y,
+                                &job.host_label,
+                                crect,
+                            ) {
+                                next_y = att.start_y + att.world_h + 44;
+                                self.paper_attachments.push(att);
+                            }
+                        }
+                        self.sync_current_paper_page();
+
+                        if !job.user_panned && crect.h > 400 {
+                            let vis_h_world = crect.h as f32 / self.paper_view.zoom;
+                            let write_margin = 260.0 / self.paper_view.zoom;
+                            let vis_bottom = self.paper_view.pan_y + vis_h_world - write_margin;
+                            if next_y as f32 > vis_bottom {
+                                let reply_h = (next_y - first_new_y) as f32;
+                                let target_pan = if job.first_flush_done || reply_h < vis_h_world - write_margin - 80.0 {
+                                    (next_y as f32 - (vis_h_world - write_margin)).max(0.0)
+                                } else {
+                                    (first_new_y as f32 - 180.0).max(0.0)
+                                };
+                                let clamped = target_pan.clamp(0.0, 40000.0);
+                                if (clamped - self.paper_view.pan_y).abs() > 8.0 {
+                                    self.paper_view.pan_y = clamped;
+                                }
+                            }
+                        }
+                    } else if let Some(pg) = self.paper_pages.get_mut(job.page_idx) {
+                        if let Some(existing) = pg.replies.get_mut(job.reply_idx) {
+                            if !cleaned.is_empty() {
+                                existing.text = cleaned;
+                                existing.elapsed_ms = elapsed_ms;
+                            } else {
+                                pg.replies.remove(job.reply_idx);
+                            }
+                            pg.touch();
                         }
                     }
-                    self.sync_current_paper_page();
 
-                    let vis_h_world = crect.h as f32 / self.paper_view.zoom;
-                    let vis_bottom = self.paper_view.pan_y + vis_h_world - 140.0;
-                    if next_y as f32 > vis_bottom {
-                        // Keep a comfortable glimpse of the user's handwriting right above Hermes's flowing reply
-                        let target_pan = (first_new_y as f32 - 220.0).max(0.0);
-                        self.paper_view.pan_y = target_pan.clamp(0.0, 9000.0);
+                    if same_page && self.screen == Screen::Paper && !self.sleeping {
+                        // Wait for any in-flight DU streaming update before issuing one single clean
+                        // non-flashing GL16 full-canvas pass (prevents MTK hwtcon_v2 mixed-waveform drop
+                        // and guarantees crisp jet-black text, Send button, Full pill, and cleared status strip!)
+                        display.wait_for_last_update();
+                        self.render(display, Waveform::Gl16);
+                    } else {
+                        self.set_toast(format!("{} replied on Page {}", job.host_label, job.page_idx + 1));
+                        self.render(display, Waveform::Du);
                     }
-                    self.screen = Screen::Paper;
-                    // Paint reply & attachments to e-ink immediately, defer FAT32 JSON persistence to idle flush!
-                    self.render(display, Waveform::Gl16);
                     self.drafts_dirty_at = Some(Instant::now());
+                    did_paint = true;
                 }
                 Err(e) => {
-                    if self.should_queue_offline(&e) {
-                        self.bridge_status = "Offline".to_string();
-                        match self.store.enqueue_paper(
-                            job.fallback_text.as_deref(),
-                            job.fallback_png.as_deref(),
-                            job.intent.as_deref(),
-                            "",
-                        ) {
-                            Ok(_) => {
-                                if job.from_ink {
-                                    self.paper_sent_count = self.paper_strokes.len();
-                                }
-                                self.outbox_items = self.store.list_outbox();
-                                self.set_toast(format!(
-                                    "Offline · Saved to Outbox ({} pending)",
-                                    self.outbox_items.len()
-                                ));
-                            }
-                            Err(oe) => self.set_toast(format!("Offline & outbox error: {oe}")),
-                        }
+                    if e == "cancelled" {
+                        self.render(display, Waveform::Gl16);
+                        did_paint = true;
                     } else {
-                        self.set_toast(format!("Send failed: {e}"));
+                        self.sync_current_paper_page();
+                        let slot = self.paper_pages.get(job.page_idx).and_then(|p| p.replies.get(job.reply_idx));
+                        let had_partial = slot.is_some_and(|r| !r.text.trim().is_empty());
+                        if had_partial {
+                            self.drafts_dirty_at = Some(Instant::now());
+                        }
+                        if !had_partial && self.should_queue_offline(&e) {
+                            self.bridge_status = "Offline".to_string();
+                            if job.from_ink && same_page {
+                                self.paper_sent_count = self.paper_sent_count.max(job.stroke_watermark);
+                            }
+                            let note = NoteToKeep {
+                                text: job.fallback_text.as_deref(),
+                                png: job.fallback_png.as_deref(),
+                                intent: job.intent.as_deref(),
+                                send_id: &job.send_id,
+                                ..Default::default()
+                            };
+                            let crect = Self::paper_crect(display.width(), display.height());
+                            match self.keep_paper_note(job.page_idx, Some(job.reply_idx), note, crect) {
+                                Ok(()) => self.set_toast("No connection. Your note goes out by itself once there is one."),
+                                Err(oe) => self.set_toast(format!("Offline & outbox error: {oe}")),
+                            }
+                        } else {
+                            if !had_partial {
+                                self.edit_paper_page(job.page_idx, |page| {
+                                    if page.replies.get(job.reply_idx).is_some_and(|r| r.text.trim().is_empty()) {
+                                        page.replies.remove(job.reply_idx);
+                                    }
+                                });
+                                self.drafts_dirty_at = Some(Instant::now());
+                            }
+                            self.set_toast(format!("Send failed: {e}"));
+                        }
+                        self.render(display, Waveform::Gl16);
+                        did_paint = true;
                     }
-                    self.render(display, Waveform::Gl16);
                 }
             }
         }
@@ -1410,7 +1695,9 @@ impl App {
             && self.desktop_last_refresh.elapsed().as_millis() >= 2500
         {
             self.refresh_remote_desktop(display, true);
+            did_paint = true;
         }
+        did_paint
     }
 
 
@@ -1585,19 +1872,34 @@ impl App {
 
 
     fn draw_button(&mut self, canvas: &mut Canvas, rect: Rect, label: &str, primary: bool, action: BtnAction) {
-        let (fill, fg) = if primary { (BLACK, WHITE) } else { (WHITE, BLACK) };
-        canvas.fill_rounded_rect(rect, 12, fill, Some((3, BLACK)));
-        self.fonts.draw_centered(
-            canvas,
-            rect.x + rect.w / 2,
-            rect.y + rect.h / 2,
-            label,
-            30.0,
-            true,
-            fg,
-            Some(rect.w - 20),
-        );
+        self.draw_key(canvas, rect, label, 30.0, primary);
         self.buttons.push(HitButton { rect, action });
+    }
+
+    /// An Instrument key cap: a light face on a darker lip. `dark` is the
+    /// charcoal key used for the main action or the selected state.
+    fn draw_key(&self, canvas: &mut Canvas, rect: Rect, label: &str, size: f32, dark: bool) {
+        let face = self.draw_key_blank(canvas, rect, dark);
+        let fg = if dark { WHITE } else { BLACK };
+        self.fonts.draw_centered(canvas, face.x + face.w / 2, face.y + face.h / 2, label, size, true, fg, Some(face.w - 20));
+    }
+
+    /// The key without a label. Returns the face, for custom contents.
+    fn draw_key_blank(&self, canvas: &mut Canvas, rect: Rect, dark: bool) -> Rect {
+        let lip = (rect.h / 12).clamp(3, 7);
+        let radius = (rect.h / 7).clamp(6, 14);
+        let face = Rect::new(rect.x, rect.y, rect.w, rect.h - lip);
+        let (fill, lip_fill) = if dark { (0x1A, BLACK) } else { (WHITE, 0x8A) };
+        canvas.fill_rounded_rect(Rect::new(rect.x, rect.y + lip, rect.w, rect.h - lip), radius, lip_fill, Some((2, KEY_EDGE)));
+        canvas.fill_rounded_rect(face, radius, fill, Some((2, KEY_EDGE)));
+        face
+    }
+
+    /// The aluminium strip that carries a screen's title or its dock.
+    fn draw_panel(&self, canvas: &mut Canvas, rect: Rect) {
+        canvas.fill_rect(rect, PANEL);
+        canvas.fill_rect(Rect::new(rect.x, rect.y, rect.w, 2), WHITE);
+        canvas.fill_rect(Rect::new(rect.x, rect.y + rect.h - 3, rect.w, 3), KEY_EDGE);
     }
 
     fn draw_header(
@@ -1610,14 +1912,13 @@ impl App {
         right_label: Option<(&str, BtnAction)>,
     ) -> i32 {
         let header_h = 128;
-        canvas.fill_rect(Rect::new(0, 0, w, header_h), WHITE);
-        canvas.fill_rect(Rect::new(0, header_h - 3, w, 3), BLACK);
+        self.draw_panel(canvas, Rect::new(0, 0, w, header_h));
 
         let mut text_left = 44;
         if let Some((lbl, act)) = left_label {
             let r = Rect::new(28, 22, 210, 82);
             self.draw_button(canvas, r, lbl, false, act);
-            text_left = 266;
+            text_left = STRIP_TEXT_LEFT;
         }
         let mut text_right = w - 44;
         if let Some((lbl, act)) = right_label {
@@ -1626,188 +1927,16 @@ impl App {
             text_right = w - 280;
         }
 
-        let avail_w = (text_right - text_left).max(200);
-        self.fonts.draw_text(canvas, text_left, 20, title, 40.0, true, BLACK, Some(avail_w));
-        self.fonts.draw_text(canvas, text_left, 72, subtitle, 25.0, false, DARK_GRAY, Some(avail_w));
+        self.draw_strip_text(canvas, text_left, text_right, title, subtitle);
         header_h
     }
 
-    fn draw_home(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
-        let clock = read_clock_hhmm();
-        let batt = read_battery_percent()
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "Scribe".to_string());
-        let host = self.cfg.active_host_label();
-        let status_label = if self.cfg.air_gap {
-            "Air-Gapped".to_string()
-        } else {
-            format!("{host} {}", self.bridge_status)
-        };
-        let sub = format!("{clock}  ·  {batt}  ·  {status_label}");
-        let top = self.draw_header(canvas, w, None, "HERMES", &sub, Some(("Settings", BtnAction::OpenSettings)));
-        let host_pill = Rect::new(w - 620, 22, 344, 82);
-        let host_lbl = format!("Host: {host} v");
-        self.draw_button(canvas, host_pill, &host_lbl, false, BtnAction::OpenHostDropdown);
-
-        // Sleek 4-column minimalist App Icon grid (rounded squircles + bespoke vector glyphs!)
-        let cols = 4;
-        let icon_sz = 232;
-        let col_gap = 108;
-        let row_gap = 148;
-        let start_y = top + 46;
-
-        let apps: [(&str, &str, &str, bool, BtnAction); 15] = [
-            ("paper", "Paper", "Ink & Rich AI", true, BtnAction::OpenNewPaper),
-            ("reader", "Reader", "PDF & Margin AI", false, BtnAction::OpenReader),
-            ("manga", "Manga", "Series Library", false, BtnAction::OpenManga),
-            ("newspaper", "Newspaper", "Hermes Edition", false, BtnAction::OpenNewspaper),
-            ("builder", "Builder", "Build & Deploy", false, BtnAction::OpenCurrentPage),
-            ("sheets", "Sheets", "Excel & Cites", false, BtnAction::OpenSheets),
-            ("brief", "Morning Brief", "Daily Agenda", false, BtnAction::OpenMorningBrief),
-            ("meeting", "Meeting Pad", "Notes -> Actions", false, BtnAction::OpenMeetingPad),
-            ("art", "Art Studio", "Sketch & AI Art", false, BtnAction::OpenArtStudio),
-            ("fleet", "Fleet Ops", "Live Machines", false, BtnAction::OpenFleetOps),
-            ("games", "Games", "Wordle, Chess+", true, BtnAction::OpenGames),
-            ("chats", "Chats", "Fleet Threads", false, BtnAction::OpenChatHistory),
-            ("xfeed", "X Feed", "X.com Posts", false, BtnAction::OpenXFeed),
-            ("desktop", "Desktop", "Remote PC", false, BtnAction::OpenRemoteDesktop),
-            ("paper", "Journal", "Daily Check-In", true, BtnAction::OpenJournal),
-        ];
-
-        let total_apps = apps.len();
-        for (idx, (icon_kind, title, caption, primary, action)) in apps.into_iter().enumerate() {
-            let r_i = (idx / cols as usize) as i32;
-            let c_i = (idx % cols as usize) as i32;
-            let row_start = (r_i as usize) * (cols as usize);
-            let row_count = (total_apps - row_start).min(cols as usize) as i32;
-            let row_w = row_count * icon_sz + (row_count - 1) * col_gap;
-            let row_x = (w - row_w) / 2;
-            let ix = row_x + c_i * (icon_sz + col_gap);
-            let iy = start_y + r_i * (icon_sz + row_gap);
-            let icon_rect = Rect::new(ix, iy, icon_sz, icon_sz);
-
-            let (fill, border_w) = if primary { (LIGHT_BG, 5) } else { (WHITE, 4) };
-            canvas.fill_rounded_rect(icon_rect, 56, fill, Some((border_w, BLACK)));
-            self.draw_app_icon_glyph(canvas, icon_rect, icon_kind);
-
-            self.fonts.draw_centered(
-                canvas,
-                ix + icon_sz / 2,
-                iy + icon_sz + 44,
-                title,
-                34.0,
-                true,
-                BLACK,
-                Some(icon_sz + 60),
-            );
-            self.fonts.draw_centered(
-                canvas,
-                ix + icon_sz / 2,
-                iy + icon_sz + 88,
-                caption,
-                23.0,
-                false,
-                DARK_GRAY,
-                Some(icon_sz + 60),
-            );
-            // Full hitbox spans icon + label
-            self.buttons.push(HitButton {
-                rect: Rect::new(ix - 16, iy - 12, icon_sz + 32, icon_sz + 124),
-                action,
-            });
-        }
-
-        // Contextual Air-Gap / Offline Outbox dock at bottom + Museum-Grade Home Screen Art Showcase!
-        let queued = self.outbox_items.len();
-        let pad = 72;
-        let show_dock = self.cfg.air_gap || queued > 0;
-        let art_top = start_y + 4 * (icon_sz + row_gap) - 34;
-        let art_bottom = if show_dock { h - 210 } else { h - 126 };
-        let art_h = art_bottom - art_top;
-        if art_h >= 240 {
-            let frame_r = Rect::new(pad, art_top, w - pad * 2, art_h);
-            canvas.fill_rounded_rect(frame_r, 24, WHITE, Some((4, BLACK)));
-            let inner = Rect::new(
-                frame_r.x + 14,
-                frame_r.y + 14,
-                (frame_r.w - 28).max(1),
-                (frame_r.h - 28).max(1),
-            );
-            canvas.stroke_rect(inner, 2, MID_GRAY);
-            if let Some(ref art) = self.home_art {
-                let pic_pad = 6;
-                let pic_area = Rect::new(
-                    inner.x + pic_pad,
-                    inner.y + pic_pad,
-                    (inner.w - pic_pad * 2).max(1),
-                    (inner.h - pic_pad * 2).max(1),
-                );
-                let scale = (pic_area.w as f32 / art.width.max(1) as f32)
-                    .min(pic_area.h as f32 / art.height.max(1) as f32);
-                let fit_w = ((art.width as f32 * scale).round() as i32).max(1);
-                let fit_h = ((art.height as f32 * scale).round() as i32).max(1);
-                let fit_r = Rect::new(
-                    pic_area.x + (pic_area.w - fit_w) / 2,
-                    pic_area.y + (pic_area.h - fit_h) / 2,
-                    fit_w,
-                    fit_h,
-                );
-                canvas.blit_scaled_clipped_gray(art, fit_r, pic_area);
-            }
-            self.buttons.push(HitButton {
-                rect: frame_r,
-                action: BtnAction::OpenArtStudio,
-            });
-        }
-
-        if show_dock {
-            let bar_r = Rect::new(pad, h - 188, w - pad * 2, 128);
-            let fill = if self.cfg.air_gap { LIGHT_BG } else { WHITE };
-            canvas.fill_rounded_rect(bar_r, 18, fill, Some((4, BLACK)));
-            let headline = if self.cfg.air_gap && queued > 0 {
-                format!("Air-Gap Mode Active  ·  {queued} queued offline")
-            } else if self.cfg.air_gap {
-                "Air-Gap Mode Active  ·  All network traffic blocked".to_string()
-            } else if queued == 1 {
-                "1 offline note queued in Outbox".to_string()
-            } else {
-                format!("{queued} offline notes queued in Outbox")
-            };
-            self.fonts.draw_text(
-                canvas,
-                bar_r.x + 36,
-                bar_r.y + 44,
-                &headline,
-                30.0,
-                true,
-                BLACK,
-                Some(bar_r.w - 520),
-            );
-            if queued > 0 {
-                let view_r = Rect::new(bar_r.x + bar_r.w - 468, bar_r.y + 20, 204, 88);
-                self.draw_button(canvas, view_r, "Outbox", false, BtnAction::OpenOutbox);
-            }
-            let right_r = Rect::new(bar_r.x + bar_r.w - 248, bar_r.y + 20, 224, 88);
-            if self.cfg.air_gap {
-                self.draw_button(canvas, right_r, "Go Online", true, BtnAction::ToggleAirGap);
-            } else {
-                self.draw_button(canvas, right_r, "Sync Now", true, BtnAction::SyncOutbox);
-            }
-        } else {
-            // Subtle bottom executive footer strip
-            self.fonts.draw_centered(
-                canvas,
-                w / 2,
-                h - 92,
-                &format!("Hermes Scribe OS  ·  Active Host: {host}  ·  Tap Host above to switch machines"),
-                24.0,
-                false,
-                MID_GRAY,
-                Some(w - 140),
-            );
-        }
+    /// Title and subtitle on the grey strip, between `left` and `right`.
+    fn draw_strip_text(&self, canvas: &mut Canvas, left: i32, right: i32, title: &str, subtitle: &str) {
+        let avail_w = (right - left).max(200);
+        self.fonts.draw_embossed(canvas, left, 18, title, 44.0, 1, Some(avail_w));
+        self.fonts.draw_mono_text(canvas, left, 76, subtitle, 22.0, DARK_GRAY, Some(avail_w));
     }
-
 
     fn draw_app_icon_glyph(&self, canvas: &mut Canvas, r: Rect, kind: &str) {
         let cx = r.x + r.w / 2;
@@ -1913,6 +2042,18 @@ impl App {
                     canvas.fill_rect(Rect::new(cx + 16, page.y + 62 + i * 22, 54, 6), if i == 0 { BLACK } else { MID_GRAY });
                 }
             }
+            "desk" => {
+                // Two stacked proofs, the front one ticked: pages awaiting a verdict
+                let back = Rect::new(cx - 58, cy - 88, 150, 150);
+                canvas.fill_rounded_rect(back, 12, WHITE, Some((4, BLACK)));
+                let front = Rect::new(cx - 92, cy - 62, 150, 150);
+                canvas.fill_rounded_rect(front, 12, WHITE, Some((5, BLACK)));
+                canvas.fill_rect(Rect::new(front.x + 22, front.y + 24, 106, 10), BLACK);
+                canvas.fill_rect(Rect::new(front.x + 22, front.y + 48, 86, 6), MID_GRAY);
+                canvas.fill_rect(Rect::new(front.x + 22, front.y + 66, 98, 6), MID_GRAY);
+                canvas.draw_thick_line(front.x + 36, front.y + 108, front.x + 60, front.y + 130, 10, BLACK);
+                canvas.draw_thick_line(front.x + 60, front.y + 130, front.x + 118, front.y + 86, 10, BLACK);
+            }
             "builder" => {
                 // Browser / Artifact window + bold </> code emblem
                 let win = Rect::new(cx - 88, cy - 76, 176, 152);
@@ -2003,7 +2144,7 @@ impl App {
     }
 
 
-    fn draw_paper(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+    fn paper_strip_text(&self) -> (String, String) {
         let mode_str = if self.cfg.ruled_paper { "Ruled" } else { "Blank" };
         let strokes_str = if self.paper_strokes.is_empty() {
             "Ready".to_string()
@@ -2015,8 +2156,14 @@ impl App {
         let page_num = self.paper_page_idx + 1;
         let page_total = self.paper_pages.len().max(1);
         let host = self.cfg.active_host_label();
-        let title = format!("Paper · Page {page_num}/{page_total}");
-        let sub = format!("{mode_str}  ·  {strokes_str}  ·  {host} {}", self.bridge_status);
+        (
+            format!("Paper · Page {page_num}/{page_total}"),
+            format!("{mode_str}  ·  {strokes_str}  ·  {host} {}", self.bridge_status),
+        )
+    }
+
+    fn draw_paper(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        let (title, sub) = self.paper_strip_text();
         let top = self.draw_header(
             canvas,
             w,
@@ -2031,26 +2178,28 @@ impl App {
 
         let bar_h = 112;
         let bar_y = top + 8;
-        let specs: [(&str, bool, BtnAction); 6] = [
+        let is_streaming = self.pending_paper_job.is_some();
+        let specs: [(&str, bool, BtnAction); PAPER_KEYS as usize] = [
+            ("Pages", false, BtnAction::Pages(PagesKey::Open)),
             ("New", false, BtnAction::PaperNew),
             ("Undo", false, BtnAction::PaperUndo),
             ("Clear", false, BtnAction::PaperClear),
             ("Chat", false, BtnAction::PaperChat),
             ("Type", false, BtnAction::PaperType),
-            ("Send", true, BtnAction::PaperSend),
+            if is_streaming {
+                ("Stop", true, BtnAction::PaperCancel)
+            } else {
+                ("Send", true, BtnAction::PaperSend)
+            },
         ];
-        let pad_x = 18;
-        let gap = 14;
-        let btn_w = (w - pad_x * 2 - gap * 5) / 6;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
-            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
-            self.draw_button(canvas, r, lbl, prim, act);
+            self.draw_button(canvas, Self::paper_key_rect(w, i as i32), lbl, prim, act);
         }
 
         let div_y = bar_y + bar_h - 4;
         canvas.fill_rect(Rect::new(0, div_y, w, 4), BLACK);
 
-        let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
+        let crect = Self::paper_crect(w, h);
         self.canvas_rect = crect;
         let view = self.paper_view;
         // Layer order: ruled paper -> inline attachments -> inline Hermes text -> user stylus strokes ON TOP
@@ -2119,26 +2268,36 @@ impl App {
 
 
     fn paper_content_bottom_world_y(&self, crect: Rect) -> i32 {
-        let max_stroke_y = self
-            .paper_strokes
+        self.content_bottom_world_y(&self.paper_strokes, &self.paper_replies, &self.paper_attachments, crect)
+    }
+
+    fn page_bottom_world_y(&self, page: &PaperPage, crect: Rect) -> i32 {
+        self.content_bottom_world_y(&page.strokes, &page.replies, &page.attachments, crect)
+    }
+
+    fn content_bottom_world_y(&self, strokes: &[Stroke], replies: &[PaperReply], attachments: &[PaperAttachment], crect: Rect) -> i32 {
+        let lowest = |dots: bool| {
+            strokes.iter().filter(|s| dots || !is_stray_micro_dot(s)).flat_map(|s| s.points.iter()).map(|p| p.1).max()
+        };
+        let ink = lowest(false).or_else(|| lowest(true));
+        let answers = replies
             .iter()
-            .flat_map(|s| s.points.iter())
-            .map(|&(_, y, _)| y)
-            .max()
-            .unwrap_or(110);
-        let max_reply_y = self
-            .paper_replies
-            .iter()
+            .filter(|r| !r.text.trim().is_empty() || !r.waiting.is_empty())
             .map(|r| self.reply_bottom_world_y(r, crect))
-            .max()
-            .unwrap_or(110);
-        let max_att_y = self
-            .paper_attachments
-            .iter()
-            .map(|a| a.start_y + a.world_h)
-            .max()
-            .unwrap_or(110);
-        max_stroke_y.max(max_reply_y).max(max_att_y)
+            .max();
+        let pictures = attachments.iter().map(|a| a.start_y + a.world_h).max();
+        ink.into_iter().chain(answers).chain(pictures).max().unwrap_or(110).max(110)
+    }
+
+    /// The keys above the page, from the left.
+    fn paper_key_rect(w: i32, place: i32) -> Rect {
+        let key_w = (w - 36 - 14 * (PAPER_KEYS - 1)) / PAPER_KEYS;
+        Rect::new(18 + place * (key_w + 14), 136, key_w, 96)
+    }
+
+    /// Where the page lies on the screen, below the title and the keys.
+    fn paper_crect(w: i32, h: i32) -> Rect {
+        Rect::new(0, 248, w, h - 248)
     }
 
     fn paper_attachment_card_world_rect(att: &PaperAttachment, crect: Rect) -> Rect {
@@ -2400,120 +2559,226 @@ impl App {
 
 
     fn reply_bottom_world_y(&self, reply: &PaperReply, crect: Rect) -> i32 {
-        let mut wy = reply.start_y.max(80);
-        let text_w_world = (crect.w - 196).max(200);
+        let top_wy = reply.start_y.max(80);
+        let mut wy = top_wy + 32; // compact speaker label strip
+        let text_w_world = (crect.w - 188).max(200);
         let blocks = parse_rich_paper_blocks(&reply.text);
-        for blk in blocks {
+        for blk in &blocks {
             match blk {
-                RichPaperBlock::Rule => wy += 32,
+                RichPaperBlock::Rule => wy += 28,
                 RichPaperBlock::H1(t) => {
-                    let n = self.fonts.wrap_lines(&t, 44.0, true, text_w_world).len().max(1) as i32;
-                    wy += n * 56 + 22;
+                    let n = self.fonts.wrap_lines(t, 42.0, true, text_w_world).len().max(1) as i32;
+                    wy += n * 52 + 18;
                 }
                 RichPaperBlock::H2(t) => {
-                    let n = self.fonts.wrap_lines(&t, 35.0, true, text_w_world).len().max(1) as i32;
-                    wy += 12 + n * 48 + 10;
+                    let n = self.fonts.wrap_lines(t, 35.0, true, text_w_world).len().max(1) as i32;
+                    wy += 10 + n * 48 + 8;
                 }
-                RichPaperBlock::Code(t) => {
-                    let n = self.fonts.wrap_lines(&t, 26.0, false, text_w_world - 52).len().max(1) as i32;
-                    wy += n * 42 + 24;
-                }
-                RichPaperBlock::Quote(t) => {
-                    let n = self.fonts.wrap_script_lines(&t, 42.0, text_w_world - 52).len().max(1) as i32;
-                    wy += n * 54 + 26;
-                }
-                RichPaperBlock::Bullet(_, bold_lead, body) => {
-                    let combined = if bold_lead.is_empty() {
-                        body
-                    } else {
-                        format!("{bold_lead}: {body}")
-                    };
-                    let n = self.fonts.wrap_lines(&combined, 33.0, false, text_w_world - 48).len().max(1) as i32;
-                    wy += n * 48 + 12;
-                }
-                RichPaperBlock::Paragraph(bold_lead, body) => {
-                    if !bold_lead.is_empty() {
-                        let combined = format!("{bold_lead}: {body}");
-                        let n = self.fonts.wrap_lines(&combined, 34.0, false, text_w_world).len().max(1) as i32;
-                        wy += n * 50 + 16;
-                    } else {
-                        let n = self.fonts.wrap_script_lines(&body, 46.0, text_w_world).len().max(1) as i32;
-                        wy += n * 58 + 18;
+                RichPaperBlock::Code(lines) => {
+                    let mut total_lines = 0i32;
+                    for ln in lines {
+                        total_lines += self
+                            .fonts
+                            .wrap_mono_lines(ln, 26.0, text_w_world - 52)
+                            .len()
+                            .max(1) as i32;
                     }
+                    wy += total_lines.max(1) * 38 + 30;
+                }
+                RichPaperBlock::Quote(lines) => {
+                    let mut total_lines = 0i32;
+                    for ln in lines {
+                        total_lines += self
+                            .fonts
+                            .wrap_script_lines(ln, 38.0, text_w_world - 52)
+                            .len()
+                            .max(1) as i32;
+                    }
+                    wy += total_lines.max(1) * 50 + 28;
+                }
+                RichPaperBlock::Table { headers, rows } => {
+                    let col_ws = compute_table_col_widths(headers, rows, text_w_world);
+                    let hdr_lines = headers
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, h)| {
+                            let cw = (col_ws.get(ci).copied().unwrap_or(140) - 24).max(60);
+                            wrap_inline_spans(&self.fonts, h, 28.0, cw).len().max(1) as i32
+                        })
+                        .max()
+                        .unwrap_or(1);
+                    let mut th = hdr_lines * 40 + 20;
+                    for row in rows {
+                        let r_lines = (0..col_ws.len())
+                            .map(|ci| {
+                                let cell = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+                                let cw = (col_ws[ci] - 24).max(60);
+                                wrap_inline_spans(&self.fonts, cell, 28.0, cw).len().max(1) as i32
+                            })
+                            .max()
+                            .unwrap_or(1);
+                        th += r_lines * 40 + 18;
+                    }
+                    wy += th + 18;
+                }
+                RichPaperBlock::Bullet(_, rich) => {
+                    let n = wrap_inline_spans(&self.fonts, rich, 35.0, text_w_world - 48)
+                        .len()
+                        .max(1) as i32;
+                    wy += n * 48 + 10;
+                }
+                RichPaperBlock::Paragraph(rich) => {
+                    let n = wrap_inline_spans(&self.fonts, rich, 36.0, text_w_world)
+                        .len()
+                        .max(1) as i32;
+                    wy += n * 50 + 14;
                 }
             }
         }
-        wy.max(reply.start_y.max(80) + 58)
+        wy.max(top_wy + 64)
     }
 
-    /// Renders ALL stacked Hermes replies as smooth, flowing editorial passages:
-    /// ruled lines softly clear behind Hermes's words with a delicate left marginalia thread,
-    /// natural typographic line heights (instead of rigid 84px line-locking), and cohesive flow.
+    /// The place kept for the answer to a note in the outbox.
+    fn draw_waiting_answer(&self, canvas: &mut Canvas, crect: Rect, reply: &PaperReply) {
+        let view = self.paper_view;
+        let (x0, y0) = view.world_to_screen(crect, 62, reply.start_y);
+        let (x1, y1) = view.world_to_screen(crect, crect.w - 62, reply.start_y + 64);
+        if y0 < crect.y || y1 > crect.y + crect.h - 100 {
+            return;
+        }
+        let card = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        canvas.fill_rounded_rect(card, 12, WHITE, Some((2, MID_GRAY)));
+        let text = format!("{} answers here once this note is sent.", reply.host);
+        let size = (27.0 * view.zoom).clamp(14.0, 54.0);
+        self.fonts.draw_text(canvas, x0 + 26, y0 + (card.h - size as i32) / 2 - 2, &text, size, false, DARK_GRAY, Some(card.w - 52));
+    }
+
+    /// Renders ALL stacked turns (typed `YOU` notes + model replies) as crisp e-ink editorial passages:
+    /// full-bleed white wash clearing ruled lines cleanly, speaker & latency header (`MODESTY · 1.8s` / `● LIVE`),
+    /// true inline **bold** and monospace `code` pills, pixel-aligned monospace code/ASCII cards,
+    /// multi-line wrapped Markdown tables, and a live streaming cursor.
     fn draw_paper_inline_replies(&mut self, canvas: &mut Canvas, crect: Rect) {
         if self.paper_replies.is_empty() {
             return;
         }
+        let streaming_idx = self
+            .pending_paper_job
+            .as_ref()
+            .filter(|j| j.page_idx == self.paper_page_idx)
+            .map(|j| j.reply_idx);
         let replies = self.paper_replies.clone();
         let view = self.paper_view;
-        let script_sz = (46.0 * view.zoom).clamp(22.0, 92.0);
-        let h1_sz = (44.0 * view.zoom).clamp(22.0, 88.0);
+        let label_sz = (22.0 * view.zoom).clamp(14.0, 44.0);
+        let h1_sz = (42.0 * view.zoom).clamp(21.0, 84.0);
         let h2_sz = (35.0 * view.zoom).clamp(18.0, 70.0);
-        let body_sans_sz = (33.0 * view.zoom).clamp(17.0, 66.0);
-        let quote_sz = (42.0 * view.zoom).clamp(20.0, 84.0);
-        let code_sz = (26.0 * view.zoom).clamp(15.0, 52.0);
-        let text_w_world = (crect.w - 196).max(200);
-        let text_x_world = 104;
-        let ink_color: u8 = 0x1A;
+        let body_sz = (36.0 * view.zoom).clamp(18.0, 72.0);
+        let bullet_sz = (35.0 * view.zoom).clamp(18.0, 70.0);
+        let quote_sz = (38.0 * view.zoom).clamp(19.0, 76.0);
+        let code_sz = (26.0 * view.zoom).clamp(14.0, 52.0);
+        let table_sz = (28.0 * view.zoom).clamp(15.0, 56.0);
+        let text_w_world = (crect.w - 188).max(200);
+        let text_x_world = 96;
+        let ink_color: u8 = BLACK;
+        let safe_bottom = crect.y + crect.h - 108;
 
-        for reply in &replies {
+        for (r_idx, reply) in replies.iter().enumerate() {
+            let is_live = streaming_idx == Some(r_idx);
             if reply.text.trim().is_empty() {
+                if !reply.waiting.is_empty() {
+                    self.draw_waiting_answer(canvas, crect, reply);
+                }
                 continue;
             }
+            let is_user_note = reply.host.eq_ignore_ascii_case("you");
             let top_wy = reply.start_y.max(80);
             let bot_wy = self.reply_bottom_world_y(reply, crect);
 
-            // Soft white editorial wash over ruled lines + delicate vertical marginalia thread on left
-            let (wx0, wy0) = view.world_to_screen(crect, 52, top_wy - 18);
-            let (wx1, wy1) = view.world_to_screen(crect, crect.w - 52, bot_wy + 12);
+            // Full-bleed white editorial wash cleanly covering ruled lines (x=42..w-42, zero left stubs)
+            let (wx0, wy0) = view.world_to_screen(crect, 42, top_wy - 16);
+            let (wx1, wy1) = view.world_to_screen(crect, crect.w - 42, bot_wy + 12);
             if wy1 >= crect.y && wy0 < crect.y + crect.h {
                 let wash_top = wy0.max(crect.y);
-                let wash_bot = wy1.min(crect.y + crect.h - 104);
+                let wash_bot = wy1.min(crect.y + crect.h - 102);
                 let wash_left = wx0.max(crect.x);
                 let wash_right = wx1.min(crect.x + crect.w);
                 if wash_bot > wash_top && wash_right > wash_left {
-                    canvas.fill_rect(
-                        Rect::new(wash_left, wash_top, wash_right - wash_left, wash_bot - wash_top),
-                        WHITE,
-                    );
+                    if is_user_note {
+                        canvas.fill_rounded_rect(
+                            Rect::new(wash_left, wash_top, wash_right - wash_left, wash_bot - wash_top),
+                            14,
+                            LIGHT_BG,
+                            Some((2, RULE_GRAY)),
+                        );
+                    } else {
+                        canvas.fill_rect(
+                            Rect::new(wash_left, wash_top, wash_right - wash_left, wash_bot - wash_top),
+                            WHITE,
+                        );
+                    }
                 }
-                // Delicate 3px silver-gray marginalia line anchoring Hermes's flowing passage
-                let (tx, ty0) = view.world_to_screen(crect, 74, top_wy + 2);
-                let (_, ty1) = view.world_to_screen(crect, 74, bot_wy - 12);
+                // Crisp vertical marginalia accent bar
+                let (tx, ty0) = view.world_to_screen(crect, 62, top_wy);
+                let (_, ty1) = view.world_to_screen(crect, 62, bot_wy - 8);
                 let bar_top = ty0.max(crect.y + 4);
-                let bar_bot = ty1.min(crect.y + crect.h - 110);
+                let bar_bot = ty1.min(safe_bottom);
                 if bar_bot > bar_top + 6 && tx >= crect.x && tx < crect.x + crect.w {
-                    let bw = (3.0 * view.zoom).round().clamp(2.0, 6.0) as i32;
-                    canvas.fill_rect(Rect::new(tx, bar_top, bw, bar_bot - bar_top), MID_GRAY);
+                    let bw = (4.0 * view.zoom).round().clamp(2.0, 7.0) as i32;
+                    let bar_col = if is_live || is_user_note { BLACK } else { DARK_GRAY };
+                    canvas.fill_rect(Rect::new(tx, bar_top, bw, bar_bot - bar_top), bar_col);
                 }
             }
 
-            let mut wy = top_wy;
-            for blk in parse_rich_paper_blocks(&reply.text) {
+            // Compact speaker attribution + timing tag at top of each turn
+            {
+                let host_name = if reply.host.trim().is_empty() {
+                    "HERMES".to_string()
+                } else {
+                    reply.host.trim().to_ascii_uppercase()
+                };
+                let tag = if is_live {
+                    format!("● {host_name}  ·  LIVE")
+                } else if is_user_note {
+                    "YOU  ·  TYPED".to_string()
+                } else if reply.elapsed_ms >= 200 {
+                    format!("{host_name}  ·  {:.1}s", reply.elapsed_ms as f32 / 1000.0)
+                } else {
+                    host_name
+                };
+                let (lx, ly) = view.world_to_screen(crect, text_x_world, top_wy - 2);
+                if ly >= crect.y - 12 && ly < safe_bottom {
+                    self.fonts.draw_text(
+                        canvas,
+                        lx,
+                        ly,
+                        &tag,
+                        label_sz,
+                        true,
+                        BLACK,
+                        Some((crect.w - lx - 64).max(120)),
+                    );
+                }
+            }
+
+            let mut wy = top_wy + 32;
+            let blocks = parse_rich_paper_blocks(&reply.text);
+            let block_count = blocks.len();
+            for (b_idx, blk) in blocks.iter().enumerate() {
+                let is_last_block = is_live && b_idx + 1 == block_count;
                 match blk {
                     RichPaperBlock::Rule => {
-                        let (sx, sy) = view.world_to_screen(crect, text_x_world, wy + 14);
-                        if sy >= crect.y && sy < crect.y + crect.h - 114 {
+                        let (sx, sy) = view.world_to_screen(crect, text_x_world, wy + 12);
+                        if sy >= crect.y && sy < safe_bottom {
                             let rw = ((text_w_world as f32 * 0.65) * view.zoom).round() as i32;
                             canvas.fill_rect(Rect::new(sx, sy, rw.min(crect.w - sx - 64).max(40), 2), MID_GRAY);
                         }
-                        wy += 32;
+                        wy += 28;
                     }
                     RichPaperBlock::H1(title) => {
-                        let wrapped = self.fonts.wrap_lines(&title, 44.0, true, text_w_world);
+                        let wrapped = self.fonts.wrap_lines(title, 42.0, true, text_w_world);
                         for (i, line) in wrapped.iter().enumerate() {
                             let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
-                                self.fonts.draw_text(
+                            if sy >= crect.y - 16 && sy < safe_bottom {
+                                let drawn_w = self.fonts.draw_text(
                                     canvas,
                                     sx,
                                     sy,
@@ -2524,41 +2789,56 @@ impl App {
                                     Some((crect.w - sx - 64).max(120)),
                                 );
                                 if i + 1 == wrapped.len() {
+                                    if is_last_block {
+                                        draw_stream_cursor(canvas, sx + drawn_w + 6, sy, h1_sz, view.zoom);
+                                    }
                                     let uw = ((text_w_world as f32 * 0.34) * view.zoom).round() as i32;
                                     canvas.fill_rect(Rect::new(sx, sy + (h1_sz as i32) + 8, uw.min(crect.w - sx - 64), 2), DARK_GRAY);
                                 }
                             }
-                            wy += 56;
+                            wy += 52;
                         }
-                        wy += 22;
+                        wy += 18;
                     }
                     RichPaperBlock::H2(title) => {
-                        wy += 12;
-                        for line in self.fonts.wrap_lines(&title, 35.0, true, text_w_world) {
+                        wy += 10;
+                        let wrapped = self.fonts.wrap_lines(title, 35.0, true, text_w_world);
+                        for (i, line) in wrapped.iter().enumerate() {
                             let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
-                                self.fonts.draw_text(
+                            if sy >= crect.y - 16 && sy < safe_bottom {
+                                let drawn_w = self.fonts.draw_text(
                                     canvas,
                                     sx,
                                     sy,
-                                    &line,
+                                    line,
                                     h2_sz,
                                     true,
                                     BLACK,
                                     Some((crect.w - sx - 64).max(120)),
                                 );
+                                if is_last_block && i + 1 == wrapped.len() {
+                                    draw_stream_cursor(canvas, sx + drawn_w + 6, sy, h2_sz, view.zoom);
+                                }
                             }
                             wy += 48;
                         }
-                        wy += 10;
+                        wy += 8;
                     }
-                    RichPaperBlock::Quote(text) => {
-                        let wrapped = self.fonts.wrap_script_lines(&text, 42.0, text_w_world - 52);
-                        let q_h = wrapped.len().max(1) as i32 * 54 + 14;
+                    RichPaperBlock::Quote(raw_lines) => {
+                        let mut wrapped_all = Vec::new();
+                        for ln in raw_lines {
+                            let wls = self.fonts.wrap_script_lines(ln, 38.0, text_w_world - 52);
+                            if wls.is_empty() {
+                                wrapped_all.push(String::new());
+                            } else {
+                                wrapped_all.extend(wls);
+                            }
+                        }
+                        let q_h = wrapped_all.len().max(1) as i32 * 50 + 16;
                         let (bx, by0) = view.world_to_screen(crect, text_x_world, wy - 4);
                         let (_, by1) = view.world_to_screen(crect, text_x_world, wy + q_h);
                         let vis_t = by0.max(crect.y);
-                        let vis_b = by1.min(crect.y + crect.h - 114);
+                        let vis_b = by1.min(safe_bottom);
                         if vis_b > vis_t + 4 {
                             let bw = ((text_w_world as f32) * view.zoom).round().min((crect.w - bx - 64) as f32) as i32;
                             if bw > 80 {
@@ -2567,135 +2847,273 @@ impl App {
                             }
                         }
                         let mut qy = wy + 6;
-                        for line in wrapped {
+                        let total_ql = wrapped_all.len();
+                        for (qi, line) in wrapped_all.iter().enumerate() {
                             let (sx, sy) = view.world_to_screen(crect, text_x_world + 26, qy);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
-                                self.fonts.draw_script_text(
+                            if sy >= crect.y - 16 && sy < safe_bottom {
+                                let drawn_w = self.fonts.draw_script_text(
                                     canvas,
                                     sx,
                                     sy,
-                                    &line,
+                                    line,
                                     quote_sz,
                                     DARK_GRAY,
                                     Some((crect.w - sx - 72).max(120)),
                                 );
+                                if is_last_block && qi + 1 == total_ql {
+                                    draw_stream_cursor(canvas, sx + drawn_w + 6, sy, quote_sz * 0.85, view.zoom);
+                                }
                             }
-                            qy += 54;
+                            qy += 50;
                         }
                         wy += q_h + 12;
                     }
-                    RichPaperBlock::Code(text) => {
-                        let wrapped = self.fonts.wrap_lines(&text, 26.0, false, text_w_world - 52);
-                        let c_h = wrapped.len().max(1) as i32 * 42 + 14;
+                    RichPaperBlock::Code(raw_lines) => {
+                        let mut wrapped_all = Vec::new();
+                        for ln in raw_lines {
+                            let wls = self.fonts.wrap_mono_lines(ln, 26.0, text_w_world - 52);
+                            if wls.is_empty() {
+                                wrapped_all.push(String::new());
+                            } else {
+                                wrapped_all.extend(wls);
+                            }
+                        }
+                        let c_h = wrapped_all.len().max(1) as i32 * 38 + 18;
                         let (bx, by0) = view.world_to_screen(crect, text_x_world, wy - 4);
                         let (_, by1) = view.world_to_screen(crect, text_x_world, wy + c_h);
                         let vis_t = by0.max(crect.y);
-                        let vis_b = by1.min(crect.y + crect.h - 114);
+                        let vis_b = by1.min(safe_bottom);
                         if vis_b > vis_t + 4 {
                             let bw = ((text_w_world as f32) * view.zoom).round().min((crect.w - bx - 64) as f32) as i32;
                             if bw > 80 {
-                                canvas.fill_rounded_rect(Rect::new(bx, vis_t, bw, vis_b - vis_t), 10, LIGHT_BG, Some((1, RULE_GRAY)));
+                                canvas.fill_rounded_rect(Rect::new(bx, vis_t, bw, vis_b - vis_t), 12, LIGHT_BG, Some((2, RULE_GRAY)));
                             }
                         }
-                        let mut cy = wy + 6;
-                        for line in wrapped {
+                        let mut cy = wy + 8;
+                        let total_cl = wrapped_all.len();
+                        for (ci, line) in wrapped_all.iter().enumerate() {
                             let (sx, sy) = view.world_to_screen(crect, text_x_world + 22, cy);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
-                                self.fonts.draw_text(
+                            if sy >= crect.y - 16 && sy < safe_bottom {
+                                let drawn_w = self.fonts.draw_mono_text(
                                     canvas,
                                     sx,
                                     sy,
-                                    &line,
+                                    line,
                                     code_sz,
-                                    false,
                                     BLACK,
                                     Some((crect.w - sx - 72).max(120)),
                                 );
+                                if is_last_block && ci + 1 == total_cl {
+                                    draw_stream_cursor(canvas, sx + drawn_w + 6, sy, code_sz, view.zoom);
+                                }
                             }
-                            cy += 42;
+                            cy += 38;
                         }
-                        wy += c_h + 10;
+                        wy += c_h + 12;
                     }
-                    RichPaperBlock::Bullet(marker, bold_lead, body) => {
-                        let combined = if bold_lead.is_empty() {
-                            body.clone()
-                        } else {
-                            format!("{bold_lead}: {body}")
-                        };
-                        let wrapped = self.fonts.wrap_lines(&combined, 33.0, false, text_w_world - 48);
+                    RichPaperBlock::Table { headers, rows } => {
+                        let col_ws = compute_table_col_widths(headers, rows, text_w_world);
+                        let ncols = col_ws.len().max(1);
+                        let mut col_xs = Vec::with_capacity(ncols);
+                        let mut acc_x = text_x_world;
+                        for &cw in &col_ws {
+                            col_xs.push(acc_x);
+                            acc_x += cw;
+                        }
+
+                        // Pre-wrap header + every body row so row heights fit multi-line cells cleanly!
+                        let hdr_wrapped: Vec<Vec<Vec<StyledWord>>> = (0..ncols)
+                            .map(|ci| {
+                                let txt = headers.get(ci).map(|s| s.as_str()).unwrap_or("");
+                                let cw = (col_ws[ci] - 24).max(60);
+                                wrap_inline_spans(&self.fonts, txt, 28.0, cw)
+                            })
+                            .collect();
+                        let hdr_h = hdr_wrapped.iter().map(|v| v.len().max(1) as i32).max().unwrap_or(1) * 40 + 20;
+
+                        let mut row_wrapped: Vec<(i32, Vec<Vec<Vec<StyledWord>>>)> = Vec::with_capacity(rows.len());
+                        let mut total_h = hdr_h;
+                        for row in rows {
+                            let cells_w: Vec<Vec<Vec<StyledWord>>> = (0..ncols)
+                                .map(|ci| {
+                                    let txt = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+                                    let cw = (col_ws[ci] - 24).max(60);
+                                    wrap_inline_spans(&self.fonts, txt, 28.0, cw)
+                                })
+                                .collect();
+                            let rh = cells_w.iter().map(|v| v.len().max(1) as i32).max().unwrap_or(1) * 40 + 18;
+                            total_h += rh;
+                            row_wrapped.push((rh, cells_w));
+                        }
+
+                        // Draw rounded outer table card + shaded header strip
+                        let (tbx, tby0) = view.world_to_screen(crect, text_x_world, wy);
+                        let (_, tby1) = view.world_to_screen(crect, text_x_world, wy + total_h);
+                        let (_, hby1) = view.world_to_screen(crect, text_x_world, wy + hdr_h);
+                        let tbw = ((text_w_world as f32) * view.zoom)
+                            .round()
+                            .min((crect.w - tbx - 56) as f32) as i32;
+                        let vis_t = tby0.max(crect.y);
+                        let vis_b = tby1.min(safe_bottom);
+                        if vis_b > vis_t + 6 && tbw > 120 {
+                            canvas.fill_rounded_rect(
+                                Rect::new(tbx, vis_t, tbw, vis_b - vis_t),
+                                10,
+                                WHITE,
+                                Some((2, DARK_GRAY)),
+                            );
+                            let h_top = tby0.max(crect.y) + 2;
+                            let h_bot = hby1.min(safe_bottom);
+                            if h_bot > h_top + 4 {
+                                canvas.fill_rect(Rect::new(tbx + 2, h_top, (tbw - 4).max(1), h_bot - h_top), LIGHT_BG);
+                                canvas.fill_rect(Rect::new(tbx + 2, h_bot - 2, (tbw - 4).max(1), 2), BLACK);
+                            }
+                            // Subtle vertical column dividers
+                            for &cx_w in col_xs.iter().skip(1) {
+                                let (vx, _) = view.world_to_screen(crect, cx_w, wy);
+                                if vx > tbx + 4 && vx < tbx + tbw - 4 {
+                                    canvas.fill_rect(Rect::new(vx, vis_t + 2, 1, (vis_b - vis_t - 4).max(1)), RULE_GRAY);
+                                }
+                            }
+                        }
+
+                        // Paint header cells (always bold)
+                        for (ci, lines) in hdr_wrapped.iter().enumerate() {
+                            let mut cy = wy + 10;
+                            let cw_scr = (((col_ws[ci] - 24).max(40)) as f32 * view.zoom).round() as i32;
+                            for ln in lines {
+                                let (sx, sy) = view.world_to_screen(crect, col_xs[ci] + 12, cy);
+                                if sy >= crect.y - 16 && sy < safe_bottom {
+                                    // Render header words bold while preserving code pills
+                                    let bold_ln: Vec<StyledWord> = ln
+                                        .iter()
+                                        .map(|w| StyledWord {
+                                            text: w.text.clone(),
+                                            style: if w.style == InlineStyle::Code {
+                                                InlineStyle::Code
+                                            } else {
+                                                InlineStyle::Bold
+                                            },
+                                            space_before: w.space_before,
+                                        })
+                                        .collect();
+                                    draw_inline_line(&self.fonts, canvas, sx, sy, &bold_ln, table_sz, view.zoom, BLACK, cw_scr);
+                                }
+                                cy += 40;
+                            }
+                        }
+
+                        // Paint wrapped body rows
+                        let mut ry = wy + hdr_h;
+                        let n_rows = row_wrapped.len();
+                        for (ri, (rh, cells_w)) in row_wrapped.iter().enumerate() {
+                            for (ci, lines) in cells_w.iter().enumerate() {
+                                let mut cy = ry + 9;
+                                let cw_scr = (((col_ws[ci] - 24).max(40)) as f32 * view.zoom).round() as i32;
+                                for (li, ln) in lines.iter().enumerate() {
+                                    let (sx, sy) = view.world_to_screen(crect, col_xs[ci] + 12, cy);
+                                    if sy >= crect.y - 16 && sy < safe_bottom {
+                                        let drawn_w = draw_inline_line(
+                                            &self.fonts,
+                                            canvas,
+                                            sx,
+                                            sy,
+                                            ln,
+                                            table_sz,
+                                            view.zoom,
+                                            ink_color,
+                                            cw_scr,
+                                        );
+                                        if is_last_block && ri + 1 == n_rows && ci + 1 == ncols && li + 1 == lines.len() {
+                                            draw_stream_cursor(canvas, sx + drawn_w + 6, sy, table_sz, view.zoom);
+                                        }
+                                    }
+                                    cy += 40;
+                                }
+                            }
+                            ry += *rh;
+                            if ri + 1 < n_rows {
+                                let (_, dsy) = view.world_to_screen(crect, text_x_world, ry);
+                                if dsy > crect.y + 4 && dsy < safe_bottom && tbw > 40 {
+                                    canvas.fill_rect(Rect::new(tbx + 2, dsy, (tbw - 4).max(1), 1), RULE_GRAY);
+                                }
+                            }
+                        }
+                        wy += total_h + 18;
+                    }
+                    RichPaperBlock::Bullet(marker, rich) => {
+                        let wrapped = wrap_inline_spans(&self.fonts, rich, 35.0, text_w_world - 48);
+                        let total_wl = wrapped.len();
                         for (i, line) in wrapped.iter().enumerate() {
                             let (sx, sy) = view.world_to_screen(crect, text_x_world + 44, wy);
-                            if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
+                            if sy >= crect.y - 16 && sy < safe_bottom {
                                 if i == 0 {
                                     let (mx, my) = view.world_to_screen(crect, text_x_world + 8, wy);
                                     if marker == "•" {
                                         canvas.fill_circle(
                                             mx + 8,
-                                            my + (body_sans_sz * 0.52) as i32,
+                                            my + (bullet_sz * 0.52) as i32,
                                             (4.5 * view.zoom).round().max(2.0) as i32,
-                                            DARK_GRAY,
+                                            BLACK,
                                         );
                                     } else {
-                                        self.fonts.draw_text(canvas, mx, my, &marker, body_sans_sz, true, DARK_GRAY, Some(44));
+                                        self.fonts.draw_text(canvas, mx, my, marker, bullet_sz, true, BLACK, Some(44));
                                     }
                                 }
-                                let is_lead_bold = i == 0 && !bold_lead.is_empty();
-                                self.fonts.draw_text(
+                                let drawn_w = draw_inline_line(
+                                    &self.fonts,
                                     canvas,
                                     sx,
                                     sy,
                                     line,
-                                    body_sans_sz,
-                                    is_lead_bold,
+                                    bullet_sz,
+                                    view.zoom,
                                     ink_color,
-                                    Some((crect.w - sx - 64).max(120)),
+                                    (crect.w - sx - 64).max(120),
                                 );
+                                if is_last_block && i + 1 == total_wl {
+                                    draw_stream_cursor(canvas, sx + drawn_w + 6, sy, bullet_sz, view.zoom);
+                                }
                             }
                             wy += 48;
                         }
-                        wy += 12;
+                        wy += 10;
                     }
-                    RichPaperBlock::Paragraph(bold_lead, body) => {
-                        if !bold_lead.is_empty() {
-                            let combined = format!("{bold_lead}: {body}");
-                            for (i, line) in self.fonts.wrap_lines(&combined, 34.0, false, text_w_world).iter().enumerate() {
-                                let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
-                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
-                                    self.fonts.draw_text(
-                                        canvas,
-                                        sx,
-                                        sy,
-                                        line,
-                                        (34.0 * view.zoom).clamp(17.0, 68.0),
-                                        i == 0,
-                                        ink_color,
-                                        Some((crect.w - sx - 64).max(120)),
-                                    );
+                    RichPaperBlock::Paragraph(rich) => {
+                        let wrapped = wrap_inline_spans(&self.fonts, rich, 36.0, text_w_world);
+                        let total_wl = wrapped.len();
+                        for (i, line) in wrapped.iter().enumerate() {
+                            let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
+                            if sy >= crect.y - 16 && sy < safe_bottom {
+                                let drawn_w = draw_inline_line(
+                                    &self.fonts,
+                                    canvas,
+                                    sx,
+                                    sy,
+                                    line,
+                                    body_sz,
+                                    view.zoom,
+                                    ink_color,
+                                    (crect.w - sx - 64).max(120),
+                                );
+                                if is_last_block && i + 1 == total_wl {
+                                    draw_stream_cursor(canvas, sx + drawn_w + 6, sy, body_sz, view.zoom);
                                 }
-                                wy += 50;
                             }
-                            wy += 16;
-                        } else {
-                            for line in self.fonts.wrap_script_lines(&body, 46.0, text_w_world) {
-                                let (sx, sy) = view.world_to_screen(crect, text_x_world, wy);
-                                if sy >= crect.y - 16 && sy < crect.y + crect.h - 114 {
-                                    self.fonts.draw_script_text(
-                                        canvas,
-                                        sx,
-                                        sy,
-                                        &line,
-                                        script_sz,
-                                        ink_color,
-                                        Some((crect.w - sx - 64).max(120)),
-                                    );
-                                }
-                                wy += 58;
-                            }
-                            wy += 18;
+                            wy += 50;
                         }
+                        wy += 14;
                     }
                 }
             }
+        }
+
+        // Floating "↓ Write" jump pill at top-right whenever content extends below viewport
+        let bottom_wy = self.paper_content_bottom_world_y(crect);
+        let (_, bottom_sy) = view.world_to_screen(crect, 0, bottom_wy);
+        if bottom_sy > crect.y + crect.h - 40 {
+            let jr = Rect::new(crect.w - 196, crect.y + 16, 168, 60);
+            self.draw_button(canvas, jr, "↓ Write", false, BtnAction::PaperJumpBottom);
         }
 
         // Subtle bottom-right "Full" pill to open the complete scrollable thread view
@@ -2972,11 +3390,18 @@ impl App {
         }
     }
 
-    fn draw_builder(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+    fn live_origin_label(&self) -> Option<String> {
+        self.live_origin
+            .as_ref()
+            .filter(|o| o.is_present())
+            .map(LivePageOrigin::display_label)
+    }
+
+    fn builder_strip_text(&self) -> (String, String) {
         let title = if self.live_image.is_some() && !self.live_title.is_empty() {
             self.live_title.clone()
         } else {
-            "HTML Builder".to_string()
+            "Sketch page".to_string()
         };
         let state_str = if self.live_image.is_some() {
             "Live HTML"
@@ -2990,29 +3415,35 @@ impl App {
         } else {
             format!("{} markups", self.builder_strokes.len())
         };
-        let origin_label = self
-            .live_origin
-            .as_ref()
-            .filter(|o| o.is_present())
-            .map(LivePageOrigin::display_label);
         let host = self.cfg.active_host_label();
-        let sub = match &origin_label {
+        let sub = match self.live_origin_label() {
             Some(lbl) => format!("{state_str}  ·  {markup_str}  ·  from: {lbl}"),
             None => format!("{state_str}  ·  {markup_str}  ·  {host}"),
         };
+        (title, sub)
+    }
+
+    fn draw_builder(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
+        if self.desk_item.is_some() && !self.desk_more {
+            self.draw_review(canvas, w, h);
+            return;
+        }
+        let (title, sub) = self.builder_strip_text();
+        let origin_label = self.live_origin_label();
         let total_artifacts = self.builder_pages.len() + self.builder_deployed.len();
         let pages_lbl = if total_artifacts == 0 {
-            "Artifacts".to_string()
+            "Library".to_string()
         } else {
-            format!("Artifacts ({total_artifacts})")
+            format!("Library ({total_artifacts})")
         };
+        let reviewing = self.desk_item.is_some();
         let top = self.draw_header(
             canvas,
             w,
-            Some(("< Home", BtnAction::GoHome)),
+            Some(("< Desk", BtnAction::OpenDesk)),
             &title,
             &sub,
-            Some((pages_lbl.as_str(), BtnAction::BuilderOpenPages)),
+            Some(if reviewing { ("Fewer tools", BtnAction::DeskToggleMore) } else { (pages_lbl.as_str(), BtnAction::BuilderOpenPages) }),
         );
 
         let bar_h = 104;
@@ -3245,13 +3676,13 @@ impl App {
         let build_count = self.builder_pages.len();
         let dep_count = self.builder_deployed.len();
         let sub = format!(
-            "{build_count} Build  ·  {dep_count} Deployed  ·  HTML, PDF, Word, Excel & Images"
+            "{build_count} pages  ·  {dep_count} deployed  ·  HTML, PDF, Word, Excel, images"
         );
         let top = self.draw_header(
             canvas,
             w,
-            Some(("< Builder", BtnAction::BuilderBackToCanvas)),
-            "Builder Artifacts",
+            Some(("< Page", BtnAction::BuilderBackToCanvas)),
+            "Library",
             &sub,
             Some(("Save", BtnAction::BuilderSaveCurrent)),
         );
@@ -3264,8 +3695,8 @@ impl App {
         let tab_w = (w - pad * 2 - tab_gap) / 2;
         let build_tab = Rect::new(pad, y, tab_w, 96);
         let dep_tab = Rect::new(pad + tab_w + tab_gap, y, tab_w, 96);
-        let build_lbl = format!("Build Artifacts ({build_count})");
-        let dep_lbl = format!("Deployed Artifacts ({dep_count})");
+        let build_lbl = format!("Pages ({build_count})");
+        let dep_lbl = format!("Deployed ({dep_count})");
         self.draw_button(canvas, build_tab, &build_lbl, !self.builder_show_deployed, BtnAction::BuilderTabBuild);
         self.draw_button(canvas, dep_tab, &dep_lbl, self.builder_show_deployed, BtnAction::BuilderTabDeployed);
         y += 120;
@@ -3275,7 +3706,7 @@ impl App {
             self.draw_button(
                 canvas,
                 new_r,
-                "+  New Blank Build Artifact  (HTML / Multi-Format)",
+                "+  New blank page",
                 false,
                 BtnAction::BuilderNewPage,
             );
@@ -3386,8 +3817,13 @@ impl App {
             .filter(|e| !e.source.is_empty())
             .map(|e| e.source.clone())
             .unwrap_or_else(|| "curated".to_string());
+        let is_brief = src_lbl == "executive-daily-agenda";
         let host = self.cfg.active_host_label();
-        let sub = format!("Curated Broadsheet ({src_lbl})  ·  AI on page ({host})");
+        let sub = if is_brief {
+            format!("Daily Agenda ({host})  ·  Check off items or mark up with pen")
+        } else {
+            format!("Curated Broadsheet ({src_lbl})  ·  AI on page ({host})")
+        };
         let top = self.draw_header(
             canvas,
             w,
@@ -3400,8 +3836,8 @@ impl App {
         let bar_h = 112;
         let bar_y = top + 8;
         let specs: [(&str, bool, BtnAction); 6] = [
-            ("Refresh", false, BtnAction::NewsRefresh),
-            ("Topics", false, BtnAction::NewsTopics),
+            ("Edition", false, BtnAction::NewsRefresh),
+            ("Daily Brief", is_brief, BtnAction::OpenMorningBrief),
             ("Undo", false, BtnAction::NewsUndo),
             ("Clear", false, BtnAction::NewsClear),
             ("Ask AI", false, BtnAction::NewsPrompt),
@@ -3430,7 +3866,7 @@ impl App {
                 canvas,
                 w / 2,
                 crect.y + 260,
-                "Tap Refresh to compile today's curated newspaper (uses morning_paper.py + RSS).",
+                "Tap Edition for today's curated broadsheet, or Daily Brief for your Executive Agenda.",
                 30.0,
                 false,
                 DARK_GRAY,
@@ -3446,6 +3882,40 @@ impl App {
             draw_stroke_view(canvas, crect, s, view, None);
         }
         self.draw_zoom_pill(canvas, crect, view);
+    }
+
+    /// The page is fitted into its frame, so when the margin panel opens or closes it changes
+    /// size. The ink has to change with it, or a ring ends up around the wrong words.
+    fn refit_reader_ink(&mut self, frame: (i32, i32)) {
+        let old = std::mem::replace(&mut self.reader_ink_frame, frame);
+        if old == frame || old.0 <= 0 || old.1 <= 0 {
+            return;
+        }
+        let Some(page) = self.reader_image.as_ref().map(|i| (i.width as f32, i.height as f32)) else {
+            return;
+        };
+        if page.0 <= 0.0 || page.1 <= 0.0 {
+            return;
+        }
+        let fit = |(w, h): (i32, i32)| {
+            let (w, h) = (w as f32, h as f32);
+            let k = (w / page.0).min(h / page.1);
+            (k, (w - page.0 * k) * 0.5, (h - page.1 * k) * 0.5)
+        };
+        let ((k0, x0, y0), (k1, x1, y1)) = (fit(old), fit(frame));
+        for s in self.reader_strokes.iter_mut().chain(self.active_reader_stroke.iter_mut()) {
+            for (x, y, _) in s.points.iter_mut() {
+                *x = ((*x as f32 - x0) / k0 * k1 + x1).round() as i32;
+                *y = ((*y as f32 - y0) / k0 * k1 + y1).round() as i32;
+            }
+        }
+    }
+
+    /// Label of the margin button, and whether it asks (or else shows and hides the panel).
+    pub(crate) fn margin_button(&self) -> (&'static str, bool) {
+        let has_drawer = !self.reader_margin_reply.trim().is_empty();
+        let asks = !has_drawer || !self.reader_strokes.is_empty();
+        (if !asks && self.reader_drawer_open { "Hide AI" } else { "Margin AI" }, asks)
     }
 
     fn draw_reader(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
@@ -3464,7 +3934,7 @@ impl App {
         let sub = if self.reader_doc.is_some() {
             format!("{fmt}  ·  Page {} of {page_total}  ·  Circle or underline to ask Margin AI", self.reader_page)
         } else {
-            "PDF, EPUB, Markdown & arXiv  ·  Tap Library or arXiv to open a document".to_string()
+            "PDF, EPUB, Manga & arXiv  ·  Tap Library, Manga, or arXiv".to_string()
         };
         let top = self.draw_header(
             canvas,
@@ -3478,26 +3948,24 @@ impl App {
         let bar_h = 108;
         let bar_y = top + 8;
         let has_drawer = !self.reader_margin_reply.trim().is_empty();
-        let specs: [(&str, bool, BtnAction); 7] = [
+        let (margin_lbl, margin_asks) = self.margin_button();
+        let specs: [(&str, bool, BtnAction); 8] = [
             ("< Prev", false, BtnAction::ReaderPrevPage),
             ("Next >", false, BtnAction::ReaderNextPage),
+            ("Manga", false, BtnAction::OpenManga),
             ("arXiv", false, BtnAction::ReaderFetchArxiv),
             ("Undo", false, BtnAction::ReaderUndo),
             ("Clear", false, BtnAction::ReaderClear),
             ("Ask AI", false, BtnAction::ReaderAskType),
             (
-                if has_drawer && self.reader_drawer_open { "Hide AI" } else { "Margin AI" },
+                margin_lbl,
                 true,
-                if has_drawer && self.reader_strokes.is_empty() {
-                    BtnAction::ReaderToggleDrawer
-                } else {
-                    BtnAction::ReaderAskInk
-                },
+                if margin_asks { BtnAction::ReaderAskInk } else { BtnAction::ReaderToggleDrawer },
             ),
         ];
         let pad_x = 18;
         let gap = 12;
-        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
+        let btn_w = (w - pad_x * 2 - gap * 7) / 8;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
             let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 14);
             self.draw_button(canvas, r, lbl, prim, act);
@@ -3509,6 +3977,7 @@ impl App {
         let drawer_h = if self.reader_drawer_open && has_drawer { 680 } else { 0 };
         let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4) - drawer_h);
         self.canvas_rect = crect;
+        self.refit_reader_ink((crect.w, crect.h));
         let view = self.reader_view;
 
         if let Some(ref img) = self.reader_image {
@@ -3520,7 +3989,7 @@ impl App {
                 canvas,
                 w / 2,
                 crect.y + 330,
-                "Open any PDF, EPUB, Markdown, DOCX, or arXiv paper.",
+                "Open any PDF, EPUB, Markdown, DOCX, Manga series, or arXiv paper.",
                 32.0,
                 false,
                 DARK_GRAY,
@@ -3536,10 +4005,13 @@ impl App {
                 MID_GRAY,
                 Some(w - 180),
             );
-            let open_r = Rect::new(w / 2 - 420, crect.y + 490, 390, 108);
-            let arxiv_r = Rect::new(w / 2 + 30, crect.y + 490, 390, 108);
-            self.draw_button(canvas, open_r, "Browse Library", true, BtnAction::ReaderOpenFiles);
-            self.draw_button(canvas, arxiv_r, "Fetch arXiv Paper", false, BtnAction::ReaderFetchArxiv);
+            let bw = 360;
+            let bgap = 36;
+            let start_x = (w - (bw * 3 + bgap * 2)) / 2;
+            let by = crect.y + 490;
+            self.draw_button(canvas, Rect::new(start_x, by, bw, 108), "Documents", true, BtnAction::ReaderOpenFiles);
+            self.draw_button(canvas, Rect::new(start_x + bw + bgap, by, bw, 108), "Manga Series", true, BtnAction::OpenManga);
+            self.draw_button(canvas, Rect::new(start_x + (bw + bgap) * 2, by, bw, 108), "arXiv PDF", false, BtnAction::ReaderFetchArxiv);
         }
 
         for s in &self.reader_strokes {
@@ -3595,14 +4067,19 @@ impl App {
             canvas,
             w,
             Some(("< Reader", BtnAction::ReaderBackToPage)),
-            "Document Library",
+            "Reader · Documents",
             &sub,
-            Some(("arXiv ID", BtnAction::ReaderFetchArxiv)),
+            Some(("Refresh", BtnAction::ReaderOpenFiles)),
         );
 
+        let pad = 40;
         let bar_y = top + 16;
-        self.draw_button(canvas, Rect::new(40, bar_y, 300, 74), "Search Library", true, BtnAction::ReaderSearchFiles);
-        self.draw_button(canvas, Rect::new(360, bar_y, 320, 74), "Fetch arXiv PDF", false, BtnAction::ReaderFetchArxiv);
+        // Segmented Reader mode switcher (Documents | Manga)
+        self.draw_button(canvas, Rect::new(pad, bar_y, 230, 74), "Documents", true, BtnAction::ReaderOpenFiles);
+        self.draw_button(canvas, Rect::new(pad + 242, bar_y, 190, 74), "Manga", false, BtnAction::OpenManga);
+        // Right-aligned search & arXiv actions
+        self.draw_button(canvas, Rect::new(w - pad - 300 - 16 - 280, bar_y, 280, 74), "Search Docs", false, BtnAction::ReaderSearchFiles);
+        self.draw_button(canvas, Rect::new(w - pad - 300, bar_y, 300, 74), "Fetch arXiv PDF", false, BtnAction::ReaderFetchArxiv);
 
         let list_y = bar_y + 102;
         if self.reader_files.is_empty() {
@@ -3874,18 +4351,25 @@ impl App {
         let rem_h = (h - y - 48).max(200);
         let box_r = Rect::new(pad, y, w - pad * 2, rem_h);
         canvas.fill_rounded_rect(box_r, 22, WHITE, Some((4, BLACK)));
+        self.draw_button(
+            canvas,
+            Rect::new(box_r.x + box_r.w - 252, box_r.y + 14, 224, 54),
+            "All Threads",
+            false,
+            BtnAction::OpenChatHistory,
+        );
         if !self.fleet_dispatch_reply.trim().is_empty() {
             self.fonts.draw_text(
                 canvas,
                 box_r.x + 28,
-                box_r.y + 22,
+                box_r.y + 24,
                 &format!("LAST DIRECTIVE RESPONSE ({})", self.fleet_dispatch_host),
                 26.0,
                 true,
                 BLACK,
-                Some(box_r.w - 56),
+                Some(box_r.w - 300),
             );
-            let mut ly = box_r.y + 66;
+            let mut ly = box_r.y + 82;
             for line in self.fonts.wrap_lines(&self.fleet_dispatch_reply, 26.0, false, box_r.w - 56) {
                 if ly > box_r.y + box_r.h - 42 {
                     break;
@@ -3894,18 +4378,25 @@ impl App {
                 ly += 36;
             }
         } else if let Some(ref snap) = self.fleet_ops {
-            self.fonts.draw_text(canvas, box_r.x + 28, box_r.y + 22, "RECENT FLEET SESSIONS", 26.0, true, BLACK, Some(box_r.w - 56));
-            let mut ly = box_r.y + 68;
+            self.fonts.draw_text(canvas, box_r.x + 28, box_r.y + 24, "RECENT FLEET THREADS", 26.0, true, BLACK, Some(box_r.w - 300));
+            let mut ly = box_r.y + 84;
             if snap.recent_sessions.is_empty() {
                 self.fonts.draw_text(canvas, box_r.x + 28, ly, "No recent sessions logged yet.", 26.0, false, DARK_GRAY, Some(box_r.w - 56));
             } else {
-                for s in &snap.recent_sessions {
+                let sessions = snap.recent_sessions.clone();
+                for s in sessions {
                     if ly > box_r.y + box_r.h - 44 {
                         break;
                     }
                     let row_txt = format!("• {}  ({} msgs)", s.title, s.message_count);
                     self.fonts.draw_text(canvas, box_r.x + 28, ly, &row_txt, 26.0, false, BLACK, Some(box_r.w - 56));
-                    ly += 42;
+                    if !s.id.is_empty() {
+                        self.buttons.push(HitButton {
+                            rect: Rect::new(box_r.x + 16, ly - 6, box_r.w - 32, 40),
+                            action: BtnAction::SelectSession(s.id),
+                        });
+                    }
+                    ly += 44;
                 }
             }
         }
@@ -3921,17 +4412,20 @@ impl App {
         let top = self.draw_header(
             canvas,
             w,
-            Some(("< Home", BtnAction::GoHome)),
-            "MANGA LIBRARY",
+            Some(("< Reader", BtnAction::ReaderBackToPage)),
+            "Reader · Manga",
             &sub,
             Some(("Refresh", BtnAction::MangaRefresh)),
         );
 
         let pad = 48;
         let bar_y = top + 18;
-        self.draw_button(canvas, Rect::new(pad, bar_y, 290, 74), "Search Series", true, BtnAction::MangaSearchBtn);
+        // Segmented Reader mode switcher (Documents | Manga)
+        self.draw_button(canvas, Rect::new(pad, bar_y, 220, 74), "Documents", false, BtnAction::ReaderOpenFiles);
+        self.draw_button(canvas, Rect::new(pad + 232, bar_y, 180, 74), "Manga", true, BtnAction::MangaRefresh);
+        self.draw_button(canvas, Rect::new(pad + 438, bar_y, 210, 74), "Search", false, BtnAction::MangaSearchBtn);
         let sort_btn_lbl = if self.manga_sort_recent { "Sort: Recent" } else { "Sort: A-Z" };
-        self.draw_button(canvas, Rect::new(pad + 310, bar_y, 260, 74), sort_btn_lbl, false, BtnAction::MangaToggleSort);
+        self.draw_button(canvas, Rect::new(pad + 660, bar_y, 250, 74), sort_btn_lbl, false, BtnAction::MangaToggleSort);
 
         let per_page = 6usize;
         let total_pages = self.manga_series.len().max(1).div_ceil(per_page);
@@ -4639,7 +5133,7 @@ impl App {
         let top = self.draw_header(
             canvas,
             w,
-            Some(("< Builder", BtnAction::BuilderBackToCanvas)),
+            Some(("< Page", BtnAction::BuilderBackToCanvas)),
             &title,
             &sub,
             Some(("Prompt Edit", BtnAction::BuilderPrompt)),
@@ -4711,93 +5205,6 @@ impl App {
         let bw = (w - pad * 2 - gap * 3) / 4;
         for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
             self.draw_button(canvas, Rect::new(pad + i as i32 * (bw + gap), fy, bw, 112), lbl, prim, act);
-        }
-    }
-
-
-    fn draw_art(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
-        let title = self
-            .art_meta
-            .as_ref()
-            .filter(|m| !m.title.is_empty())
-            .map(|m| m.title.clone())
-            .unwrap_or_else(|| "Hermes Art Studio".to_string());
-        let brush = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
-        let state_str = if self.art_image.is_some() { "Artwork loaded" } else { "Blank canvas" };
-        let stroke_lbl = if self.art_strokes.len() == 1 {
-            "1 stroke".to_string()
-        } else {
-            format!("{} strokes", self.art_strokes.len())
-        };
-        let sub = format!("{state_str}  ·  Brush: {}  ·  {stroke_lbl}", brush.label);
-
-        let top = self.draw_header(
-            canvas,
-            w,
-            Some(("< Home", BtnAction::GoHome)),
-            &title,
-            &sub,
-            Some(("Gallery", BtnAction::ArtGallery)),
-        );
-        self.draw_button(
-            canvas,
-            Rect::new(w - 506, 22, 220, 82),
-            "Set Home",
-            false,
-            BtnAction::ArtSetHome,
-        );
-
-        let bar_h = 112;
-        let bar_y = top + 8;
-        let brush_lbl = format!("Brush: {}", brush.label);
-        let specs: [(&str, bool, BtnAction); 7] = [
-            ("New", false, BtnAction::ArtNew),
-            (&brush_lbl, false, BtnAction::ArtCycleBrush),
-            ("Undo", false, BtnAction::ArtUndo),
-            ("Clear", false, BtnAction::ArtClear),
-            ("Prompt", false, BtnAction::ArtPrompt),
-            ("Edit Art", false, BtnAction::ArtEdit),
-            ("Make Art", true, BtnAction::ArtMake),
-        ];
-        let pad_x = 18;
-        let gap = 12;
-        let btn_w = (w - pad_x * 2 - gap * 6) / 7;
-        for (i, (lbl, prim, act)) in specs.into_iter().enumerate() {
-            let r = Rect::new(pad_x + i as i32 * (btn_w + gap), bar_y, btn_w, bar_h - 16);
-            self.draw_button(canvas, r, lbl, prim, act);
-        }
-
-        let div_y = bar_y + bar_h - 4;
-        canvas.fill_rect(Rect::new(0, div_y, w, 4), BLACK);
-
-        let crect = Rect::new(0, div_y + 4, w, h - (div_y + 4));
-        self.canvas_rect = crect;
-        self.paint_art_canvas(canvas, crect);
-    }
-
-    fn paint_art_canvas(&self, canvas: &mut Canvas, crect: Rect) {
-        if let Some(ref img) = self.art_image {
-            canvas.blit_fit_gray(img, crect, true);
-        } else {
-            canvas.fill_rect(crect, WHITE);
-            if self.art_strokes.is_empty() && self.active_art_stroke.is_none() {
-                self.fonts.draw_centered(
-                    canvas,
-                    crect.x + crect.w / 2,
-                    crect.y + 62,
-                    "Draw a sketch or tap Prompt, then tap Make Art.",
-                    28.0,
-                    false,
-                    MID_GRAY,
-                    Some(crect.w - 120),
-                );
-            }
-        }
-        for s in &self.art_strokes {
-            draw_stroke_on(canvas, crect, s, None);
-        }
-        if let Some(ref s) = self.active_art_stroke {
-            draw_stroke_on(canvas, crect, s, None);
         }
     }
 
@@ -4974,35 +5381,6 @@ impl App {
         self.draw_button(canvas, Rect::new(pad_b + bw + gap, fy, bw, 112), "Down", false, BtnAction::FeedScrollDown);
     }
 
-    fn draw_gallery(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
-        let top = self.draw_header(
-            canvas,
-            w,
-            Some(("< Studio", BtnAction::OpenArtStudio)),
-            "Art Studio Gallery",
-            "Tap any previous artwork to load and edit it",
-            Some(("Refresh", BtnAction::ArtRefresh)),
-        );
-        let pad = 44;
-        let row_h = 138;
-        let mut y = top + 30;
-        if self.art_history.is_empty() {
-            self.fonts.draw_centered(canvas, w / 2, h / 2, "No saved artworks yet.", 36.0, false, DARK_GRAY, Some(w - 120));
-            return;
-        }
-        let max_rows = ((h - y - 40) / (row_h + 18)).max(1) as usize;
-        let items: Vec<ArtworkMeta> = self.art_history.iter().take(max_rows).cloned().collect();
-        for art in items {
-            let r = Rect::new(pad, y, w - pad * 2, row_h);
-            canvas.fill_rounded_rect(r, 14, WHITE, Some((3, BLACK)));
-            let title = if art.title.is_empty() { art.id.clone() } else { art.title.clone() };
-            self.fonts.draw_text(canvas, r.x + 32, r.y + 38, &title, 34.0, true, BLACK, Some(r.w - 64));
-            self.buttons.push(HitButton { rect: r, action: BtnAction::SelectArtwork(art.id) });
-            y += row_h + 18;
-        }
-    }
-
-
     fn draw_text_viewer(&mut self, canvas: &mut Canvas, w: i32, h: i32, is_reply: bool) {
         let title = self.viewer_title.clone();
         let sub = if is_reply && self.reply_page_updated {
@@ -5068,7 +5446,7 @@ impl App {
         let sub = if self.cfg.air_gap {
             format!("{count} queued locally  ·  Air-Gap Mode is ON")
         } else {
-            format!("{count} queued locally  ·  Tap Sync All when online")
+            format!("{count} waiting  ·  They go out by themselves once there is a connection")
         };
         let top = self.draw_header(
             canvas,
@@ -5226,12 +5604,13 @@ impl App {
             }
         };
 
-        let rows: [(String, &str, BtnAction); 6] = [
+        let rows: [(String, &str, BtnAction); 7] = [
             (format!("Primary Bridge:  {}", mask_endpoint(&self.cfg.bridge_url)), "Edit", BtnAction::EditBridgeUrl),
             (format!("Secondary Bridge:  {}", mask_endpoint(&self.cfg.onyx_bridge_url)), "Edit", BtnAction::EditOnyxUrl),
             (format!("Fallback LAN Bridge:  {}", mask_endpoint(&self.cfg.lan_url)), "Edit", BtnAction::EditLanUrl),
             (format!("Remote Key:  {key_masked}"), "Edit", BtnAction::EditRemoteKey),
             (format!("Paper Style:  {}", if self.cfg.ruled_paper { "Ruled Lines" } else { "Blank White" }), "Toggle", BtnAction::ToggleRuled),
+            (format!("Follow the agent:  {}", if self.cfg.follow_agent { "ON  (new pages open by themselves on Home)" } else { "OFF  (new pages wait under To Review)" }), "Toggle", BtnAction::ToggleFollowAgent),
             (format!("Bridge Status ({}):  {}", self.cfg.active_host_label(), self.bridge_status), "Test Now", BtnAction::TestBridge),
         ];
 
@@ -5281,7 +5660,8 @@ impl App {
 
     fn draw_pin_lock(&mut self, canvas: &mut Canvas, w: i32, h: i32) {
         canvas.fill_rounded_rect(Rect::new(64, 64, w - 128, h - 128), 24, WHITE, Some((4, BLACK)));
-        self.fonts.draw_centered(canvas, w / 2, 270, "HERMES", 78.0, true, BLACK, Some(w - 200));
+        let lock_title = self.cfg.os_name().to_uppercase();
+        self.fonts.draw_centered(canvas, w / 2, 270, &lock_title, 78.0, true, BLACK, Some(w - 200));
         self.fonts.draw_centered(
             canvas,
             w / 2,
@@ -5419,6 +5799,9 @@ impl App {
                 }
                 match self.screen {
                     Screen::Paper => {
+                        if let Some(ref mut job) = self.pending_paper_job {
+                            job.user_panned = true;
+                        }
                         self.paper_view.pan_by_screen(dx, dy);
                         self.render(display, Waveform::Gl16);
                     }
@@ -5450,6 +5833,7 @@ impl App {
                             self.render(display, Waveform::Gl16);
                         }
                     }
+                    Screen::PaperPages if dx.abs() > 70 => self.pages_key(PagesKey::Turn(if dx < 0 { 1 } else { -1 }), display),
                     Screen::MangaChapters => {
                         if dx < -70 && self.manga_chapters_page < self.manga_chapters_total_pages {
                             let next = self.manga_chapters_page + 1;
@@ -5459,6 +5843,7 @@ impl App {
                             self.load_manga_chapters_page(prev, display);
                         }
                     }
+                    Screen::Story => self.story_swipe(dx, display),
                     Screen::GamePlay => {
                         let cmd = self.games.handle_swipe(dx, dy);
                         self.apply_game_command(cmd, display);
@@ -5526,6 +5911,12 @@ impl App {
                     return;
                 }
                 if matches!(self.screen, Screen::GamesHub | Screen::GamePlay) {
+                    let swipes = self.screen == Screen::GamePlay && self.games.active == crate::games::GameKind::Game2048;
+                    self.game_pen = (swipes && !self.games.hits.iter().any(|b| b.rect.contains(x, y))).then_some(((x, y), (x, y)));
+                    if self.screen == Screen::GamePlay && self.games.active == crate::games::GameKind::WordSearch && self.games.search.grid.contains(x, y) {
+                        self.game_line = vec![(x, y)];
+                        return;
+                    }
                     self.handle_game_tap(x, y, Some(tool), display);
                     return;
                 }
@@ -5548,16 +5939,41 @@ impl App {
                 if on_button
                     || !matches!(
                         self.screen,
-                        Screen::Paper | Screen::Reader | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art
+                        Screen::Paper | Screen::Reader | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art | Screen::Story | Screen::Guess
                     )
                     || !self.canvas_rect.contains(x, y)
                 {
                     self.handle_tap(x, y, display);
                     return;
                 }
+                if self.screen == Screen::Art {
+                    self.art_pen_down(x, y, pressure, tool, display);
+                    return;
+                }
+                if self.screen == Screen::Story {
+                    self.story_pen_down(x, y, pressure, tool, display);
+                    return;
+                }
+                if self.screen == Screen::Guess {
+                    self.guess_pen_down(x, y, pressure, tool, display);
+                    return;
+                }
                 self.on_pen_down(x, y, pressure, tool, display);
             }
             InputEvent::PenMove { x, y, pressure, tool } => {
+                if let Some((_, now)) = self.game_pen.as_mut() {
+                    *now = (x, y);
+                    return;
+                }
+                if let Some(&(x0, y0)) = self.game_line.last() {
+                    if (x - x0).abs() + (y - y0).abs() >= 4 {
+                        self.game_line.push((x, y));
+                        display.canvas.draw_thick_line(x0, y0, x, y, 8, BLACK);
+                        let area = Rect::new(x.min(x0) - 8, y.min(y0) - 8, (x - x0).abs() + 16, (y - y0).abs() + 16);
+                        self.pending_pen_dirty = Some(crate::ink::join(self.pending_pen_dirty, area));
+                    }
+                    return;
+                }
                 if self.screen == Screen::Builder && self.builder_prompt_pad_open {
                     if self.builder_prompt_rect.contains(x, y) {
                         self.on_prompt_pad_pen_move(x, y, pressure, tool, display);
@@ -5567,19 +5983,59 @@ impl App {
                 if !self.host_dropdown_open
                     && matches!(
                         self.screen,
-                        Screen::Paper | Screen::Reader | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art
+                        Screen::Paper | Screen::Reader | Screen::Newspaper | Screen::Builder | Screen::Sheets | Screen::Art | Screen::Story | Screen::Guess
                     )
                     && self.canvas_rect.contains(x, y)
                 {
+                    if self.screen == Screen::Art {
+                        self.art_pen_move(x, y, pressure, tool, display);
+                        return;
+                    }
+                    if self.screen == Screen::Story {
+                        self.story_pen_move(x, y, pressure, display);
+                        return;
+                    }
+                    if self.screen == Screen::Guess {
+                        self.guess_pen_move(x, y, pressure, display);
+                        return;
+                    }
                     self.on_pen_move(x, y, pressure, tool, display);
                 }
             }
             InputEvent::PenUp => {
+                if !self.game_line.is_empty() {
+                    self.flush_pending_pen(display);
+                    let line = std::mem::take(&mut self.game_line);
+                    if self.screen == Screen::GamePlay && self.games.active == crate::games::GameKind::WordSearch {
+                        let cmd = crate::games::letter_games::search_stroke(&mut self.games, &line);
+                        self.apply_game_command(cmd, display);
+                    }
+                    return;
+                }
+                if let Some((from, to)) = self.game_pen.take() {
+                    if self.screen == Screen::GamePlay {
+                        let cmd = self.games.handle_swipe(to.0 - from.0, to.1 - from.1);
+                        self.apply_game_command(cmd, display);
+                    }
+                    return;
+                }
                 if self.screen == Screen::Builder && self.builder_prompt_pad_open {
                     self.flush_pending_pen(display);
                     if let Some(s) = self.active_builder_prompt_stroke.take() {
                         self.builder_prompt_strokes.push(s);
                     }
+                    return;
+                }
+                if self.screen == Screen::Art {
+                    self.art_pen_up(display);
+                    return;
+                }
+                if self.screen == Screen::Story {
+                    self.story_pen_up(display);
+                    return;
+                }
+                if self.screen == Screen::Guess {
+                    self.guess_pen_up(display);
                     return;
                 }
                 self.on_pen_up(display);
@@ -5712,18 +6168,9 @@ impl App {
         }
 
         // Richer, slightly thicker rollerball ink (5..12px at 1.0x on 300 PPI Scribe)
-        let (world_thickness, screen_thickness, color) = match self.screen {
-            Screen::Art => {
-                let b = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
-                let t = ((b.base_size as f32) * (0.7 + 0.65 * pressure)).round() as i32;
-                (t.max(3), t.max(3), b.color)
-            }
-            _ => {
-                let st = (5.0 + 6.5 * pressure).round() as i32;
-                let wt = ((st as f32) / view.zoom).round() as i32;
-                (wt.max(4), st.max(4), BLACK)
-            }
-        };
+        let screen_thickness = ((5.0 + 6.5 * pressure).round() as i32).max(4);
+        let world_thickness = ((screen_thickness as f32 / view.zoom).round() as i32).max(4);
+        let color = BLACK;
 
         let stroke = Stroke { points: vec![(cx, cy, world_thickness)], color };
         let was_empty = match self.screen {
@@ -5733,7 +6180,6 @@ impl App {
                     && self.paper_attachments.is_empty()
             }
             Screen::Builder => self.builder_strokes.is_empty() && self.live_image.is_none(),
-            Screen::Art => self.art_strokes.is_empty() && self.art_image.is_none(),
             _ => false,
         };
 
@@ -5743,7 +6189,6 @@ impl App {
             Screen::Newspaper => self.active_news_stroke = Some(stroke),
             Screen::Builder => self.active_builder_stroke = Some(stroke),
             Screen::Sheets => self.active_sheet_stroke = Some(stroke),
-            Screen::Art => self.active_art_stroke = Some(stroke),
             _ => return,
         }
 
@@ -5791,7 +6236,6 @@ impl App {
             Screen::Newspaper => self.active_news_stroke.as_mut(),
             Screen::Builder => self.active_builder_stroke.as_mut(),
             Screen::Sheets => self.active_sheet_stroke.as_mut(),
-            Screen::Art => self.active_art_stroke.as_mut(),
             _ => None,
         };
         let Some(stroke) = active else { return };
@@ -5801,18 +6245,8 @@ impl App {
             return;
         }
 
-        let (world_thickness, screen_thickness) = match self.screen {
-            Screen::Art => {
-                let b = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
-                let t = ((b.base_size as f32) * (0.7 + 0.65 * pressure)).round() as i32;
-                (t.max(3), t.max(3))
-            }
-            _ => {
-                let st = (5.0 + 6.5 * pressure).round() as i32;
-                let wt = ((st as f32) / view.zoom).round() as i32;
-                (wt.max(4), st.max(4))
-            }
-        };
+        let screen_thickness = ((5.0 + 6.5 * pressure).round() as i32).max(4);
+        let world_thickness = ((screen_thickness as f32 / view.zoom).round() as i32).max(4);
 
         stroke.points.push((cx, cy, world_thickness));
         display.canvas.draw_thick_line(x0, y0, sx, sy, screen_thickness, stroke.color);
@@ -5854,13 +6288,13 @@ impl App {
 
 
     pub fn flush_all_drafts(&mut self) {
+        self.art_store(true);
         if self.drafts_dirty_at.take().is_some() {
             self.sync_current_paper_page();
-            self.store.save_paper_pages(&self.paper_pages);
+            self.store.save_paper_pages(&mut self.paper_pages);
             self.store.save_paper_replies(&self.paper_replies);
             self.store.save_strokes("paper", &self.paper_strokes);
             self.store.save_strokes("builder", &self.builder_strokes);
-            self.store.save_strokes("art", &self.art_strokes);
         }
     }
 
@@ -5894,9 +6328,6 @@ impl App {
             Screen::Sheets => self.active_sheet_stroke.take().map(|s| {
                 self.sheet_strokes.push(s);
             }),
-            Screen::Art => self.active_art_stroke.take().map(|s| {
-                self.art_strokes.push(s);
-            }),
             _ => None,
         };
         if committed.is_some() {
@@ -5906,74 +6337,32 @@ impl App {
     }
 
 
+    /// Rewrites the title on the grey strip after a pen stroke, so its ink count stays true.
+    /// Draws exactly what a full render would, without touching the keys beside it.
     fn refresh_canvas_header_only(&self, display: &mut Display) {
         let w = display.width();
-        let text_left = 266;
-        let text_right = if self.screen == Screen::Paper { w - 518 } else { w - 280 };
-        let avail_w = (text_right - text_left).max(200);
-        let patch = Rect::new(text_left - 8, 8, avail_w + 16, 114);
-        display.canvas.fill_rect(patch, WHITE);
-
-        let (title, sub) = match self.screen {
-            Screen::Paper => {
-                let mode_str = if self.cfg.ruled_paper { "Ruled" } else { "Blank" };
-                let strokes_str = if self.paper_strokes.is_empty() {
-                    "Ready".to_string()
-                } else if self.paper_strokes.len() == 1 {
-                    "1 stroke".to_string()
-                } else {
-                    format!("{} strokes", self.paper_strokes.len())
-                };
-                let page_num = self.paper_page_idx + 1;
-                let page_total = self.paper_pages.len().max(1);
-                let host = self.cfg.active_host_label();
-                (
-                    format!("Paper · Page {page_num}/{page_total}"),
-                    format!("{mode_str}  ·  {strokes_str}  ·  {host} {}", self.bridge_status),
-                )
-            }
-            Screen::Builder => {
-                let title = if self.live_image.is_some() && !self.live_title.is_empty() {
-                    self.live_title.clone()
-                } else {
-                    "HTML Builder".to_string()
-                };
-                let state_str = if self.live_image.is_some() {
-                    "Live HTML"
-                } else {
-                    "Blueprint Grid"
-                };
-                let markup_str = if self.builder_strokes.is_empty() {
-                    "No markups".to_string()
-                } else if self.builder_strokes.len() == 1 {
-                    "1 markup".to_string()
-                } else {
-                    format!("{} markups", self.builder_strokes.len())
-                };
-                (title, format!("{state_str}  ·  {markup_str}  ·  {}", self.bridge_status))
-            }
-            Screen::Art => {
-                let title = self
-                    .art_meta
-                    .as_ref()
-                    .filter(|m| !m.title.is_empty())
-                    .map(|m| m.title.clone())
-                    .unwrap_or_else(|| "Hermes Art Studio".to_string());
-                let brush = ART_BRUSHES[self.cfg.art_brush % ART_BRUSHES.len()];
-                let state_str = if self.art_image.is_some() { "Artwork loaded" } else { "Blank canvas" };
-                let stroke_lbl = if self.art_strokes.len() == 1 {
-                    "1 stroke".to_string()
-                } else {
-                    format!("{} strokes", self.art_strokes.len())
-                };
-                (title, format!("{state_str}  ·  Brush: {}  ·  {stroke_lbl}", brush.label))
-            }
+        let on_desk = self.screen == Screen::Builder && self.desk_item.is_some() && !self.desk_more;
+        let (left, right) = match self.screen {
+            // Paper carries a second key beside the right one.
+            Screen::Paper => (STRIP_TEXT_LEFT, w - 518),
+            Screen::Builder if on_desk => self.review_strip_span(w),
+            Screen::Builder => (STRIP_TEXT_LEFT, w - 280),
+            // The other pen screens do not count ink in their title: nothing to rewrite.
             _ => return,
         };
-
-        self.fonts.draw_text(&mut display.canvas, text_left, 20, &title, 40.0, true, BLACK, Some(avail_w));
-        self.fonts.draw_text(&mut display.canvas, text_left, 72, &sub, 25.0, false, DARK_GRAY, Some(avail_w));
-        display.flush(patch, Waveform::Du);
+        let patch = Rect::new(left - 8, 8, right - left + 16, 114);
+        display.canvas.fill_rect(patch, PANEL);
+        if on_desk {
+            self.draw_review_strip_text(&mut display.canvas, w);
+        } else {
+            let (title, sub) = match self.screen {
+                Screen::Paper => self.paper_strip_text(),
+                _ => self.builder_strip_text(),
+            };
+            self.draw_strip_text(&mut display.canvas, left, right, &title, &sub);
+        }
+        // Du is black and white only and would bleach the grey strip.
+        display.flush(patch, Waveform::Gl16);
     }
 
     fn erase_at(&mut self, cx: i32, cy: i32, display: &mut Display) {
@@ -6000,11 +6389,6 @@ impl App {
                 });
                 (self.builder_strokes.len() != before_s || self.builder_labels.len() != before_l, "builder")
             }
-            Screen::Art => {
-                let before = self.art_strokes.len();
-                self.art_strokes.retain(|s| !stroke_hits_point(s, cx, cy, r2));
-                (self.art_strokes.len() != before, "art")
-            }
             _ => return,
         };
         if changed {
@@ -6012,11 +6396,10 @@ impl App {
                 "paper" => {
                     self.paper_sent_count = self.paper_sent_count.min(self.paper_strokes.len());
                     self.sync_current_paper_page();
-                    self.store.save_paper_pages(&self.paper_pages);
+                    self.store.save_paper_pages(&mut self.paper_pages);
                 }
                 "reader" => {}
-                "builder" => self.store.save_strokes("builder", &self.builder_strokes),
-                _ => self.store.save_strokes("art", &self.art_strokes),
+                _ => self.store.save_strokes("builder", &self.builder_strokes),
             }
             self.render(display, Waveform::Gl16);
         }
@@ -6048,6 +6431,10 @@ impl App {
 
         let hit = self.buttons.iter().find(|b| b.rect.contains(x, y)).map(|b| b.action.clone());
         let Some(action) = hit else {
+            if self.screen == Screen::Story && self.keyboard.is_none() && !self.quick_shade_open && !self.host_dropdown_open {
+                self.story_tap(x, y, display);
+                return;
+            }
             if self.quick_shade_open {
                 self.quick_shade_open = false;
                 self.render(display, Waveform::Gl16);
@@ -6116,6 +6503,43 @@ impl App {
             BtnAction::OpenManga => self.open_manga(display),
             BtnAction::OpenNewspaper => self.open_newspaper(display),
             BtnAction::OpenFleetOps => self.open_fleet_ops(display),
+            BtnAction::OpenReview(id) => self.open_review(&id, display),
+            BtnAction::OpenDesk => self.open_desk(display),
+            BtnAction::DeskRefresh => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · The desk shows the last saved list.");
+                } else {
+                    self.kick_desk_refresh(true);
+                    self.set_toast("Checking the desk…");
+                }
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::DeskDismiss(id) => self.desk_dismiss(&id, display),
+            BtnAction::DeskApprove => self.desk_approve(display),
+            BtnAction::DeskVersion(n) => {
+                if let Some(id) = self.desk_item.as_ref().map(|i| i.id.clone()) {
+                    self.open_review_version(&id, Some(n), display);
+                }
+            }
+            BtnAction::DeskNext => self.desk_next(display),
+            BtnAction::DeskToggleMore => {
+                self.desk_more = !self.desk_more;
+                self.render(display, Waveform::Gl16);
+            }
+            BtnAction::ToggleFollowAgent => {
+                self.cfg.follow_agent = !self.cfg.follow_agent;
+                self.save_cfg();
+                self.render(display, Waveform::Du);
+            }
+            BtnAction::RefreshToday => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap ON · Today shows the last saved page.");
+                } else {
+                    self.force_today_refresh();
+                    self.set_toast("Checking for a newer Today page…");
+                }
+                self.render(display, Waveform::Du);
+            }
             BtnAction::OpenGames => {
                 self.screen = Screen::GamesHub;
                 self.render(display, Waveform::Gl16);
@@ -6131,16 +6555,7 @@ impl App {
                 }
             }
             BtnAction::OpenSheets => self.open_sheets(display),
-            BtnAction::OpenArtStudio => {
-                self.screen = Screen::Art;
-                self.render(display, Waveform::Gl16);
-                if !self.cfg.air_gap {
-                    self.refresh_art_state(display);
-                } else if self.art_image.is_some() {
-                    self.set_toast("Air-Gapped · Showing cached artwork");
-                    self.render(display, Waveform::Du);
-                }
-            }
+            BtnAction::OpenArtStudio => self.show_art(display),
             BtnAction::OpenChatHistory => {
                 if self.cfg.air_gap {
                     self.set_toast("Air-Gap Mode is active (chat history is on bridge).");
@@ -6171,25 +6586,7 @@ impl App {
                 self.set_toast(format!("Desktop: {}", self.desktop_rotation.label()));
                 self.refresh_remote_desktop(display, false);
             }
-            BtnAction::ArtSetHome => {
-                let Some(ref art) = self.art_image else {
-                    self.set_toast("Generate or load artwork first, then tap Set Home.");
-                    self.render(display, Waveform::Du);
-                    return;
-                };
-                let dest = home_art_path(&self.cfg_path);
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                match art.save_png(&dest) {
-                    Ok(()) => {
-                        self.home_art = Some(art.clone());
-                        self.set_toast("Saved as Home Screen Art!");
-                    }
-                    Err(e) => self.set_toast(format!("Set Home failed: {e}")),
-                }
-                self.render(display, Waveform::Du);
-            }
+            BtnAction::ArtSetHome => self.art_set_home(display),
             BtnAction::CloseQuickShade => {
                 self.quick_shade_open = false;
                 self.render(display, Waveform::Gl16);
@@ -6209,6 +6606,8 @@ impl App {
             }
             BtnAction::QuickShadeToggleAirGap => {
                 self.cfg.air_gap = !self.cfg.air_gap;
+                self.outbox.hurry(std::time::Duration::ZERO);
+                self.pages.hurry();
                 if self.cfg.air_gap {
                     set_wifi_radio(false);
                     self.bridge_status = "Air-Gapped".to_string();
@@ -6356,38 +6755,6 @@ impl App {
                     self.render(display, Waveform::Gc16Full);
                 }
             }
-            BtnAction::OpenMeetingPad => {
-                self.start_new_paper(display);
-                self.set_toast("Meeting Pad ready · Write notes, then tap Send.");
-                self.render(display, Waveform::Du);
-            }
-            BtnAction::OpenJournal => {
-                if self.cfg.air_gap {
-                    self.start_new_paper(display);
-                    self.set_toast("Air-Gap Journal · Write notes; they will queue for private reflection.");
-                    self.render(display, Waveform::Du);
-                } else {
-                    self.draw_busy_banner(display, "Opening Daily Check-In worksheet…");
-                    match self.bridge.apply_live_page_template(&self.cfg, "journal", &self.live_revision) {
-                        Ok(meta) => {
-                            self.live_title = meta.title;
-                            self.live_revision = meta.revision;
-                            self.live_origin = None;
-                            self.builder_strokes.clear();
-                            self.builder_labels.clear();
-                            self.screen = Screen::Builder;
-                            self.refresh_builder_page(display);
-                            self.set_toast("Private Journal · Circle scores, write notes, then tap Send.");
-                            self.render(display, Waveform::Gc16Full);
-                        }
-                        Err(e) => {
-                            self.start_new_paper(display);
-                            self.set_toast(format!("Journal template offline ({e}) · Write #journal on Paper."));
-                            self.render(display, Waveform::Du);
-                        }
-                    }
-                }
-            }
             // Fleet Host Dropdown
             BtnAction::OpenHostDropdown => {
                 self.quick_shade_open = false;
@@ -6438,24 +6805,34 @@ impl App {
                 self.render(display, Waveform::Gl16);
             }
             // Paper actions (multi-page: each page owns its own Hermes conversation session!)
-            BtnAction::PaperNew => self.start_new_paper(display),
+            BtnAction::PaperNew => {
+                if let Some(job) = self.pending_paper_job.take() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    self.status_log.clear();
+                }
+                self.start_new_paper(display);
+            }
             BtnAction::PaperPrevPage => self.paper_prev_page(display),
             BtnAction::PaperNextPage => self.paper_next_page(display),
             BtnAction::PaperUndo => {
                 if self.paper_strokes.pop().is_some() {
                     self.paper_sent_count = self.paper_sent_count.min(self.paper_strokes.len());
                     self.sync_current_paper_page();
-                    self.store.save_paper_pages(&self.paper_pages);
+                    self.store.save_paper_pages(&mut self.paper_pages);
                     self.render(display, Waveform::Gl16);
                 }
             }
             BtnAction::PaperClear => {
+                if let Some(job) = self.pending_paper_job.take() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    self.status_log.clear();
+                }
                 self.paper_strokes.clear();
                 self.paper_sent_count = 0;
                 self.paper_replies.clear();
                 self.paper_attachments.clear();
                 self.sync_current_paper_page();
-                self.store.save_paper_pages(&self.paper_pages);
+                self.store.save_paper_pages(&mut self.paper_pages);
                 self.render(display, Waveform::Gl16);
             }
             BtnAction::PaperOpenFiles => {
@@ -6511,7 +6888,7 @@ impl App {
                                     let title = att.title.clone();
                                     self.paper_attachments.push(att);
                                     self.sync_current_paper_page();
-                                    self.store.save_paper_pages(&self.paper_pages);
+                                    self.store.save_paper_pages(&mut self.paper_pages);
                                     let vis_h_world = crect.h as f32 / self.paper_view.zoom;
                                     let vis_bottom = self.paper_view.pan_y + vis_h_world - 130.0;
                                     if att_bot as f32 > vis_bottom {
@@ -6544,7 +6921,7 @@ impl App {
                 if idx < self.paper_attachments.len() {
                     let removed = self.paper_attachments.remove(idx);
                     self.sync_current_paper_page();
-                    self.store.save_paper_pages(&self.paper_pages);
+                    self.store.save_paper_pages(&mut self.paper_pages);
                     self.set_toast(format!("Removed {}", removed.title));
                     self.render(display, Waveform::Gl16);
                 }
@@ -6571,6 +6948,53 @@ impl App {
             }
             BtnAction::PaperActions => self.send_paper_ink(Some("meeting-actions"), display),
             BtnAction::PaperSend => self.send_paper_ink(None, display),
+            BtnAction::PaperCancel => {
+                if let Some(job) = self.pending_paper_job.take() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    self.status_log.clear();
+                    let same_page = self.paper_page_idx == job.page_idx;
+                    let mut kept_partial = false;
+                    if same_page {
+                        // Commit any buffered partial tail so the user doesn't lose the final words
+                        if job.stream_raw.len() > job.committed_len {
+                            if let Some(r) = self.paper_replies.get_mut(job.reply_idx) {
+                                r.text.push_str(&job.stream_raw[job.committed_len..]);
+                            }
+                        }
+                        if let Some(r) = self.paper_replies.get_mut(job.reply_idx) {
+                            if r.text.trim().is_empty() {
+                                self.paper_replies.remove(job.reply_idx);
+                            } else {
+                                r.elapsed_ms = job.started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                kept_partial = true;
+                                if job.from_ink {
+                                    self.paper_sent_count = self.paper_sent_count.max(job.stroke_watermark);
+                                }
+                            }
+                        }
+                        self.sync_current_paper_page();
+                        self.drafts_dirty_at = Some(Instant::now());
+                    }
+                    self.set_toast(if kept_partial {
+                        "Stopped · Partial reply kept on Paper."
+                    } else {
+                        "Cancelled."
+                    });
+                    self.render(display, Waveform::Gl16);
+                }
+            }
+            BtnAction::PaperJumpBottom => {
+                let crect = self.canvas_rect;
+                let bottom_wy = self.paper_content_bottom_world_y(crect);
+                let vis_h_world = (crect.h as f32 / self.paper_view.zoom).max(200.0);
+                let write_margin = 300.0 / self.paper_view.zoom;
+                let target_pan = (bottom_wy as f32 - (vis_h_world - write_margin)).clamp(0.0, 40000.0);
+                self.paper_view.pan_y = target_pan;
+                if let Some(ref mut job) = self.pending_paper_job {
+                    job.user_panned = false;
+                }
+                self.render(display, Waveform::Gl16);
+            }
             BtnAction::PaperReplyExpand => {
                 if !self.paper_replies.is_empty() {
                     let stitched = self
@@ -6626,7 +7050,11 @@ impl App {
             }
             BtnAction::NewsApply => self.submit_newspaper_edit("", display),
             // Dedicated Multi-Format Builder actions (Build & Deployed Artifacts)
-            BtnAction::BuilderNewPage => self.new_builder_page(display),
+            BtnAction::BuilderNewPage => {
+                self.desk_item = None;
+                self.desk_more = false;
+                self.new_builder_page(display)
+            }
             BtnAction::BuilderSelectTool(tool) => {
                 self.builder_tool = tool;
                 self.builder_shape_anchor = None;
@@ -6750,7 +7178,11 @@ impl App {
                 ));
                 self.render(display, Waveform::Du);
             }
-            BtnAction::BuilderSelectPage(id) => self.select_builder_page(&id, display),
+            BtnAction::BuilderSelectPage(id) => {
+                self.desk_item = None;
+                self.desk_more = false;
+                self.select_builder_page(&id, display)
+            }
             BtnAction::BuilderDeletePage(id) => self.delete_builder_page(&id, display),
             BtnAction::BuilderForkDeployed(slug) => self.fork_deployed_artifact(&slug, display),
             BtnAction::BuilderUnpublishDeployed(slug) => self.unpublish_deployed_artifact(&slug, display),
@@ -6981,63 +7413,10 @@ impl App {
                 self.render(display, Waveform::Gl16);
             }
             // Art actions
-            BtnAction::ArtNew => {
-                if !self.cfg.air_gap {
-                    let _ = self.bridge.art_new(&self.cfg);
-                }
-                self.cfg.art_session_id.clear();
-                self.save_cfg();
-                self.art_meta = None;
-                self.art_image = None;
-                self.art_strokes.clear();
-                self.store.save_cached_art(None, None);
-                self.store.save_strokes("art", &self.art_strokes);
-                self.render(display, Waveform::Gc16Full);
-            }
-            BtnAction::ArtCycleBrush => {
-                self.cfg.art_brush = (self.cfg.art_brush + 1) % ART_BRUSHES.len();
-                self.save_cfg();
-                self.render(display, Waveform::Du);
-            }
-            BtnAction::ArtUndo => {
-                if self.art_strokes.pop().is_some() {
-                    self.store.save_strokes("art", &self.art_strokes);
-                    self.render(display, Waveform::Gl16);
-                }
-            }
-            BtnAction::ArtClear => {
-                self.art_strokes.clear();
-                self.store.save_strokes("art", &self.art_strokes);
-                self.render(display, Waveform::Gl16);
-            }
-            BtnAction::ArtPrompt => {
-                self.keyboard = Some((
-                    OnScreenKeyboard::new(
-                        "Art Studio Prompt",
-                        "Describe the artwork or edit (e.g. 'sumi-e ink mountain castle')…",
-                        if self.art_image.is_some() { "Edit Artwork" } else { "Make Art" },
-                        "",
-                    ),
-                    KeyboardTarget::ArtPrompt,
-                ));
-                self.render(display, Waveform::Du);
-            }
-            BtnAction::ArtEdit => self.submit_art("edit", "", display),
-            BtnAction::ArtMake => self.submit_art("generate", "", display),
-            BtnAction::ArtGallery => {
-                if self.cfg.air_gap {
-                    self.set_toast("Air-Gap Mode is active (gallery is on bridge).");
-                    self.render(display, Waveform::Du);
-                    return;
-                }
-                self.draw_busy_banner(display, "Loading Art Gallery…");
-                if let Ok(st) = self.bridge.art_state(&self.cfg) {
-                    self.art_history = st.history;
-                }
-                self.screen = Screen::Gallery;
-                self.render(display, Waveform::Gl16);
-            }
-            BtnAction::ArtRefresh => self.refresh_art_state(display),
+            BtnAction::Art(key) => self.art_key_pressed(key, display),
+            BtnAction::Pages(key) => self.pages_key(key, display),
+            BtnAction::Story(key) => self.story_key(key, display),
+            BtnAction::Guess(key) => self.guess_key(key, display),
             // Reader (PDF / EPUB / MD / arXiv + Margin AI)
             BtnAction::ReaderOpenFiles => {
                 self.screen = Screen::ReaderFiles;
@@ -7284,22 +7663,7 @@ impl App {
             }
             // Lists / Viewer
             BtnAction::SelectSession(id) => self.open_session(&id, display),
-            BtnAction::SelectArtwork(id) => {
-                self.draw_busy_banner(display, "Loading artwork…");
-                if let Ok(meta) = self.bridge.art_select(&self.cfg, &id) {
-                    if let Ok(bytes) = self.bridge.art_download(&self.cfg, Some(&meta.id)) {
-                        if let Ok(img) = Canvas::decode_image(&bytes) {
-                            self.store.save_cached_art(Some(&meta), Some(&bytes));
-                            self.art_meta = Some(meta);
-                            self.art_image = Some(img);
-                            self.art_strokes.clear();
-                            self.store.save_strokes("art", &self.art_strokes);
-                        }
-                    }
-                }
-                self.screen = Screen::Art;
-                self.render(display, Waveform::Gc16Full);
-            }
+            BtnAction::SelectArtwork(id) => self.art_pick(id, display),
             BtnAction::ReplyBackToPage => {
                 self.screen = if self.reply_page_updated { Screen::Builder } else { Screen::Paper };
                 self.render(display, Waveform::Gc16Full);
@@ -7348,11 +7712,8 @@ impl App {
                 self.sync_outbox(display);
             }
             BtnAction::DeleteOutbox(id) => {
-                if let Some(item) = self.outbox_items.iter().find(|it| it.id == id).cloned() {
-                    self.store.remove_outbox_item(&item);
-                    self.outbox_items = self.store.list_outbox();
-                    self.set_toast("Discarded queued item.");
-                }
+                self.discard_outbox_item(&id);
+                self.set_toast("Discarded queued item.");
                 self.render(display, Waveform::Gl16);
             }
             // Canvas Viewport Zoom & Pan
@@ -7486,6 +7847,8 @@ impl App {
             // Settings & Hardware
             BtnAction::ToggleAirGap => {
                 self.cfg.air_gap = !self.cfg.air_gap;
+                self.outbox.hurry(std::time::Duration::ZERO);
+                self.pages.hurry();
                 self.bridge.reset();
                 self.save_cfg();
                 if self.cfg.air_gap {
@@ -7588,12 +7951,26 @@ impl App {
     fn on_keyboard_submit(&mut self, target: KeyboardTarget, text: String, display: &mut Display) {
         match target {
             KeyboardTarget::PaperType => {
-                if text.trim().is_empty() {
+                let clean = text.trim();
+                if clean.is_empty() {
                     self.render(display, Waveform::Gl16);
                     return;
                 }
-                self.send_paper_payload(Some(text.trim()), None, false, None, display);
+                // Stamp the user's typed turn directly onto Paper so typed & handwritten turns form one thread
+                let crect = self.canvas_rect;
+                let user_y = self.paper_content_bottom_world_y(crect) + 40;
+                self.paper_replies.push(PaperReply {
+                    text: clean.to_string(),
+                    start_y: user_y,
+                    host: "You".to_string(),
+                    elapsed_ms: 0,
+                    ..Default::default()
+                });
+                self.sync_current_paper_page();
+                self.drafts_dirty_at = Some(Instant::now());
+                self.send_paper_payload(Some(clean), None, false, None, display);
             }
+            KeyboardTarget::PaperPageSearch => self.search_pages(&text, display),
             KeyboardTarget::PaperFileSearch => {
                 self.paper_file_query = text.trim().to_string();
                 if !self.cfg.air_gap {
@@ -7732,10 +8109,12 @@ impl App {
                 self.screen = Screen::SheetFiles;
                 self.render(display, Waveform::Gl16);
             }
-            KeyboardTarget::ArtPrompt => {
-                let mode = if self.art_image.is_some() { "edit" } else { "generate" };
-                self.submit_art(mode, text.trim(), display);
-            }
+            KeyboardTarget::ArtSay => self.art_said(&text, display),
+            KeyboardTarget::StoryHero => self.story_hero(&text, display),
+            KeyboardTarget::StoryWords => self.story_words(&text, display),
+            KeyboardTarget::GuessWord => self.guess_word(&text, display),
+            KeyboardTarget::GamesOwnTopic => self.games_own_topic(text.trim(), display),
+            KeyboardTarget::ArtWish => self.art_wished(&text, display),
             KeyboardTarget::ReaderSearch => {
                 self.reader_file_query = text.trim().to_string();
                 if !self.cfg.air_gap {
@@ -7838,34 +8217,25 @@ impl App {
         if self.cfg.air_gap {
             return true;
         }
-        let lower = err.to_ascii_lowercase();
-        lower.contains("air-gap")
-            || lower.contains("connect failed")
-            || lower.contains("dns/resolve")
-            || lower.contains("no address")
-            || lower.contains("bridge url not configured")
-            || lower.contains("write headers failed")
-            || lower.contains("read status failed")
+        outbox::is_connection_error(err)
     }
 
     fn sync_current_paper_page(&mut self) {
         if self.paper_pages.is_empty() {
-            self.paper_pages.push(PaperPage {
-                id: "page-1".to_string(),
-                title: "Page 1".to_string(),
-                session_id: String::new(),
-                strokes: Vec::new(),
-                replies: Vec::new(),
-                attachments: Vec::new(),
-                sent_count: 0,
-            });
+            self.paper_pages.push(PaperPage::blank(self.store.next_paper_page_number(&[])));
             self.paper_page_idx = 0;
         }
-        if let Some(pg) = self.paper_pages.get_mut(self.paper_page_idx) {
+        let Some(pg) = self.paper_pages.get_mut(self.paper_page_idx) else { return };
+        if pg.strokes != self.paper_strokes
+            || pg.replies != self.paper_replies
+            || pg.attachments != self.paper_attachments
+            || pg.sent_count != self.paper_sent_count
+        {
             pg.strokes = self.paper_strokes.clone();
             pg.replies = self.paper_replies.clone();
             pg.attachments = self.paper_attachments.clone();
             pg.sent_count = self.paper_sent_count;
+            pg.touch();
         }
     }
 
@@ -7919,7 +8289,7 @@ impl App {
                 slot.cache_file = safe_name;
             }
             self.sync_current_paper_page();
-            self.store.save_paper_pages(&self.paper_pages);
+            self.store.save_paper_pages(&mut self.paper_pages);
             self.render(display, Waveform::Gl16);
             return;
         }
@@ -7939,7 +8309,7 @@ impl App {
                             slot.cache_file = cache_file;
                         }
                         self.sync_current_paper_page();
-                        self.store.save_paper_pages(&self.paper_pages);
+                        self.store.save_paper_pages(&mut self.paper_pages);
                     }
                 } else {
                     self.set_toast("Could not decode PDF page preview.");
@@ -7959,17 +8329,18 @@ impl App {
     }
 
     fn set_active_paper_session_id(&mut self, id: String) {
-        if let Some(pg) = self.paper_pages.get_mut(self.paper_page_idx) {
+        if let Some(pg) = self.paper_pages.get_mut(self.paper_page_idx).filter(|pg| pg.session_id != id) {
             pg.session_id = id.clone();
+            pg.unsaved = true;
         }
         self.cfg.set_active_notebook_session(id);
         self.save_cfg();
-        self.store.save_paper_pages(&self.paper_pages);
+        self.store.save_paper_pages(&mut self.paper_pages);
     }
 
     fn paper_prev_page(&mut self, display: &mut Display) {
         self.sync_current_paper_page();
-        self.store.save_paper_pages(&self.paper_pages);
+        self.store.save_paper_pages(&mut self.paper_pages);
         if self.paper_page_idx > 0 {
             let next_i = self.paper_page_idx - 1;
             self.load_paper_page(next_i);
@@ -7983,7 +8354,7 @@ impl App {
 
     fn paper_next_page(&mut self, display: &mut Display) {
         self.sync_current_paper_page();
-        self.store.save_paper_pages(&self.paper_pages);
+        self.store.save_paper_pages(&mut self.paper_pages);
         if self.paper_page_idx + 1 < self.paper_pages.len() {
             let next_i = self.paper_page_idx + 1;
             self.load_paper_page(next_i);
@@ -7997,23 +8368,14 @@ impl App {
     fn start_new_paper(&mut self, display: &mut Display) {
         // Save the current page & its session first, then append a fresh page with its OWN conversation session!
         self.sync_current_paper_page();
-        let next_num = self.paper_pages.len() + 1;
-        let new_page = PaperPage {
-            id: format!("page-{next_num}"),
-            title: format!("Page {next_num}"),
-            session_id: String::new(),
-            strokes: Vec::new(),
-            replies: Vec::new(),
-            attachments: Vec::new(),
-            sent_count: 0,
-        };
+        let new_page = PaperPage::blank(self.store.next_paper_page_number(&self.paper_pages));
         self.paper_pages.push(new_page);
         let new_idx = self.paper_pages.len() - 1;
         self.load_paper_page(new_idx);
         self.cfg.set_active_notebook_session(String::new());
         self.save_cfg();
         self.drafts_dirty_at = None;
-        self.store.save_paper_pages(&self.paper_pages);
+        self.store.save_paper_pages(&mut self.paper_pages);
         self.screen = Screen::Paper;
         self.render(display, Waveform::Gl16);
     }
@@ -8035,7 +8397,18 @@ impl App {
         } else {
             0
         };
-        let slice = self.paper_strokes[start_idx..].to_vec();
+        let raw_slice = &self.paper_strokes[start_idx..];
+        // Filter accidental stray single-dot palm taps when real handwriting strokes exist
+        let filtered: Vec<Stroke> = raw_slice
+            .iter()
+            .filter(|s| !is_stray_micro_dot(s))
+            .cloned()
+            .collect();
+        let slice = if !filtered.is_empty() {
+            filtered
+        } else {
+            raw_slice.to_vec()
+        };
         let crect = self.canvas_rect;
 
         // If the new strokes overlap or annotate an inline attachment (image/PDF/doc),
@@ -8100,12 +8473,12 @@ impl App {
         display: &mut Display,
     ) {
         if self.cfg.air_gap {
-            match self.store.enqueue_paper(text, png, intent, "") {
-                Ok(_) => {
-                    if from_ink {
-                        self.paper_sent_count = self.paper_strokes.len();
-                    }
-                    self.outbox_items = self.store.list_outbox();
+            if from_ink {
+                self.paper_sent_count = self.paper_strokes.len();
+            }
+            let crect = Self::paper_crect(display.width(), display.height());
+            match self.keep_paper_note(self.paper_page_idx, None, NoteToKeep { text, png, intent, ..Default::default() }, crect) {
+                Ok(()) => {
                     self.set_toast(format!(
                         "Air-Gapped · Saved to Outbox ({} pending)",
                         self.outbox_items.len()
@@ -8132,13 +8505,29 @@ impl App {
         } else {
             format!("> Sending message to {host_label}…")
         };
+        let initial_phase = if png.is_some() {
+            "Reading handwriting…".to_string()
+        } else {
+            format!("{host_label} thinking…")
+        };
+        self.toast = None;
         self.status_log.clear();
         self.status_log.push(initial_line.clone());
-        self.status_log.push(format!("> [ ● ○ ○ ]  Connecting to {host_label}…  (0.0s)"));
-        let w = display.width();
-        let h = display.height();
-        self.paint_terminal_status_strip(&mut display.canvas, w, h);
-        display.flush(Self::terminal_strip_rect(w, h), Waveform::Du);
+        self.status_log.push(format!("> [ ● ○ ○ ]  {initial_phase}  (0.0s)"));
+
+        // Reserve the live streaming reply slot right below the user's latest ink/content
+        let crect = self.canvas_rect;
+        let stream_start_y = self.paper_content_bottom_world_y(crect) + 44;
+        let reply_idx = self.paper_replies.len();
+        let page_idx = self.paper_page_idx;
+        let stroke_watermark = self.paper_strokes.len();
+        self.paper_replies.push(PaperReply {
+            text: String::new(),
+            start_y: stream_start_y,
+            host: host_label.clone(),
+            elapsed_ms: 0,
+            ..Default::default()
+        });
 
         let cfg_clone = self.cfg.clone();
         let sess_id = self.active_paper_session_id();
@@ -8148,22 +8537,42 @@ impl App {
         let fallback_text = text_owned.clone();
         let fallback_png = png_owned.clone();
         let fallback_intent = intent_owned.clone();
+        let send_id = format!("note-{}-{}", crate::storage::now_ms(), self.paper_pages.get(page_idx).map_or("", |p| p.id.as_str()));
+        let send_name = send_id.clone();
 
         let cached_base = self.bridge.cached_base();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut client = BridgeClient::with_cached_base(cached_base);
-            let res = client.send_note(
+            let tx_ev = tx.clone();
+            let res = client.send_note_stream(
                 &cfg_clone,
                 &sess_id,
                 text_owned.as_deref(),
                 png_owned.as_deref(),
                 intent_owned.as_deref(),
-                "",
+                &send_name,
+                &cancel_worker,
+                |ev| match ev {
+                    PaperStreamEvent::Status(msg) => {
+                        let _ = tx_ev.send(PaperJobMsg::Status(msg));
+                    }
+                    PaperStreamEvent::Ocr { text, mode } => {
+                        let _ = tx_ev.send(PaperJobMsg::Ocr { text, mode });
+                    }
+                    PaperStreamEvent::Delta(chunk) => {
+                        let _ = tx_ev.send(PaperJobMsg::Delta(chunk));
+                    }
+                },
             );
             let outcome = res.map(|reply| {
                 let mut downloaded = Vec::new();
                 for meta in &reply.attachments {
+                    if cancel_worker.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if let Ok(png) = client.paper_attachment_render_png(&cfg_clone, &meta.id, meta.page.max(1), 1400) {
                         downloaded.push((meta.clone(), png));
                     }
@@ -8173,22 +8582,59 @@ impl App {
                     downloaded_attachments: downloaded,
                 }
             });
-            let _ = tx.send(outcome);
+            let _ = tx.send(PaperJobMsg::Finished(outcome));
         });
 
         let now = Instant::now();
         self.pending_paper_job = Some(PendingPaperJob {
             rx,
+            cancel,
             started: now,
             last_anim: now,
+            last_stream_flush: now,
             anim_frame: 0,
             host_label,
+            phase_label: initial_phase,
+            ocr_preview: String::new(),
+            page_idx,
+            reply_idx,
+            stream_raw: String::new(),
+            committed_len: 0,
+            word_count: 0,
+            pending_chars: 0,
+            saw_newline: false,
+            first_flush_done: false,
+            prev_reply_bot_sy: 0,
+            user_panned: false,
+            stroke_watermark,
             from_ink,
             intent: fallback_intent,
             fallback_text,
             fallback_png,
+            send_id,
             initial_line,
         });
+
+        // Fast DU update: if coming from typed keyboard, refresh canvas too so the YOU card paints immediately
+        if self.screen == Screen::Paper {
+            let w = display.width();
+            let h = display.height();
+            self.buttons.clear();
+            self.draw_paper(&mut display.canvas, w, h);
+            self.paint_terminal_status_strip(&mut display.canvas, w, h);
+            let stop_rect = Self::paper_key_rect(w, PAPER_KEYS - 1);
+            display.flush(stop_rect, Waveform::Du);
+            if !from_ink {
+                display.flush(crect, Waveform::Du);
+            } else {
+                display.flush(Self::terminal_strip_rect(w, h), Waveform::Du);
+            }
+        } else {
+            let w = display.width();
+            let h = display.height();
+            self.paint_terminal_status_strip(&mut display.canvas, w, h);
+            display.flush(Self::terminal_strip_rect(w, h), Waveform::Du);
+        }
     }
 
     // ---- Dedicated HTML Builder Flows (Multi-Page, Stay-On-Page, Code) ----
@@ -8844,7 +9290,32 @@ impl App {
                 self.render(display, Waveform::Du);
             }
             GameCommand::RedrawFull => {
-                self.render(display, Waveform::Gl16);
+                // A new board: the flash also clears what the old one left behind.
+                self.render(display, Waveform::Gc16Full);
+            }
+            GameCommand::ChessReply => {
+                // Show the player's own move first; the answer takes a while.
+                self.render(display, Waveform::Du);
+                let cmd = crate::games::board_games::chess_reply(&mut self.games);
+                self.drop_input = true;
+                self.apply_game_command(cmd, display);
+            }
+            GameCommand::Reply => {
+                self.render(display, Waveform::Du);
+                let cmd = crate::games::table_games::reply(&mut self.games);
+                self.drop_input = true;
+                self.apply_game_command(cmd, display);
+            }
+            GameCommand::OpenStory => self.show_story(display),
+            GameCommand::OpenGuess => self.show_guess(display),
+            GameCommand::AskTopic => {
+                if self.cfg.air_gap {
+                    self.set_toast("Air-Gap is on. The 24 topics here need no connection: tap Next topic.");
+                    self.render(display, Waveform::Du);
+                    return;
+                }
+                self.keyboard = Some((OnScreenKeyboard::new("Words about what?", "Any topic: your town, a book, fishing, the 80s", "Make it", ""), KeyboardTarget::GamesOwnTopic));
+                self.render(display, Waveform::Du);
             }
             GameCommand::BackToHub => {
                 self.screen = Screen::GamesHub;
@@ -8860,7 +9331,7 @@ impl App {
             }
             GameCommand::StatsChanged => {
                 self.store.save_game_stats(&self.games.stats);
-                self.render(display, Waveform::Gl16);
+                self.render(display, Waveform::Du);
             }
             GameCommand::AiGenerateConnections => {
                 if self.cfg.air_gap {
@@ -8900,6 +9371,24 @@ impl App {
     }
 
 
+    fn games_own_topic(&mut self, topic: &str, display: &mut Display) {
+        if topic.is_empty() {
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.draw_busy_banner(display, "Modesty is looking for words…");
+        match self.bridge.games_words(&self.cfg, topic) {
+            Ok((title, words)) => {
+                let level = self.games.search.level;
+                self.games.search = crate::games::WordSearch::new(&title, words, level, &mut self.games.rng_state);
+            }
+            Err(e) => self.set_toast(e),
+        }
+        self.drop_input = true;
+        self.screen = Screen::GamePlay;
+        self.render(display, Waveform::Gc16Full);
+    }
+
     fn generate_ai_connections(&mut self, theme: &str, display: &mut Display) {
         self.draw_busy_banner(display, "Hermes is crafting a fresh Connections pack…");
         match self.bridge.games_generate_connections(&self.cfg, theme) {
@@ -8912,6 +9401,7 @@ impl App {
             }
             Err(e) => self.set_toast(format!("AI pack failed: {e}")),
         }
+        self.drop_input = true;
         self.screen = Screen::GamePlay;
         self.render(display, Waveform::Gl16);
     }
@@ -8926,6 +9416,7 @@ impl App {
             }
             Err(e) => self.set_toast(format!("AI Mini failed: {e}")),
         }
+        self.drop_input = true;
         self.screen = Screen::GamePlay;
         self.render(display, Waveform::Gl16);
     }
@@ -9097,7 +9588,7 @@ impl App {
     ) {
         let rev = self.live_revision.clone();
         if self.cfg.air_gap {
-            match self.store.enqueue_paper(prompt, png, Some("build"), &rev) {
+            match self.store.enqueue_paper(NoteToKeep { text: prompt, png, intent: Some("build"), live_rev: &rev, host: &self.cfg.active_host, ..Default::default() }) {
                 Ok(_) => {
                     if consume_ink {
                         self.builder_strokes.clear();
@@ -9151,9 +9642,11 @@ impl App {
             send_intent,
             &rev,
             active_origin.as_ref(),
+            "",
         ) {
             Ok(reply) => {
                 self.bridge_status = "Online".to_string();
+                self.desk_note_replied();
                 let routed_to_origin = reply
                     .routed_origin
                     .as_ref()
@@ -9203,7 +9696,7 @@ impl App {
             Err(e) => {
                 if self.should_queue_offline(&e) {
                     self.bridge_status = "Offline".to_string();
-                    match self.store.enqueue_paper(prompt, png, Some("build"), &rev) {
+                    match self.store.enqueue_paper(NoteToKeep { text: prompt, png, intent: Some("build"), live_rev: &rev, host: &self.cfg.active_host, ..Default::default() }) {
                         Ok(_) => {
                             if consume_ink {
                                 self.builder_strokes.clear();
@@ -9407,278 +9900,315 @@ impl App {
             }
         }
     }
-
-
-    fn refresh_art_state(&mut self, display: &mut Display) {
-        if self.cfg.air_gap {
-            self.set_toast("Air-Gap Mode ON · Using cached artwork.");
-            self.render(display, Waveform::Du);
-            return;
-        }
-        let Ok(st) = self.bridge.art_state(&self.cfg) else {
-            self.render(display, Waveform::Gl16);
-            return;
-        };
-        self.art_history = st.history;
-        if let Some(meta) = st.artwork {
-            if meta.has_image {
-                if let Ok(bytes) = self.bridge.art_download(&self.cfg, Some(&meta.id)) {
-                    if let Ok(img) = Canvas::decode_image(&bytes) {
-                        self.store.save_cached_art(Some(&meta), Some(&bytes));
-                        self.art_meta = Some(meta);
-                        self.art_image = Some(img);
-                    }
-                }
-            }
-        }
-        self.render(display, Waveform::Gc16Full);
-    }
-
-    fn submit_art(&mut self, mode: &str, prompt: &str, display: &mut Display) {
-        if self.art_strokes.is_empty() && prompt.trim().is_empty() {
-            self.set_toast("Draw on the canvas or tap Prompt first.");
-            self.render(display, Waveform::Du);
-            return;
-        }
-        let crect = self.canvas_rect;
-        let local = Rect::new(0, 0, crect.w, crect.h);
-        let composite_png = if !self.art_strokes.is_empty() || self.art_image.is_some() {
-            let mut comp = Canvas::new(crect.w as usize, crect.h as usize);
-            self.paint_art_canvas(&mut comp, local);
-            comp.encode_png().ok()
-        } else {
-            None
-        };
-        let strokes_png = if self.art_image.is_some() && !self.art_strokes.is_empty() {
-            let mut mask = Canvas::new(crect.w as usize, crect.h as usize);
-            for s in &self.art_strokes {
-                let col = if s.color == WHITE { DARK_GRAY } else { s.color };
-                draw_stroke_on(&mut mask, local, s, Some(col));
-            }
-            mask.encode_png().ok()
-        } else {
-            None
-        };
-
-        if self.cfg.air_gap {
-            match self.store.enqueue_art(mode, prompt, composite_png.as_deref(), strokes_png.as_deref()) {
-                Ok(_) => {
-                    self.art_strokes.clear();
-                    self.store.save_strokes("art", &self.art_strokes);
-                    self.outbox_items = self.store.list_outbox();
-                    self.set_toast(format!(
-                        "Air-Gapped · Art saved to Outbox ({} pending)",
-                        self.outbox_items.len()
-                    ));
-                }
-                Err(e) => self.set_toast(format!("Outbox save failed: {e}")),
-            }
-            self.render(display, Waveform::Gl16);
-            return;
-        }
-
-        self.draw_busy_banner(
-            display,
-            if mode == "edit" {
-                "Sending edits to Hermes… updating artwork."
-            } else {
-                "Hermes is generating your artwork…"
-            },
-        );
-
-        match self.bridge.art_send(
-            &self.cfg,
-            mode,
-            prompt,
-            composite_png.as_deref(),
-            strokes_png.as_deref(),
-        ) {
-            Ok(resp) => {
-                self.bridge_status = "Online".to_string();
-                if !resp.session_id.is_empty() {
-                    self.cfg.set_active_art_session(resp.session_id);
-                    self.save_cfg();
-                }
-                if resp.image_changed {
-                    if let Some(meta) = resp.artwork {
-                        if let Ok(bytes) = self.bridge.art_download(&self.cfg, Some(&meta.id)) {
-                            if let Ok(img) = Canvas::decode_image(&bytes) {
-                                self.store.save_cached_art(Some(&meta), Some(&bytes));
-                                self.art_meta = Some(meta);
-                                self.art_image = Some(img);
-                                self.art_strokes.clear();
-                                self.store.save_strokes("art", &self.art_strokes);
-                                if !resp.text.is_empty() {
-                                    self.set_toast(resp.text.clone());
-                                }
-                                self.render(display, Waveform::Gc16Full);
-                                return;
-                            }
-                        }
-                    }
-                }
-                self.viewer_title = "Hermes Art Studio".to_string();
-                self.viewer_text = if resp.text.is_empty() {
-                    "Hermes replied without returning an image.".to_string()
-                } else {
-                    resp.text
-                };
-                self.viewer_scroll = 0;
-                self.reply_page_updated = false;
-                self.screen = Screen::Reply;
-                self.render(display, Waveform::Gl16);
-            }
-            Err(e) => {
-                if self.should_queue_offline(&e) {
-                    self.bridge_status = "Offline".to_string();
-                    match self.store.enqueue_art(mode, prompt, composite_png.as_deref(), strokes_png.as_deref()) {
-                        Ok(_) => {
-                            self.art_strokes.clear();
-                            self.store.save_strokes("art", &self.art_strokes);
-                            self.outbox_items = self.store.list_outbox();
-                            self.set_toast(format!(
-                                "Offline · Art saved to Outbox ({} pending)",
-                                self.outbox_items.len()
-                            ));
-                        }
-                        Err(oe) => self.set_toast(format!("Offline & outbox error: {oe}")),
-                    }
-                } else {
-                    self.set_toast(format!("Art error: {e}"));
-                }
-                self.render(display, Waveform::Gl16);
-            }
-        }
-    }
-
-
-    fn sync_outbox(&mut self, display: &mut Display) {
-        if self.cfg.air_gap {
-            self.set_toast("Turn off Air-Gap Mode first to sync Outbox.");
-            self.render(display, Waveform::Du);
-            return;
-        }
-        let items = self.store.list_outbox();
-        if items.is_empty() {
-            self.outbox_items.clear();
-            self.set_toast("Outbox is empty.");
-            self.render(display, Waveform::Du);
-            return;
-        }
-        let total = items.len();
-        let mut synced = 0usize;
-        for (idx, item) in items.iter().enumerate() {
-            self.draw_busy_banner(display, &format!("Syncing ({}/{total}): {}", idx + 1, item.label));
-            let res: Result<(), String> = match &item.payload {
-                OutboxKind::Paper {
-                    text,
-                    intent,
-                    live_rev,
-                    png_file,
-                } => {
-                    let png = png_file.as_deref().and_then(|f| self.store.read_outbox_blob(f));
-                    let is_builder = matches!(intent.as_deref(), Some("build") | Some("redline"));
-                    let sess_id = if is_builder {
-                        self.cfg.builder_session_id.clone()
-                    } else {
-                        self.cfg.notebook_session_id.clone()
-                    };
-                    self.bridge
-                        .send_note(
-                            &self.cfg,
-                            &sess_id,
-                            text.as_deref(),
-                            png.as_deref(),
-                            intent.as_deref(),
-                            live_rev,
-                        )
-                        .map(|reply| {
-                            if !reply.session_id.is_empty() {
-                                if is_builder {
-                                    self.cfg.builder_session_id = reply.session_id;
-                                } else {
-                                    self.cfg.notebook_session_id = reply.session_id;
-                                }
-                                self.save_cfg();
-                            }
-                            if reply.page_changed {
-                                if let Ok(meta) = self.bridge.fetch_live_page_meta(&self.cfg) {
-                                    self.live_revision = meta.revision;
-                                    self.live_title = meta.title;
-                                    let crect = self.canvas_rect;
-                                    if let Ok(png_bytes) =
-                                        self.bridge.fetch_live_page_png(&self.cfg, crect.w, crect.h)
-                                    {
-                                        if let Ok(img) = Canvas::decode_image(&png_bytes) {
-                                            self.store.save_cached_live(
-                                                &self.live_title,
-                                                &self.live_revision,
-                                                Some(&png_bytes),
-                                            );
-                                            self.live_image = Some(img);
-                                        }
-                                    }
-                                }
-                            }
-                        })
-                }
-                OutboxKind::Art {
-                    mode,
-                    prompt,
-                    composite_file,
-                    strokes_file,
-                } => {
-                    let comp = composite_file.as_deref().and_then(|f| self.store.read_outbox_blob(f));
-                    let strokes = strokes_file.as_deref().and_then(|f| self.store.read_outbox_blob(f));
-                    self.bridge
-                        .art_send(&self.cfg, mode, prompt, comp.as_deref(), strokes.as_deref())
-                        .map(|resp| {
-                            if !resp.session_id.is_empty() {
-                                self.cfg.art_session_id = resp.session_id;
-                                self.save_cfg();
-                            }
-                            if resp.image_changed {
-                                if let Some(meta) = resp.artwork {
-                                    if let Ok(bytes) = self.bridge.art_download(&self.cfg, Some(&meta.id)) {
-                                        if let Ok(img) = Canvas::decode_image(&bytes) {
-                                            self.store.save_cached_art(Some(&meta), Some(&bytes));
-                                            self.art_meta = Some(meta);
-                                            self.art_image = Some(img);
-                                        }
-                                    }
-                                }
-                            }
-                        })
-                }
-            };
-            match res {
-                Ok(()) => {
-                    self.store.remove_outbox_item(item);
-                    synced += 1;
-                }
-                Err(e) => {
-                    self.outbox_items = self.store.list_outbox();
-                    self.set_toast(format!("Synced {synced}/{total}. Stopped: {e}"));
-                    self.render(display, Waveform::Gl16);
-                    return;
-                }
-            }
-        }
-        self.bridge_status = "Online".to_string();
-        self.outbox_items = self.store.list_outbox();
-        self.set_toast(format!("Synced all {synced} queued item(s) to Hermes!"));
-        self.render(display, Waveform::Gc16Full);
-    }
 }
 
-enum RichPaperBlock {
+/// Returns the highest UTF-8 byte boundary in `buf` (>= `already`) that lands cleanly on
+/// whitespace, newline, or punctuation so live e-ink streaming glides in whole words/phrases
+/// instead of chopping words in half. When `force` is true, commits everything available.
+pub(crate) fn find_word_boundary_commit_len(buf: &str, already: usize, force: bool) -> usize {
+    if already >= buf.len() {
+        return buf.len();
+    }
+    if force {
+        return buf.len();
+    }
+    let tail = &buf[already..];
+    let mut best = already;
+    for (rel_idx, ch) in tail.char_indices() {
+        let end = already + rel_idx + ch.len_utf8();
+        if ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | ',' | ';' | ':' | ')' | ']') {
+            best = end;
+        }
+    }
+    best
+}
+
+fn compute_table_col_widths(headers: &[String], rows: &[Vec<String>], total_w: i32) -> Vec<i32> {
+    let ncols = headers
+        .len()
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+    let mut weights = vec![6.0f32; ncols];
+    for (ci, h) in headers.iter().enumerate() {
+        weights[ci] = weights[ci].max(h.chars().count().min(36) as f32);
+    }
+    for row in rows {
+        for (ci, cell) in row.iter().enumerate() {
+            if ci < ncols {
+                // Soft square-root weighting prevents one huge prose column from crushing short status columns
+                let len = cell.chars().count().min(90) as f32;
+                weights[ci] = weights[ci].max(len.sqrt() * 4.5);
+            }
+        }
+    }
+    let sum: f32 = weights.iter().sum::<f32>().max(1.0);
+    let min_col = ((total_w as f32 * 0.16).round() as i32).max(110);
+    let mut widths: Vec<i32> = weights
+        .iter()
+        .map(|&w| ((total_w as f32 * (w / sum)).round() as i32).max(min_col))
+        .collect();
+    // Normalize exact sum to total_w
+    let cur_sum: i32 = widths.iter().sum();
+    if cur_sum != total_w && !widths.is_empty() {
+        let diff = total_w - cur_sum;
+        if let Some((max_i, _)) = widths.iter().enumerate().max_by_key(|&(_, v)| v) {
+            widths[max_i] = (widths[max_i] + diff).max(min_col);
+        }
+    }
+    widths
+}
+
+fn is_stray_micro_dot(s: &Stroke) -> bool {
+    if s.points.is_empty() {
+        return true;
+    }
+    if s.points.len() > 3 {
+        return false;
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for &(x, y, _) in &s.points {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    (max_x - min_x) < 10 && (max_y - min_y) < 10
+}
+
+fn draw_stream_cursor(canvas: &mut Canvas, x: i32, y: i32, size: f32, zoom: f32) {
+    let cw = (10.0 * zoom).round().clamp(5.0, 20.0) as i32;
+    let ch = (size * 0.84).round().max(14.0) as i32;
+    canvas.fill_rounded_rect(Rect::new(x, y + 3, cw, ch), 2, BLACK, None);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineStyle {
+    Plain,
+    Bold,
+    Code,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StyledWord {
+    pub(crate) text: String,
+    pub(crate) style: InlineStyle,
+    pub(crate) space_before: bool,
+}
+
+/// Parses inline Markdown spans (`**bold**`, `__bold__`, `` `code` ``) cleanly,
+/// including graceful handling of unclosed `**` during live token streaming.
+pub(crate) fn parse_inline_spans(text: &str) -> Vec<(InlineStyle, String)> {
+    let mut spans: Vec<(InlineStyle, String)> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut plain = String::new();
+
+    let flush_plain = |plain: &mut String, spans: &mut Vec<(InlineStyle, String)>| {
+        if !plain.is_empty() {
+            spans.push((InlineStyle::Plain, std::mem::take(plain)));
+        }
+    };
+
+    while i < n {
+        // Inline `code`
+        if chars[i] == '`' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`') {
+                let end = i + 1 + rel_end;
+                let inner: String = chars[i + 1..end].iter().collect();
+                if !inner.is_empty() {
+                    flush_plain(&mut plain, &mut spans);
+                    spans.push((InlineStyle::Code, inner));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        // Inline **bold** or __bold__
+        if i + 1 < n && ((chars[i] == '*' && chars[i + 1] == '*') || (chars[i] == '_' && chars[i + 1] == '_')) {
+            let delim = chars[i];
+            let mut close = None;
+            let mut j = i + 2;
+            while j + 1 < n {
+                if chars[j] == delim && chars[j + 1] == delim {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = close {
+                let inner: String = chars[i + 2..end].iter().collect();
+                if !inner.is_empty() {
+                    flush_plain(&mut plain, &mut spans);
+                    spans.push((InlineStyle::Bold, inner));
+                    i = end + 2;
+                    continue;
+                }
+            } else if i + 2 < n {
+                // Mid-stream unclosed **bold: render the partial bold tail cleanly without flashing raw asterisks!
+                let inner: String = chars[i + 2..].iter().collect();
+                if !inner.trim().is_empty() {
+                    flush_plain(&mut plain, &mut spans);
+                    spans.push((InlineStyle::Bold, inner));
+                    break;
+                }
+            }
+        }
+        plain.push(chars[i]);
+        i += 1;
+    }
+    flush_plain(&mut plain, &mut spans);
+    spans
+}
+
+pub(crate) fn wrap_inline_spans(fonts: &Fonts, text: &str, size: f32, max_width: i32) -> Vec<Vec<StyledWord>> {
+    let spans = parse_inline_spans(text);
+    let mut words: Vec<StyledWord> = Vec::new();
+    let mut pending_space = false;
+
+    for (style, raw) in spans {
+        if style == InlineStyle::Code {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                words.push(StyledWord {
+                    text: trimmed.to_string(),
+                    style,
+                    space_before: pending_space && !words.is_empty(),
+                });
+                pending_space = false;
+            }
+            continue;
+        }
+        let mut cur = String::new();
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !cur.is_empty() {
+                    words.push(StyledWord {
+                        text: std::mem::take(&mut cur),
+                        style,
+                        space_before: pending_space && !words.is_empty(),
+                    });
+                }
+                pending_space = true;
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            words.push(StyledWord {
+                text: cur,
+                style,
+                space_before: pending_space && !words.is_empty(),
+            });
+            pending_space = false;
+        }
+    }
+
+    if words.is_empty() {
+        return vec![Vec::new()];
+    }
+
+    let space_w = fonts.measure_width(" ", size, false).max(6);
+    let code_sz = (size * 0.80).clamp(14.0, 52.0);
+    let mut lines: Vec<Vec<StyledWord>> = Vec::new();
+    let mut cur_line: Vec<StyledWord> = Vec::new();
+    let mut cur_w = 0i32;
+
+    for mut w in words {
+        let word_w = match w.style {
+            InlineStyle::Plain => fonts.measure_width(&w.text, size, false),
+            InlineStyle::Bold => fonts.measure_width(&w.text, size, true),
+            InlineStyle::Code => fonts.measure_mono_width(&w.text, code_sz) + 18,
+        };
+        let sp = if cur_line.is_empty() || !w.space_before { 0 } else { space_w };
+        if !cur_line.is_empty() && cur_w + sp + word_w > max_width {
+            lines.push(cur_line);
+            w.space_before = false;
+            cur_w = word_w;
+            cur_line = vec![w];
+        } else {
+            if cur_line.is_empty() {
+                w.space_before = false;
+            }
+            cur_w += sp + word_w;
+            cur_line.push(w);
+        }
+    }
+    if !cur_line.is_empty() {
+        lines.push(cur_line);
+    }
+    lines
+}
+
+fn draw_inline_line(
+    fonts: &Fonts,
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    words: &[StyledWord],
+    size: f32,
+    zoom: f32,
+    ink_color: u8,
+    max_width: i32,
+) -> i32 {
+    let space_w = fonts.measure_width(" ", size, false).max(6);
+    let code_sz = (size * 0.80).clamp(14.0, 52.0);
+    let pad_x = (8.0 * zoom).round().clamp(4.0, 14.0) as i32;
+    let mut pen_x = x;
+    let limit = x + max_width;
+
+    for (idx, w) in words.iter().enumerate() {
+        if idx > 0 && w.space_before {
+            pen_x += space_w;
+        }
+        if pen_x >= limit {
+            break;
+        }
+        let rem = (limit - pen_x).max(16);
+        match w.style {
+            InlineStyle::Plain => {
+                let adv = fonts.draw_text(canvas, pen_x, y, &w.text, size, false, ink_color, Some(rem));
+                pen_x += adv;
+            }
+            InlineStyle::Bold => {
+                let adv = fonts.draw_text(canvas, pen_x, y, &w.text, size, true, BLACK, Some(rem));
+                pen_x += adv;
+            }
+            InlineStyle::Code => {
+                let tw = fonts.measure_mono_width(&w.text, code_sz).min((rem - pad_x * 2).max(16));
+                let pill_w = (tw + pad_x * 2).min(rem);
+                let pill_h = (size * 0.96).round().max(18.0) as i32;
+                let pill_y = y + ((size - pill_h as f32) * 0.25).round() as i32;
+                canvas.fill_rounded_rect(
+                    Rect::new(pen_x, pill_y, pill_w, pill_h),
+                    6,
+                    LIGHT_BG,
+                    Some((1, RULE_GRAY)),
+                );
+                let text_y = pill_y + ((pill_h as f32 - code_sz) * 0.42).round() as i32;
+                fonts.draw_mono_text(canvas, pen_x + pad_x, text_y, &w.text, code_sz, BLACK, Some((pill_w - pad_x * 2).max(12)));
+                pen_x += pill_w;
+            }
+        }
+    }
+    (pen_x - x).max(0)
+}
+
+pub(crate) enum RichPaperBlock {
     H1(String),
     H2(String),
     Rule,
-    Bullet(String, String, String),
-    Quote(String),
-    Code(String),
-    Paragraph(String, String),
+    Bullet(String, String),
+    Quote(Vec<String>),
+    Code(Vec<String>),
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Paragraph(String),
 }
 
 fn strip_inline_md(s: &str) -> String {
@@ -9689,37 +10219,105 @@ fn strip_inline_md(s: &str) -> String {
         .to_string()
 }
 
-fn split_bold_lead(s: &str) -> (String, String) {
-    let trimmed = s.trim();
-    if let Some(rest) = trimmed.strip_prefix("**") {
-        if let Some(end_idx) = rest.find("**") {
-            let lead = rest[..end_idx].trim().trim_end_matches(':').to_string();
-            let tail = rest[end_idx + 2..].trim().trim_start_matches(':').trim().to_string();
-            if !lead.is_empty() && !tail.is_empty() {
-                return (lead, strip_inline_md(&tail));
-            }
-        }
+fn is_md_table_sep(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
     }
-
-    (String::new(), strip_inline_md(trimmed))
+    trimmed
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
 }
 
-fn parse_rich_paper_blocks(text: &str) -> Vec<RichPaperBlock> {
+fn parse_md_table_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') || trimmed.matches('|').count() < 2 {
+        return None;
+    }
+    let inner = trimmed.trim_start_matches('|').trim_end_matches('|');
+    // Keep inline **bold** and `code` intact inside table cells!
+    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+    if cells.len() >= 2 {
+        Some(cells)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_rich_paper_blocks(text: &str) -> Vec<RichPaperBlock> {
     let mut blocks = Vec::new();
     let mut in_fence = false;
+    let mut code_acc: Vec<String> = Vec::new();
+    let mut quote_acc: Vec<String> = Vec::new();
+    let mut table_headers: Option<Vec<String>> = None;
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+
+    let flush_quote = |quote_acc: &mut Vec<String>, blocks: &mut Vec<RichPaperBlock>| {
+        if !quote_acc.is_empty() {
+            blocks.push(RichPaperBlock::Quote(std::mem::take(quote_acc)));
+        }
+    };
+    let flush_code = |code_acc: &mut Vec<String>, blocks: &mut Vec<RichPaperBlock>| {
+        if !code_acc.is_empty() {
+            blocks.push(RichPaperBlock::Code(std::mem::take(code_acc)));
+        }
+    };
+    let flush_table = |table_headers: &mut Option<Vec<String>>,
+                       table_rows: &mut Vec<Vec<String>>,
+                       blocks: &mut Vec<RichPaperBlock>| {
+        if let Some(headers) = table_headers.take() {
+            blocks.push(RichPaperBlock::Table {
+                headers,
+                rows: std::mem::take(table_rows),
+            });
+        }
+    };
+
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if line.is_empty() {
+            flush_quote(&mut quote_acc, &mut blocks);
+            flush_table(&mut table_headers, &mut table_rows, &mut blocks);
+            if in_fence {
+                flush_code(&mut code_acc, &mut blocks);
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
             continue;
         }
         if in_fence {
-            blocks.push(RichPaperBlock::Code(raw_line.trim_end().to_string()));
+            code_acc.push(raw_line.trim_end().to_string());
             continue;
         }
+        if line.is_empty() {
+            flush_quote(&mut quote_acc, &mut blocks);
+            flush_table(&mut table_headers, &mut table_rows, &mut blocks);
+            continue;
+        }
+        if let Some(q) = line.strip_prefix("> ").or_else(|| if line == ">" { Some("") } else { None }) {
+            flush_table(&mut table_headers, &mut table_rows, &mut blocks);
+            let cleaned = strip_inline_md(q);
+            if !cleaned.is_empty() {
+                quote_acc.push(cleaned);
+            }
+            continue;
+        }
+        flush_quote(&mut quote_acc, &mut blocks);
+
+        if is_md_table_sep(line) {
+            continue;
+        }
+        if let Some(cells) = parse_md_table_cells(line) {
+            if table_headers.is_none() {
+                table_headers = Some(cells);
+            } else {
+                table_rows.push(cells);
+            }
+            continue;
+        }
+        flush_table(&mut table_headers, &mut table_rows, &mut blocks);
+
         if line == "---" || line == "***" || line == "___" {
             blocks.push(RichPaperBlock::Rule);
             continue;
@@ -9728,35 +10326,39 @@ fn parse_rich_paper_blocks(text: &str) -> Vec<RichPaperBlock> {
             blocks.push(RichPaperBlock::H1(strip_inline_md(h1)));
             continue;
         }
-        if let Some(h2) = line.strip_prefix("## ").or_else(|| line.strip_prefix("### ")) {
+        if let Some(h2) = line
+            .strip_prefix("## ")
+            .or_else(|| line.strip_prefix("### "))
+            .or_else(|| line.strip_prefix("#### "))
+        {
             blocks.push(RichPaperBlock::H2(strip_inline_md(h2)));
             continue;
         }
-        if let Some(q) = line.strip_prefix("> ") {
-            blocks.push(RichPaperBlock::Quote(strip_inline_md(q)));
-            continue;
-        }
-        if let Some(b) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).or_else(|| line.strip_prefix("• ")) {
-            let (lead, body) = split_bold_lead(b);
-            blocks.push(RichPaperBlock::Bullet("•".to_string(), lead, body));
+        if let Some(b) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            blocks.push(RichPaperBlock::Bullet("•".to_string(), b.trim().to_string()));
             continue;
         }
         // Numbered list item like "1. First step"
         if let Some(dot_pos) = line.find(". ") {
             if dot_pos > 0 && dot_pos <= 3 && line[..dot_pos].chars().all(|c| c.is_ascii_digit()) {
                 let num_marker = format!("{}.", &line[..dot_pos]);
-                let (lead, body) = split_bold_lead(&line[dot_pos + 2..]);
-                blocks.push(RichPaperBlock::Bullet(num_marker, lead, body));
+                blocks.push(RichPaperBlock::Bullet(num_marker, line[dot_pos + 2..].trim().to_string()));
                 continue;
             }
         }
-        if line.starts_with('`') && line.ends_with('`') && line.len() > 2 {
-            blocks.push(RichPaperBlock::Code(line[1..line.len() - 1].to_string()));
+        if line.starts_with('`') && line.ends_with('`') && line.len() > 2 && !line[1..line.len() - 1].contains('`') {
+            blocks.push(RichPaperBlock::Code(vec![line[1..line.len() - 1].to_string()]));
             continue;
         }
-        let (lead, body) = split_bold_lead(line);
-        blocks.push(RichPaperBlock::Paragraph(lead, body));
+        blocks.push(RichPaperBlock::Paragraph(line.to_string()));
     }
+    flush_quote(&mut quote_acc, &mut blocks);
+    flush_code(&mut code_acc, &mut blocks);
+    flush_table(&mut table_headers, &mut table_rows, &mut blocks);
     blocks
 }
 
@@ -9821,10 +10423,10 @@ fn export_cropped_strokes_png(strokes: &[Stroke]) -> Result<Vec<u8>, String> {
     if min_x > max_x || min_y > max_y {
         return Err("No ink points to export".to_string());
     }
-    let pad = 36;
+    let pad = 32;
     let raw_w = ((max_x - min_x) + pad * 2).max(200);
     let raw_h = ((max_y - min_y) + pad * 2).max(120);
-    let max_dim = 1280.0f32;
+    let max_dim = 960.0f32;
     let scale = if raw_w as f32 > max_dim || raw_h as f32 > max_dim {
         (max_dim / raw_w as f32).min(max_dim / raw_h as f32)
     } else {
@@ -9945,6 +10547,40 @@ fn export_paper_markup_composite_png(
     }
 
     comp.encode_png()
+}
+
+/// Keys above the page on the Paper screen.
+const PAPER_KEYS: i32 = 7;
+
+/// Where the title starts on a strip with a key on its left.
+const STRIP_TEXT_LEFT: i32 = 266;
+
+/// Characters of a message the bottom bar shows at once.
+const TOAST_WINDOW_CHARS: usize = 66;
+
+/// The part of a long message the bottom bar shows at `offset`, cut between words.
+/// The bar moves on by less than a window, so a word left out here is whole in its neighbour.
+pub(crate) fn toast_window(text: &str, offset: usize, window: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= window {
+        return text.to_string();
+    }
+    let mut start = offset.min(chars.len() - window);
+    let mut end = start + window;
+    if start > 0 && !chars[start - 1].is_whitespace() {
+        if let Some(gap) = chars[start..end].iter().position(|c| c.is_whitespace()) {
+            start += gap;
+        }
+    }
+    if end < chars.len() && !chars[end].is_whitespace() {
+        if let Some(gap) = chars[start..end].iter().rposition(|c| c.is_whitespace()).filter(|g| *g > 0) {
+            end = start + gap;
+        }
+    }
+    let shown: String = chars[start..end].iter().collect();
+    let head = if start > 0 { "…" } else { "" };
+    let tail = if end < chars.len() { "…" } else { "" };
+    format!("{head}{}{tail}", shown.trim())
 }
 
 fn draw_stroke_view(

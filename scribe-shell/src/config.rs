@@ -45,10 +45,19 @@ pub struct ShellConfig {
     pub air_gap: bool,
     #[serde(default)]
     pub pin_code: String,
+    /// Name shown on Home and the lock screen.
+    #[serde(default = "default_os_name")]
+    pub os_name: String,
+    /// Open a page as soon as an agent sends it, when sitting on Home.
+    #[serde(default = "default_true")]
+    pub follow_agent: bool,
     #[serde(default)]
     pub active_host_label: String,
 }
 
+fn default_os_name() -> String {
+    "Archanum".to_string()
+}
 fn default_host() -> String {
     "primary".to_string()
 }
@@ -85,6 +94,8 @@ impl Default for ShellConfig {
             remote_port: 8799,
             air_gap: false,
             pin_code: String::new(),
+            os_name: default_os_name(),
+            follow_agent: true,
             active_host_label: String::new(),
         }
     }
@@ -101,6 +112,11 @@ impl ShellConfig {
 
     pub fn uses_onyx_bridge(&self) -> bool {
         self.is_onyx() || self.is_modesty()
+    }
+
+    pub fn os_name(&self) -> String {
+        let name = self.os_name.trim();
+        if name.is_empty() { default_os_name() } else { name.to_string() }
     }
 
     pub fn active_host_label(&self) -> String {
@@ -208,15 +224,6 @@ impl ShellConfig {
         }
     }
 
-    pub fn set_active_art_session(&mut self, id: String) {
-        if self.is_modesty() {
-            self.modesty_art_session_id = id;
-        } else if self.is_onyx() {
-            self.onyx_art_session_id = id;
-        } else {
-            self.art_session_id = id;
-        }
-    }
     pub fn load_or_import(path: &Path) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(cfg) = serde_json::from_str::<ShellConfig>(&raw) {

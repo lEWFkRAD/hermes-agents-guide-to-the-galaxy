@@ -31,16 +31,24 @@ impl SudokuState {
             let j = (xorshift64(rng) as usize) % (i + 1);
             cells.swap(i, j);
         }
-        let blanks = match difficulty {
+        let mut blanks = match difficulty {
             0 => 40, // Easy (41 givens)
             2 => 54, // Hard (27 givens)
             _ => 48, // Medium (33 givens)
         };
-        for &idx in cells.iter().take(blanks) {
-            let r = idx / 9;
-            let c = idx % 9;
+        for &idx in &cells {
+            if blanks == 0 {
+                break;
+            }
+            let (r, c) = (idx / 9, idx % 9);
             board[r][c] = 0;
-            given[r][c] = false;
+            // With a second way to fill the board, a hint could contradict a right answer.
+            if sudoku_solutions(&board, 2) == 1 {
+                given[r][c] = false;
+                blanks -= 1;
+            } else {
+                board[r][c] = solution[r][c];
+            }
         }
         let (mut sel_r, mut sel_c) = (0, 0);
         'pick: for r in 0..9 {
@@ -103,6 +111,55 @@ impl SudokuState {
     }
 }
 
+/// How many ways there are to fill the board, counted up to `most`.
+pub(super) fn sudoku_solutions(board: &[[u8; 9]; 9], most: usize) -> usize {
+    fn fill(board: &mut [[u8; 9]; 9], used: &mut [[u16; 9]; 3], most: usize) -> usize {
+        let mut best: Option<(usize, usize, u16)> = None;
+        for r in 0..9 {
+            for c in 0..9 {
+                if board[r][c] != 0 {
+                    continue;
+                }
+                let free = !(used[0][r] | used[1][c] | used[2][r / 3 * 3 + c / 3]) & 0x3FE;
+                if free == 0 {
+                    return 0;
+                }
+                if best.map_or(true, |(_, _, b)| free.count_ones() < b.count_ones()) {
+                    best = Some((r, c, free));
+                }
+            }
+        }
+        let Some((r, c, free)) = best else { return 1 };
+        let mut found = 0;
+        for d in (1..=9u8).filter(|d| free & (1 << d) != 0) {
+            let bit = 1u16 << d;
+            board[r][c] = d;
+            used[0][r] |= bit;
+            used[1][c] |= bit;
+            used[2][r / 3 * 3 + c / 3] |= bit;
+            found += fill(board, used, most - found);
+            board[r][c] = 0;
+            used[0][r] &= !bit;
+            used[1][c] &= !bit;
+            used[2][r / 3 * 3 + c / 3] &= !bit;
+            if found >= most {
+                break;
+            }
+        }
+        found
+    }
+    let mut used = [[0u16; 9]; 3];
+    for r in 0..9 {
+        for c in 0..9 {
+            let bit = (1u16 << board[r][c]) & 0x3FE;
+            used[0][r] |= bit;
+            used[1][c] |= bit;
+            used[2][r / 3 * 3 + c / 3] |= bit;
+        }
+    }
+    fill(&mut board.clone(), &mut used, most)
+}
+
 fn generate_solved_sudoku(rng: &mut u64) -> [[u8; 9]; 9] {
     // Start from a valid base grid, then apply random valid band/stack/row/col/digit permutations!
     // Instant (<0.1ms on ARMv7) and mathematically guaranteed 100% valid Latin-box Sudoku!
@@ -163,19 +220,22 @@ pub fn sudoku_select(g: &mut GamesState, r: usize, c: usize) -> GameCommand {
 
 pub fn sudoku_digit(g: &mut GamesState, d: u8) -> GameCommand {
     let (r, c) = (g.sudoku.sel_r, g.sudoku.sel_c);
-    if g.sudoku.solved || g.sudoku.given[r][c] || !(1..=9).contains(&d) {
+    if g.sudoku.solved || !(1..=9).contains(&d) {
         return GameCommand::None;
     }
+    if g.sudoku.given[r][c] {
+        g.sudoku.status_msg = "This number is part of the puzzle. Pick an empty square.".to_string();
+        return GameCommand::Redraw;
+    }
     if g.sudoku.notes_mode {
+        if g.sudoku.board[r][c] != 0 {
+            g.sudoku.status_msg = "Clear the square first to write notes in it.".to_string();
+            return GameCommand::Redraw;
+        }
         g.sudoku.notes[r][c] ^= 1u16 << d;
         return GameCommand::Redraw;
     }
-    g.sudoku.board[r][c] = d;
-    g.sudoku.notes[r][c] = 0;
-    if g.sudoku.is_complete_valid() {
-        g.sudoku.solved = true;
-        g.stats.sudoku_won += 1;
-        g.sudoku.status_msg = "Sudoku Solved!! Tap Easy/Med/Hard for a fresh board.".to_string();
+    if sudoku_put(g, r, c, d) {
         return GameCommand::StatsChanged;
     }
     if g.sudoku.has_conflict(r, c) {
@@ -187,9 +247,28 @@ pub fn sudoku_digit(g: &mut GamesState, d: u8) -> GameCommand {
     GameCommand::Redraw
 }
 
+/// Writes a number, takes it out of the notes it rules out, and says whether that solved the board.
+fn sudoku_put(g: &mut GamesState, r: usize, c: usize, d: u8) -> bool {
+    g.sudoku.board[r][c] = d;
+    g.sudoku.notes[r][c] = 0;
+    for rr in 0..9 {
+        for cc in 0..9 {
+            if rr == r || cc == c || (rr / 3 == r / 3 && cc / 3 == c / 3) {
+                g.sudoku.notes[rr][cc] &= !(1u16 << d);
+            }
+        }
+    }
+    if g.sudoku.is_complete_valid() {
+        g.sudoku.solved = true;
+        g.stats.sudoku_won += 1;
+        g.sudoku.status_msg = "Sudoku Solved!! Tap Easy/Med/Hard for a fresh board.".to_string();
+    }
+    g.sudoku.solved
+}
+
 pub fn sudoku_erase(g: &mut GamesState) -> GameCommand {
     let (r, c) = (g.sudoku.sel_r, g.sudoku.sel_c);
-    if g.sudoku.given[r][c] {
+    if g.sudoku.solved || g.sudoku.given[r][c] {
         return GameCommand::None;
     }
     g.sudoku.board[r][c] = 0;
@@ -211,37 +290,19 @@ pub fn sudoku_hint(g: &mut GamesState) -> GameCommand {
     if g.sudoku.solved {
         return GameCommand::None;
     }
-    let (r, c) = (g.sudoku.sel_r, g.sudoku.sel_c);
-    if !g.sudoku.given[r][c] && g.sudoku.board[r][c] != g.sudoku.solution[r][c] {
-        g.sudoku.board[r][c] = g.sudoku.solution[r][c];
-        g.sudoku.notes[r][c] = 0;
-        g.sudoku.status_msg = format!("Hint placed {} at R{}C{}", g.sudoku.solution[r][c], r + 1, c + 1);
-        if g.sudoku.is_complete_valid() {
-            g.sudoku.solved = true;
-            g.stats.sudoku_won += 1;
-            return GameCommand::StatsChanged;
-        }
-        return GameCommand::Redraw;
+    // The chosen square, or else the first one that is still empty or wrong.
+    let open = |r: usize, c: usize| g.sudoku.board[r][c] != g.sudoku.solution[r][c];
+    let chosen = (g.sudoku.sel_r, g.sudoku.sel_c);
+    let next = std::iter::once(chosen).chain((0..81).map(|i| (i / 9, i % 9))).find(|&(r, c)| open(r, c));
+    let Some((r, c)) = next else { return GameCommand::None };
+    let d = g.sudoku.solution[r][c];
+    let what = if g.sudoku.board[r][c] == 0 { "placed" } else { "corrected to" };
+    (g.sudoku.sel_r, g.sudoku.sel_c) = (r, c);
+    g.sudoku.status_msg = format!("Hint {what} {d} at R{}C{}", r + 1, c + 1);
+    if sudoku_put(g, r, c, d) {
+        return GameCommand::StatsChanged;
     }
-    // Otherwise fill first empty cell
-    for rr in 0..9 {
-        for cc in 0..9 {
-            if g.sudoku.board[rr][cc] == 0 {
-                g.sudoku.sel_r = rr;
-                g.sudoku.sel_c = cc;
-                g.sudoku.board[rr][cc] = g.sudoku.solution[rr][cc];
-                g.sudoku.notes[rr][cc] = 0;
-                g.sudoku.status_msg = format!("Hint placed {} at R{}C{}", g.sudoku.solution[rr][cc], rr + 1, cc + 1);
-                if g.sudoku.is_complete_valid() {
-                    g.sudoku.solved = true;
-                    g.stats.sudoku_won += 1;
-                    return GameCommand::StatsChanged;
-                }
-                return GameCommand::Redraw;
-            }
-        }
-    }
-    GameCommand::None
+    GameCommand::Redraw
 }
 
 pub fn sudoku_new(g: &mut GamesState, diff: u8) -> GameCommand {
@@ -825,8 +886,20 @@ impl ChessPos {
     }
 }
 
+/// Captures first: the search can then skip most of the rest.
+fn captures_first(pos: &ChessPos, moves: &mut [ChessMove]) {
+    moves.sort_by_key(|m| pos.board[m.tr][m.tc].map(|p| -p.value()).unwrap_or(0));
+}
+
 fn minimax(pos: &ChessPos, depth: u8, mut alpha: i32, mut beta: i32) -> i32 {
-    let moves = pos.legal_moves();
+    // Listing all moves is the slow part. At the end of a line it is needed only where the game may be over.
+    if depth == 0 && !pos.in_check(pos.turn) {
+        let men = pos.board.iter().flatten().flatten().filter(|p| p.color == pos.turn).count();
+        if men > 4 {
+            return pos.eval();
+        }
+    }
+    let mut moves = pos.legal_moves();
     if moves.is_empty() {
         if pos.in_check(pos.turn) {
             return if pos.turn == ChessColor::White { -99000 - depth as i32 } else { 99000 + depth as i32 };
@@ -836,6 +909,7 @@ fn minimax(pos: &ChessPos, depth: u8, mut alpha: i32, mut beta: i32) -> i32 {
     if depth == 0 {
         return pos.eval();
     }
+    captures_first(pos, &mut moves);
     if pos.turn == ChessColor::White {
         let mut best = i32::MIN + 1;
         for mv in moves {
@@ -874,19 +948,16 @@ fn choose_ai_move(pos: &ChessPos, depth: u8, rng: &mut u64) -> Option<ChessMove>
     if moves.is_empty() {
         return None;
     }
-    // Order captures first for faster alpha-beta pruning
-    moves.sort_by_key(|m| {
-        pos.board[m.tr][m.tc]
-            .map(|p| -p.value())
-            .unwrap_or(0)
-    });
+    captures_first(pos, &mut moves);
     let mut best_move = moves[0];
     let maximizing = pos.turn == ChessColor::White;
     let mut best_score = if maximizing { i32::MIN + 1 } else { i32::MAX - 1 };
 
     for mv in moves {
         let jitter = ((xorshift64(rng) % 7) as i32) - 3;
-        let sc = minimax(&pos.apply(mv), depth.saturating_sub(1), i32::MIN + 100, i32::MAX - 100) + jitter;
+        // A move that is worse than the best so far by more than the jitter need not be known exactly.
+        let (alpha, beta) = if maximizing { (best_score.max(i32::MIN + 100) - 7, i32::MAX - 100) } else { (i32::MIN + 100, best_score.min(i32::MAX - 100) + 7) };
+        let sc = minimax(&pos.apply(mv), depth.saturating_sub(1), alpha, beta) + jitter;
         if (maximizing && sc > best_score) || (!maximizing && sc < best_score) {
             best_score = sc;
             best_move = mv;
@@ -920,12 +991,14 @@ fn format_move_alg(pos: &ChessPos, mv: ChessMove) -> String {
 
 pub struct ChessState {
     pub pos: ChessPos,
-    pub history: Vec<(ChessPos, Option<ChessMove>, String)>,
+    /// Before each of the player's moves: board, last move, message, length of the move list.
+    pub history: Vec<(ChessPos, Option<ChessMove>, String, usize)>,
     pub selected: Option<(usize, usize)>,
     pub last_move: Option<ChessMove>,
     pub ai_mode: u8, // 0=2P, 1=AI Easy(d1), 2=AI Club(d2), 3=AI Strong(d3)
     pub flipped: bool,
     pub finished: bool,
+    pub counted: bool,
     pub status_msg: String,
     pub move_log: Vec<String>,
 }
@@ -940,6 +1013,7 @@ impl ChessState {
             ai_mode: 2,
             flipped: false,
             finished: false,
+            counted: false,
             status_msg: "White to move — tap a piece to see legal moves".to_string(),
             move_log: Vec::new(),
         }
@@ -959,6 +1033,12 @@ pub fn chess_tap(g: &mut GamesState, r: usize, c: usize) -> GameCommand {
     if g.chess.finished || r >= 8 || c >= 8 {
         return GameCommand::None;
     }
+    if g.chess.ai_mode > 0 && g.chess.pos.turn == ChessColor::Black {
+        // Switched over from two players in the middle of a game.
+        g.chess.selected = None;
+        g.chess.status_msg = "Thinking…".to_string();
+        return GameCommand::ChessReply;
+    }
     let legal = g.chess.pos.legal_moves();
 
     // If a square is already selected, try making a move to (r, c)
@@ -969,7 +1049,7 @@ pub fn chess_tap(g: &mut GamesState, r: usize, c: usize) -> GameCommand {
         }
         if let Some(mv) = legal.iter().copied().find(|m| m.fr == sr && m.fc == sc && m.tr == r && m.tc == c) {
             let alg = format_move_alg(&g.chess.pos, mv);
-            g.chess.history.push((g.chess.pos.clone(), g.chess.last_move, g.chess.status_msg.clone()));
+            g.chess.history.push((g.chess.pos.clone(), g.chess.last_move, g.chess.status_msg.clone(), g.chess.move_log.len()));
             g.chess.pos = g.chess.pos.apply(mv);
             g.chess.last_move = Some(mv);
             g.chess.selected = None;
@@ -985,7 +1065,8 @@ pub fn chess_tap(g: &mut GamesState, r: usize, c: usize) -> GameCommand {
                         "Checkmate! {} wins!",
                         if winner == ChessColor::White { "White" } else { "Black" }
                     );
-                    if winner == ChessColor::White {
+                    // Taking the last move back and playing it again is still one win.
+                    if winner == ChessColor::White && !std::mem::replace(&mut g.chess.counted, true) {
                         g.stats.chess_won += 1;
                         return GameCommand::StatsChanged;
                     }
@@ -995,32 +1076,9 @@ pub fn chess_tap(g: &mut GamesState, r: usize, c: usize) -> GameCommand {
                 return GameCommand::RedrawFull;
             }
 
-            // If AI mode and it's Black's turn, let AI respond!
             if g.chess.ai_mode > 0 && g.chess.pos.turn == ChessColor::Black {
-                let depth = g.chess.ai_mode;
-                if let Some(ai_mv) = choose_ai_move(&g.chess.pos, depth, &mut g.rng_state) {
-                    let ai_alg = format_move_alg(&g.chess.pos, ai_mv);
-                    g.chess.pos = g.chess.pos.apply(ai_mv);
-                    g.chess.last_move = Some(ai_mv);
-                    g.chess.move_log.push(ai_alg.clone());
-
-                    let after_ai = g.chess.pos.legal_moves();
-                    if after_ai.is_empty() {
-                        g.chess.finished = true;
-                        if g.chess.pos.in_check(ChessColor::White) {
-                            g.chess.status_msg = format!("AI played {ai_alg} — Checkmate! Black wins.");
-                        } else {
-                            g.chess.status_msg = format!("AI played {ai_alg} — Stalemate!");
-                        }
-                        return GameCommand::RedrawFull;
-                    }
-                    g.chess.status_msg = if g.chess.pos.in_check(ChessColor::White) {
-                        format!("AI played {ai_alg} — Check! Your turn.")
-                    } else {
-                        format!("AI played {ai_alg} — White to move.")
-                    };
-                    return GameCommand::Redraw;
-                }
+                g.chess.status_msg = "Thinking…".to_string();
+                return GameCommand::ChessReply;
             }
 
             let turn_name = if g.chess.pos.turn == ChessColor::White { "White" } else { "Black" };
@@ -1044,18 +1102,36 @@ pub fn chess_tap(g: &mut GamesState, r: usize, c: usize) -> GameCommand {
     GameCommand::Redraw
 }
 
+/// The computer's move for Black. It can take a while, so the player's move is shown before this.
+pub fn chess_reply(g: &mut GamesState) -> GameCommand {
+    let Some(mv) = choose_ai_move(&g.chess.pos, g.chess.ai_mode, &mut g.rng_state) else {
+        return GameCommand::Redraw;
+    };
+    let alg = format_move_alg(&g.chess.pos, mv);
+    g.chess.pos = g.chess.pos.apply(mv);
+    g.chess.last_move = Some(mv);
+    g.chess.move_log.push(alg.clone());
+
+    let check = g.chess.pos.in_check(ChessColor::White);
+    g.chess.finished = g.chess.pos.legal_moves().is_empty();
+    g.chess.status_msg = match (g.chess.finished, check) {
+        (true, true) => format!("AI played {alg} — Checkmate! Black wins."),
+        (true, false) => format!("AI played {alg} — Stalemate!"),
+        (false, true) => format!("AI played {alg} — Check! Your turn."),
+        (false, false) => format!("AI played {alg} — White to move."),
+    };
+    GameCommand::Redraw
+}
+
 pub fn chess_undo(g: &mut GamesState) -> GameCommand {
-    if let Some((prev_pos, prev_last, prev_msg)) = g.chess.history.pop() {
+    if let Some((prev_pos, prev_last, prev_msg, moves)) = g.chess.history.pop() {
         g.chess.pos = prev_pos;
         g.chess.last_move = prev_last;
         g.chess.status_msg = prev_msg;
         g.chess.selected = None;
         g.chess.finished = false;
-        let pop_n = if g.chess.ai_mode > 0 && g.chess.move_log.len() >= 2 { 2 } else { 1 };
-        for _ in 0..pop_n {
-            g.chess.move_log.pop();
-        }
-        return GameCommand::RedrawFull;
+        g.chess.move_log.truncate(moves);
+        return GameCommand::Redraw;
     }
     GameCommand::None
 }
@@ -1071,7 +1147,14 @@ pub fn chess_new(g: &mut GamesState) -> GameCommand {
 
 pub fn chess_cycle_mode(g: &mut GamesState) -> GameCommand {
     g.chess.ai_mode = (g.chess.ai_mode + 1) % 4;
-    g.chess.status_msg = format!("Switched to {}", g.chess.mode_label());
+    g.chess.selected = None;
+    if !g.chess.finished {
+        g.chess.status_msg = if g.chess.ai_mode > 0 && g.chess.pos.turn == ChessColor::Black {
+            "Black is next. Tap the board and the AI will move.".to_string()
+        } else {
+            format!("Switched to {}", g.chess.mode_label())
+        };
+    }
     GameCommand::Redraw
 }
 
@@ -1119,7 +1202,7 @@ pub fn draw_chess(g: &mut GamesState, canvas: &mut Canvas, fonts: &Fonts, w: i32
             let is_target = targets.contains(&(r, c));
 
             let bg = if is_sel {
-                DARK_GRAY
+                MID_GRAY
             } else if dark {
                 RULE_GRAY
             } else {
@@ -1136,16 +1219,20 @@ pub fn draw_chess(g: &mut GamesState, canvas: &mut Canvas, fonts: &Fonts, w: i32
             // Algebraic labels along outer edge
             if disp_c == 0 {
                 let rank_lbl = format!("{}", 8 - r);
-                fonts.draw_text(canvas, sx + 8, sy + 6, &rank_lbl, 22.0, true, if is_sel { WHITE } else { DARK_GRAY }, Some(30));
+                fonts.draw_text(canvas, sx + 8, sy + 6, &rank_lbl, 22.0, true, if is_sel { BLACK } else { DARK_GRAY }, Some(30));
             }
             if disp_r == 7 {
                 let file_lbl = ((b'a' + c as u8) as char).to_string();
-                fonts.draw_text(canvas, sx + sq - 24, sy + sq - 30, &file_lbl, 22.0, true, if is_sel { WHITE } else { DARK_GRAY }, Some(30));
+                fonts.draw_text(canvas, sx + sq - 24, sy + sq - 30, &file_lbl, 22.0, true, if is_sel { BLACK } else { DARK_GRAY }, Some(30));
             }
 
             if let Some(piece) = g.chess.pos.board[r][c] {
-                let glyph_col = if is_sel { WHITE } else { BLACK };
-                fonts.draw_centered(canvas, sx + sq / 2, sy + sq / 2, piece.glyph(), 126.0, false, glyph_col, Some(sq));
+                if piece.color == ChessColor::White {
+                    // The outline alone lets a gray square shine through: fill the piece first.
+                    let body = Piece { color: ChessColor::Black, ..piece };
+                    fonts.draw_centered(canvas, sx + sq / 2, sy + sq / 2, body.glyph(), 126.0, false, WHITE, Some(sq));
+                }
+                fonts.draw_centered(canvas, sx + sq / 2, sy + sq / 2, piece.glyph(), 126.0, false, BLACK, Some(sq));
             }
 
             if is_target {
@@ -1348,6 +1435,7 @@ pub fn undo_2048(g: &mut GamesState) -> GameCommand {
         g.g2048.grid = grid;
         g.g2048.score = score;
         g.g2048.game_over = false;
+        g.g2048.reached_2048 = grid.iter().flatten().any(|&v| v >= 2048);
         return GameCommand::Redraw;
     }
     GameCommand::None
@@ -1551,7 +1639,8 @@ pub fn mine_tap(g: &mut GamesState, r: usize, c: usize, force_flag: bool) -> Gam
     }
 
     if g.mines.flagged[id] {
-        return GameCommand::None;
+        g.mines.status_msg = "This square has a flag. Take it off in FLAG mode first.".to_string();
+        return GameCommand::Redraw;
     }
     if !g.mines.placed {
         g.mines.place_mines(r, c, &mut g.rng_state);
@@ -1674,6 +1763,7 @@ pub struct NonogramState {
     pub cells: Vec<u8>, // 0=empty, 1=filled, 2=marked X
     pub mark_x_mode: bool,
     pub solved: bool,
+    pub counted: bool,
     pub status_msg: String,
 }
 
@@ -1825,6 +1915,8 @@ fn compute_runs(bits: &[bool]) -> Vec<usize> {
     out
 }
 
+const NONO_HELP: &str = "Fill squares matching row & column run counts! Stylus eraser marks X.";
+
 impl NonogramState {
     pub fn new(idx: usize) -> Self {
         let list = builtin_nonograms();
@@ -1840,7 +1932,8 @@ impl NonogramState {
             cells: vec![0; n],
             mark_x_mode: false,
             solved: false,
-            status_msg: "Fill squares matching row & column run counts! Stylus eraser marks X.".to_string(),
+            counted: false,
+            status_msg: NONO_HELP.to_string(),
         }
     }
 
@@ -1897,9 +1990,15 @@ pub fn nono_tap(g: &mut GamesState, r: usize, c: usize, tool: Option<PenTool>) -
     }
     if g.nonogram.is_solved() {
         g.nonogram.solved = true;
-        g.stats.nonogram_won += 1;
         g.nonogram.status_msg = format!("Solved: {}!! Tap Next Art or Random.", g.nonogram.puzzle.title);
-        return GameCommand::StatsChanged;
+        if !std::mem::replace(&mut g.nonogram.counted, true) {
+            g.stats.nonogram_won += 1;
+            let idx = g.nonogram.idx;
+            if builtin_nonograms()[idx].title == g.nonogram.puzzle.title {
+                g.stats.nonogram_next = idx + 1;
+            }
+            return GameCommand::StatsChanged;
+        }
     }
     GameCommand::Redraw
 }
@@ -1912,6 +2011,7 @@ pub fn nono_toggle_mode(g: &mut GamesState) -> GameCommand {
 pub fn nono_clear(g: &mut GamesState) -> GameCommand {
     g.nonogram.cells.fill(0);
     g.nonogram.solved = false;
+    g.nonogram.status_msg = NONO_HELP.to_string();
     GameCommand::Redraw
 }
 

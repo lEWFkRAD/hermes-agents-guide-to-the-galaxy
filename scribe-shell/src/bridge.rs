@@ -204,6 +204,247 @@ pub struct FleetOpsSession {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TodayEvent {
+    #[serde(default)]
+    pub time: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TodayWeather {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub temp: String,
+    #[serde(default)]
+    pub short: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TodayThread {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub time: String,
+    #[serde(default)]
+    pub messages: usize,
+}
+
+/// A page an agent built that waits on the review desk.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TodayReview {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub time: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub version: u32,
+}
+
+impl TodayReview {
+    pub fn is_new(&self) -> bool {
+        self.state == "new"
+    }
+
+    /// "modesty" -> "Modesty"; an unnamed sender is "An agent".
+    pub fn sender(&self) -> String {
+        let mut chars = self.source.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => "An agent".to_string(),
+        }
+    }
+}
+
+/// One page on the Desk: `/api/review` on the bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct DeskItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, rename = "sessionTitle")]
+    pub session_title: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default, rename = "versionCount")]
+    pub version_count: u32,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub time: String,
+}
+
+impl DeskItem {
+    pub fn is_new(&self) -> bool {
+        self.state == "new"
+    }
+
+    pub fn is_answered(&self) -> bool {
+        self.state == "answered"
+    }
+
+    pub fn sender(&self) -> String {
+        let mut chars = self.source.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => "An agent".to_string(),
+        }
+    }
+
+    pub fn verdict_label(&self) -> &'static str {
+        match self.verdict.as_str() {
+            "approved" => "Approved",
+            "changes" => "Changes asked",
+            _ => "Replied",
+        }
+    }
+
+    /// The oldest draft the bridge still keeps.
+    pub fn oldest_kept(&self) -> u32 {
+        (self.version + 1).saturating_sub(self.version_count.max(1)).max(1)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct DeskList {
+    #[serde(default)]
+    pub items: Vec<DeskItem>,
+    #[serde(default, rename = "currentId")]
+    pub current_id: String,
+    #[serde(default)]
+    pub unread: usize,
+    #[serde(default)]
+    pub open: usize,
+}
+
+impl DeskList {
+    /// Stand-in desk for the simulator.
+    pub fn sample() -> Self {
+        let it = |id: &str, title: &str, source: &str, thread: &str, state: &str, version: u32, kept: u32, verdict: &str, time: &str| DeskItem {
+            id: id.into(), title: title.into(), source: source.into(), session_title: thread.into(), state: state.into(),
+            version, version_count: kept, verdict: verdict.into(), time: time.into(),
+        };
+        Self {
+            items: vec![
+                it("a", "Quarter-end forecast, second draft", "modesty", "Forecast for Dana", "new", 3, 3, "", "5:12 AM"),
+                it("c", "Installer release notes", "modesty", "Public release prep", "new", 1, 1, "", "4:48 AM"),
+                it("b", "Showcase page layout", "hermes", "Showcase step 6", "seen", 2, 2, "", "Yesterday"),
+                it("d", "Poster: three color sheets", "modesty", "Poster art", "seen", 1, 1, "", "Yesterday"),
+                it("e", "Desk concept for the Scribe", "modesty", "Archanum", "answered", 4, 4, "approved", "Dec 24"),
+                it("f", "Engine speed chart", "hermes", "Benchmarks", "answered", 1, 1, "replied", "Dec 24"),
+            ],
+            current_id: "a".into(),
+            unread: 2,
+            open: 4,
+        }
+    }
+}
+
+/// What `/api/review/open` answers with.
+pub struct DeskOpened {
+    pub page: LivePageMeta,
+    pub viewing: u32,
+    pub list: DeskList,
+}
+
+/// What Home and the sleep cover show: `/api/today` on the bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TodaySnapshot {
+    #[serde(default)]
+    pub date: String,
+    #[serde(default, rename = "dateLabel")]
+    pub date_label: String,
+    #[serde(default, rename = "tomorrowLabel")]
+    pub tomorrow_label: String,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub refreshing: bool,
+    #[serde(default, rename = "agentOk")]
+    pub agent_ok: bool,
+    #[serde(default)]
+    pub weather: Vec<TodayWeather>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub events: Vec<TodayEvent>,
+    #[serde(default)]
+    pub priorities: Vec<String>,
+    #[serde(default)]
+    pub waiting: Vec<String>,
+    #[serde(default)]
+    pub tomorrow: Vec<TodayEvent>,
+    #[serde(default)]
+    pub overnight: Vec<TodayThread>,
+    #[serde(default)]
+    pub reviews: Vec<TodayReview>,
+}
+
+impl TodaySnapshot {
+    /// Equal apart from the bridge's own progress flags.
+    pub fn same_content(&self, other: &TodaySnapshot) -> bool {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        a.stale = false;
+        a.refreshing = false;
+        b.stale = false;
+        b.refreshing = false;
+        a == b
+    }
+
+    /// Made-up day for the simulator screenshots.
+    pub fn sample() -> Self {
+        let ev = |time: &str, title: &str| TodayEvent { time: time.into(), title: title.into() };
+        let th = |title: &str, time: &str, messages: usize| TodayThread { title: title.into(), time: time.into(), messages };
+        Self {
+            date: String::new(),
+            date_label: "Friday, December 25".into(),
+            tomorrow_label: "Saturday, December 26".into(),
+            agent_ok: true,
+            weather: vec![TodayWeather { name: "Today".into(), temp: "54°F".into(), short: "Mostly sunny".into() }],
+            summary: "A quiet holiday. Two reviews are waiting, and the quarter-end forecast is due Monday.".into(),
+            events: vec![
+                ev("9:30 AM", "Family breakfast"),
+                ev("1:00 PM", "Call with Dana about the forecast"),
+                ev("6:00 PM", "Dinner with the neighbors"),
+            ],
+            priorities: vec![
+                "Read the draft forecast and mark it up".into(),
+                "Reply to the auditors about the Q3 trial balance".into(),
+                "Pick the outfit for the new character".into(),
+            ],
+            waiting: vec![
+                "Approve the installer release".into(),
+                "Decide the rule for site previews".into(),
+            ],
+            tomorrow: vec![ev("10:00 AM", "Review the week with Modesty"), ev("3:00 PM", "Dentist")],
+            overnight: vec![
+                th("Showcase step 6: first draft built", "5:12 AM", 14),
+                th("Nightly benchmark sweep finished", "3:40 AM", 9),
+                th("Morning edition printed", "5:30 AM", 3),
+            ],
+            reviews: vec![
+                TodayReview { id: "a".into(), title: "Quarter-end forecast, second draft".into(), source: "modesty".into(), time: "5:12 AM".into(), state: "new".into(), version: 2 },
+                TodayReview { id: "b".into(), title: "Showcase page layout".into(), source: "hermes".into(), time: "Yesterday".into(), state: "seen".into(), version: 1 },
+            ],
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[allow(dead_code)]
 pub struct FleetOpsSnapshot {
@@ -556,6 +797,24 @@ pub struct SheetsResp {
     pub error: String,
 }
 
+/// A page of which the bridge keeps a copy, and what it read there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptPage {
+    pub id: String,
+    #[serde(default)]
+    pub rev: String,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub text: Vec<KeptText>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptText {
+    pub y: i32,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaperAttachmentMeta {
     pub id: String,
@@ -589,7 +848,7 @@ pub struct PaperHostFile {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SendReply {
     #[serde(default)]
     pub ok: bool,
@@ -657,8 +916,60 @@ pub struct ArtSendResp {
     pub artwork: Option<ArtworkMeta>,
 }
 
+/// One style of the proofs that are being made from a sketch.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ArtProof {
+    pub style: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ArtRound {
+    pub round: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub proofs: Vec<ArtProof>,
+}
+
+/// What should happen to a picture: the cut-out around the spot, the spot in it, and the wish.
+pub struct ArtChange<'a> {
+    pub cut: &'a [u8],
+    /// Nothing means the whole picture.
+    pub mask: Option<&'a [u8]>,
+    /// The cut-out with the circle on it.
+    pub marked: Option<&'a [u8]>,
+    pub want: &'a str,
+    /// The owner drew into the picture.
+    pub marks: bool,
+    /// Where in the cut-out the spot is: "the middle", "the top left".
+    pub place: &'a str,
+}
+
+fn png_url(bytes: &[u8]) -> serde_json::Value {
+    json!(png_text(bytes))
+}
+
+pub fn png_text(bytes: &[u8]) -> String {
+    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 pub struct BridgeClient {
     active_base: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum PaperStreamEvent {
+    Status(String),
+    Ocr { text: String, mode: String },
+    Delta(String),
 }
 
 impl BridgeClient {
@@ -1223,8 +1534,9 @@ impl BridgeClient {
         png_bytes: Option<&[u8]>,
         intent: Option<&str>,
         live_rev: &str,
+        send_id: &str,
     ) -> Result<SendReply, String> {
-        self.send_note_with_origin(cfg, session_id, text, png_bytes, intent, live_rev, None)
+        self.send_note_with_origin(cfg, session_id, text, png_bytes, intent, live_rev, None, send_id)
     }
 
     pub fn send_note_with_origin(
@@ -1236,12 +1548,16 @@ impl BridgeClient {
         intent: Option<&str>,
         live_rev: &str,
         origin: Option<&LivePageOrigin>,
+        send_id: &str,
     ) -> Result<SendReply, String> {
         let is_live = matches!(intent, Some("build") | Some("redline") | Some("page-reply"))
             || origin.is_some_and(LivePageOrigin::is_present);
         let mut body = json!({
             "source": if is_live { "live-page" } else { "paper" }
         });
+        if !send_id.is_empty() {
+            body["sendId"] = json!(send_id);
+        }
         if !session_id.is_empty() {
             body["sessionId"] = json!(session_id);
         }
@@ -1274,6 +1590,186 @@ impl BridgeClient {
         Ok(reply)
     }
 
+    /// Streams a Paper note via NDJSON (`stream: "ndjson"`), invoking `on_event` for every live
+    /// status transition and text delta while returning the final `SendReply` when complete.
+    /// Gracefully falls back if an older bridge returns a single non-streaming JSON `SendReply`.
+    pub fn send_note_stream<F>(
+        &mut self,
+        cfg: &ShellConfig,
+        session_id: &str,
+        text: Option<&str>,
+        png_bytes: Option<&[u8]>,
+        intent: Option<&str>,
+        send_id: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut on_event: F,
+    ) -> Result<SendReply, String>
+    where
+        F: FnMut(PaperStreamEvent),
+    {
+        let mut body = json!({
+            "source": "paper",
+            "stream": "ndjson",
+            "sendId": send_id
+        });
+        if !session_id.is_empty() {
+            body["sessionId"] = json!(session_id);
+        }
+        if let Some(t) = text {
+            if !t.trim().is_empty() {
+                body["text"] = json!(t);
+            }
+        }
+        if let Some(bytes) = png_bytes {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            body["imageDataUrl"] = json!(format!("data:image/png;base64,{b64}"));
+        }
+        if let Some(i) = intent {
+            if !i.is_empty() {
+                body["intent"] = json!(i);
+            }
+        }
+
+        let base = self.resolve_base(cfg)?;
+        let url = format!("{base}/api/send");
+        let body_bytes = body.to_string().into_bytes();
+        let mut hdrs = vec![
+            ("accept", "application/x-ndjson, application/json"),
+            ("content-type", "application/json"),
+            ("x-diary-remote-key", cfg.effective_remote_key()),
+        ];
+        if let Some(agent) = cfg.active_agent_header() {
+            hdrs.push(("x-hermes-agent", agent));
+        }
+
+        let mut final_reply: Option<SendReply> = None;
+        let mut stream_err: Option<String> = None;
+        let mut streamed_text = String::new();
+        let mut meta_session_id = session_id.to_string();
+
+        let status = http::request_stream_lines(
+            "POST",
+            &url,
+            &hdrs,
+            Some(&body_bytes),
+            240,
+            cancel,
+            |line| {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+                    return;
+                };
+                if let Some(kind) = val.get("type").and_then(|v| v.as_str()) {
+                    match kind {
+                        "meta" => {
+                            if let Some(sid) = val.get("sessionId").and_then(|v| v.as_str()) {
+                                if !sid.is_empty() {
+                                    meta_session_id = sid.to_string();
+                                }
+                            }
+                        }
+                        "status" => {
+                            if let Some(msg) = val.get("text").and_then(|v| v.as_str()) {
+                                if !msg.trim().is_empty() {
+                                    on_event(PaperStreamEvent::Status(msg.trim().to_string()));
+                                }
+                            }
+                        }
+                        "ocr" => {
+                            let txt = val
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let mode = val
+                                .get("mode")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("text")
+                                .to_string();
+                            if !txt.is_empty() {
+                                on_event(PaperStreamEvent::Ocr { text: txt, mode });
+                            }
+                        }
+                        "delta" => {
+                            if let Some(chunk) = val.get("text").and_then(|v| v.as_str()) {
+                                if !chunk.is_empty() {
+                                    streamed_text.push_str(chunk);
+                                    on_event(PaperStreamEvent::Delta(chunk.to_string()));
+                                }
+                            }
+                        }
+                        "done" => {
+                            if let Ok(reply) = serde_json::from_value::<SendReply>(val) {
+                                final_reply = Some(reply);
+                            }
+                        }
+                        "error" => {
+                            let msg = val
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Send failed")
+                                .to_string();
+                            stream_err = Some(msg);
+                        }
+                        _ => {}
+                    }
+                } else if let Ok(reply) = serde_json::from_value::<SendReply>(val) {
+                    // Legacy non-streaming JSON SendReply fallback
+                    final_reply = Some(reply);
+                }
+            },
+        )
+        .map_err(|e| {
+            if e != "cancelled" {
+                self.active_base = None;
+            }
+            e
+        })?;
+
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+        if let Some(reply) = final_reply {
+            if !reply.ok {
+                return Err(if reply.error.is_empty() {
+                    format!("Send failed (HTTP {status})")
+                } else {
+                    reply.error
+                });
+            }
+            return Ok(reply);
+        }
+        if status >= 200 && status < 300 && !streamed_text.trim().is_empty() {
+            return Ok(SendReply {
+                ok: true,
+                text: streamed_text,
+                session_id: meta_session_id,
+                ..Default::default()
+            });
+        }
+        Err(format!("Empty stream response (HTTP {status})"))
+    }
+
+    /// Gives the bridge a copy of a page.
+    pub fn put_paper_page(&mut self, cfg: &ShellConfig, rev: &str, page: &crate::storage::PaperPage) -> Result<(), String> {
+        let val = self.call_json(cfg, "PUT", &format!("/api/paper/pages/{}", page.id), Some(&json!({ "rev": rev, "page": page })), 30)?;
+        Self::said_ok(&val)
+    }
+
+    /// The pages the bridge has a copy of, with what is written on them.
+    pub fn list_paper_pages(&mut self, cfg: &ShellConfig) -> Result<Vec<KeptPage>, String> {
+        let mut val = self.call_json(cfg, "GET", "/api/paper/pages", None, 15)?;
+        Self::said_ok(&val)?;
+        serde_json::from_value(val["pages"].take()).map_err(|e| e.to_string())
+    }
+
+    fn said_ok(val: &serde_json::Value) -> Result<(), String> {
+        if val["ok"] == true {
+            return Ok(());
+        }
+        Err(val["error"].as_str().unwrap_or("The bridge does not know this request").to_string())
+    }
+
     pub fn list_sessions(&mut self, cfg: &ShellConfig) -> Result<Vec<SessionSummary>, String> {
         let val = self.call_json(cfg, "GET", "/api/sessions", None, 10)?;
         let list = val.get("sessions").cloned().unwrap_or_else(|| json!([]));
@@ -1297,11 +1793,15 @@ impl BridgeClient {
     }
 
     pub fn art_download(&mut self, cfg: &ShellConfig, art_id: Option<&str>) -> Result<Vec<u8>, String> {
-        let base = self.resolve_base(cfg)?;
-        let path = match art_id {
+        self.download(cfg, &match art_id {
             Some(id) if !id.is_empty() => format!("/api/art/image?id={id}"),
             _ => "/api/art/image".to_string(),
-        };
+        })
+    }
+
+    /// Fetches one picture.
+    fn download(&mut self, cfg: &ShellConfig, path: &str) -> Result<Vec<u8>, String> {
+        let base = self.resolve_base(cfg)?;
         let url = format!("{base}{path}");
         let hdrs = [
             ("accept", "image/*"),
@@ -1314,9 +1814,78 @@ impl BridgeClient {
         Ok(resp.body)
     }
 
-    pub fn art_new(&mut self, cfg: &ShellConfig) -> Result<(), String> {
-        let _ = self.call_json(cfg, "POST", "/api/art/new", Some(&json!({})), 10)?;
-        Ok(())
+    /// A call to the Art screen's routes. An answer that says no becomes an error in words.
+    fn art_call(&mut self, cfg: &ShellConfig, method: &str, path: &str, body: Option<serde_json::Value>, timeout: u64) -> Result<serde_json::Value, String> {
+        let val = self.call_json(cfg, method, path, body.as_ref(), timeout)?;
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(val);
+        }
+        Err(val.get("error").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).unwrap_or("The bridge did not understand this").to_string())
+    }
+
+    /// A call to the Story screen's routes.
+    pub fn story_call(&mut self, cfg: &ShellConfig, method: &str, path: &str, body: Option<serde_json::Value>, timeout: u64) -> Result<serde_json::Value, String> {
+        self.art_call(cfg, method, path, body, timeout)
+    }
+
+    pub fn story_picture(&mut self, cfg: &ShellConfig, path: &str) -> Result<Vec<u8>, String> {
+        self.download(cfg, path)
+    }
+
+    pub fn art_proofs_start(&mut self, cfg: &ShellConfig, sketch: Option<&[u8]>, say: &str, first: &str) -> Result<ArtRound, String> {
+        let mut body = json!({ "say": say, "first": first });
+        if let Some(png) = sketch {
+            body["sketchDataUrl"] = png_url(png);
+        }
+        let val = self.art_call(cfg, "POST", "/api/art/proofs", Some(body), 30)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn art_proofs(&mut self, cfg: &ShellConfig, round: &str) -> Result<ArtRound, String> {
+        let val = self.art_call(cfg, "GET", &format!("/api/art/proofs?round={round}"), None, 10)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn art_proofs_stop(&mut self, cfg: &ShellConfig, round: &str) {
+        let _ = self.art_call(cfg, "POST", "/api/art/proofs/stop", Some(json!({ "round": round })), 10);
+    }
+
+    pub fn art_proof(&mut self, cfg: &ShellConfig, round: &str, style: &str) -> Result<Vec<u8>, String> {
+        self.download(cfg, &format!("/api/art/proof?round={round}&style={style}"))
+    }
+
+    /// Puts an opened proof into the gallery.
+    pub fn art_keep(&mut self, cfg: &ShellConfig, round: &str, style: &str) -> Result<ArtworkMeta, String> {
+        let val = self.art_call(cfg, "POST", "/api/art/keep", Some(json!({ "round": round, "style": style })), 30)?;
+        serde_json::from_value(val.get("artwork").cloned().unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    /// Reads handwriting from a picture of it.
+    pub fn art_read(&mut self, cfg: &ShellConfig, note: &[u8]) -> Result<String, String> {
+        let val = self.art_call(cfg, "POST", "/api/art/read", Some(json!({ "noteDataUrl": png_url(note) })), 60)?;
+        Ok(val.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string())
+    }
+
+    /// Changes a cut-out of the picture. Returns the new cut-out.
+    pub fn art_change(&mut self, cfg: &ShellConfig, change: &ArtChange) -> Result<Vec<u8>, String> {
+        let mut body = json!({ "cutDataUrl": png_url(change.cut), "want": change.want, "marks": change.marks, "whole": change.mask.is_none(), "place": change.place });
+        if let Some(mask) = change.mask {
+            body["maskDataUrl"] = png_url(mask);
+        }
+        if let Some(marked) = change.marked {
+            body["markedDataUrl"] = png_url(marked);
+        }
+        let val = self.art_call(cfg, "POST", "/api/art/change", Some(body), 170)?;
+        let url = val.get("cutDataUrl").and_then(|v| v.as_str()).unwrap_or("");
+        let b64 = url.split_once("base64,").map(|(_, b)| b).unwrap_or("");
+        base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())
+    }
+
+    /// Puts a finished page into the gallery.
+    pub fn art_page(&mut self, cfg: &ShellConfig, page: &[u8], title: &str) -> Result<ArtworkMeta, String> {
+        let body = json!({ "pageDataUrl": png_url(page), "title": title, "prompt": title });
+        let val = self.art_call(cfg, "POST", "/api/art/page", Some(body), 60)?;
+        serde_json::from_value(val.get("artwork").cloned().unwrap_or_default()).map_err(|e| e.to_string())
     }
 
     pub fn art_select(&mut self, cfg: &ShellConfig, id: &str) -> Result<ArtworkMeta, String> {
@@ -1432,6 +2001,50 @@ impl BridgeClient {
 
     // ---- Fleet Ops Mission Control ----------------------------------------
 
+    /// Puts a desk page on the Live Page and marks it seen.
+    pub fn review_open(&mut self, cfg: &ShellConfig, id: &str, version: Option<u32>) -> Result<DeskOpened, String> {
+        let mut body = json!({ "id": id });
+        if let Some(v) = version {
+            body["version"] = json!(v);
+        }
+        let val = self.call_json(cfg, "POST", "/api/review/open", Some(&body), 30)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Could not open the page").to_string());
+        }
+        let page = serde_json::from_value(val.get("page").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
+        let viewing = val.get("viewing").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let list = serde_json::from_value(val).map_err(|e| e.to_string())?;
+        Ok(DeskOpened { page, viewing, list })
+    }
+
+    fn desk_call(&mut self, cfg: &ShellConfig, method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<DeskList, String> {
+        let val = self.call_json(cfg, method, path, body, 10)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("The desk did not answer").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn desk_list(&mut self, cfg: &ShellConfig) -> Result<DeskList, String> {
+        self.desk_call(cfg, "GET", "/api/review", None)
+    }
+
+    pub fn review_verdict(&mut self, cfg: &ShellConfig, id: &str, verdict: &str) -> Result<DeskList, String> {
+        self.desk_call(cfg, "POST", "/api/review/verdict", Some(&json!({ "id": id, "verdict": verdict })))
+    }
+
+    pub fn review_dismiss(&mut self, cfg: &ShellConfig, id: &str) -> Result<DeskList, String> {
+        self.desk_call(cfg, "POST", "/api/review/dismiss", Some(&json!({ "id": id })))
+    }
+
+    pub fn today_snapshot(&mut self, cfg: &ShellConfig) -> Result<TodaySnapshot, String> {
+        let val = self.call_json(cfg, "GET", "/api/today", None, 8)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("Today failed").to_string());
+        }
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
     pub fn fleet_ops_snapshot(&mut self, cfg: &ShellConfig) -> Result<FleetOpsSnapshot, String> {
         let val = self.call_json(cfg, "GET", "/api/fleet/ops", None, 15)?;
         if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -1459,6 +2072,13 @@ impl BridgeClient {
     }
 
     // ---- Games AI Generator (Connections & Mini Crossword) ----------------
+
+    /// Words about a topic, and a title for them.
+    pub fn games_words(&mut self, cfg: &ShellConfig, topic: &str) -> Result<(String, Vec<String>), String> {
+        let val = self.art_call(cfg, "POST", "/api/games/words", Some(json!({ "topic": topic })), 60)?;
+        let words = serde_json::from_value(val.get("words").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
+        Ok((val["title"].as_str().unwrap_or(topic).to_string(), words))
+    }
 
     pub fn games_generate_connections(
         &mut self,

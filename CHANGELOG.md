@@ -14,6 +14,13 @@ Physical acceptance remains pending for stock Kindle sleep/wake, airplane-mode r
 
 ### Added
 
+- **Archanum, the named release of the native Scribe OS** — new Today home and live sleep screen, one look on every screen, and an [install guide](docs/ARCHANUM.md).
+- **Pages (`lib/paper-pages.mjs`)** — an overview of all pages, a search in the handwriting, a copy on the bridge, and offline notes that are answered in their place.
+- **The Desk (`lib/review-desk.mjs`)** — pages from agents are kept with their drafts and wait for a verdict. It replaces the Builder screen.
+- **Art (`lib/art-proofs.mjs`, `scribe-shell/src/ink.rs`)** — real drawing tools, four proofs of a sketch, and changing only what is circled.
+- **Story Adventure (`lib/story*.mjs`)** — illustrated stories with choices, drawn answers and dice.
+- **More games** — Spelling Bee, Word Search, Hangman, Checkers, Reversi, Dots and Boxes, Battleship, Solitaire, and Draw and Guess.
+- **Streaming answers on Paper** — words appear while the agent is still writing.
 - **Multi-Page Site Review Studio & CLI (`/review`, `lib/site-review.mjs`, `public/review.*`, `scripts/scribe-review/`)** — Capture every route of a website via Playwright into Kindle Scribe-proportioned (`1488x1984`) e-ink markup sheets and a bookmarked write-on PDF; annotate across pages with auto-saved per-page ink; submit crimson redline composites, optional vision OCR readings, and `EDITS.md` + `edits.json` bundles straight back to the target workspace.
 - **Native Rust Scribe OS (`scribe-shell/`)** — Direct Linux `/dev/fb0` e-ink workstation featuring Paper, Builder, Art Studio, Morning Newspaper, Executive Daily Agenda, Sheets, Reader, Manga, Remote Desktop, Games, Fleet Ops, PIN lock, palm rejection, and Air-Gap mode.
 - **KOReader Lua Plugin Suite (`koreader/`)** — Native `hermes-deck`, `notebook`, and `artstudio` plugins with offline Lua regression tests.
@@ -24,6 +31,8 @@ Physical acceptance remains pending for stock Kindle sleep/wake, airplane-mode r
 
 ### Changed
 
+- The handwriting font for quotes is now Courgette (SIL OFL). Licence texts for all bundled fonts and word lists ship with the source.
+- Page copies go to the primary bridge when no second one is set up.
 - Overhauled `README.md`, `scribe-shell/README.md`, `docs/USER_GUIDE.md`, and `site/index.html` to document all current surfaces, studios, environment variables, and Site Review workflows.
 - Kindle plugin resolves the active profile through the public
   `hermes_constants` helpers instead of `hermes_cli.profiles`, declares
