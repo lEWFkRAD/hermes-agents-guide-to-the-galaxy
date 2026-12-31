@@ -55,10 +55,12 @@ current commit is affected by a security advisory, and before each release.
 The reviewed Hermes commit pins `PyJWT[crypto]==2.13.0`, which has known
 advisories fixed in 2.14.0 and 2.15.0 (PYSEC-2026-4140 through 4152). The
 Kindle adapter does not use PyJWT. CI installs `PyJWT[crypto]==2.15.0` after
-Hermes, so the installed environment audits clean without any ignore list. pip
+Hermes, so the installed environment audits clean apart from the exception below. pip
 reports the version conflict with the Hermes pin; that is expected. Drop the
 override when a reviewed Hermes pin ships PyJWT 2.14.0 or newer.
 
 The former CI-only `cryptography` exceptions (PYSEC-2026-3552/3553/3554)
 expired on 2026-09-10 and are retired: this Hermes commit ships
-`cryptography` 50.0.1. Neither CI nor Release ignores any advisory.
+`cryptography` 50.0.1. Release ignores no advisory. CI ignores
+only CVE-2026-137940 (Pillow `ImageMath`, not used here, no fixed version
+released yet), and only until 2027-01-09.
