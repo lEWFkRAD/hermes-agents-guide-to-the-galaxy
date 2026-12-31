@@ -1,5 +1,5 @@
 #!/bin/sh
-# Name: Hermes OS
+# Name: Archanum
 # Author: Hermes
 # DontUseFBInk
 

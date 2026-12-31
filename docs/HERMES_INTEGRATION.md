@@ -21,7 +21,7 @@ From the repository root:
 ```text
 git clone --no-checkout https://github.com/NousResearch/hermes-agent.git .hermes-agent
 git -C .hermes-agent checkout --detach fdcae6debac4ad33adc449a4263433b389b563ef
-python -m pip install --upgrade pip==26.2.1
+python -m pip install --upgrade pip==26.2.2
 python -m pip install --requirement requirements-dev.txt
 python -m pip install -e .hermes-agent
 ```

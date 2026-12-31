@@ -70,6 +70,9 @@ test("games-ai parses valid Connections and Mini Crossword JSON blocks", () => {
   const conn = parseGeneratedConnections(connRaw);
   assert.equal(conn.title, "Orbit");
   assert.equal(conn.groups.length, 4);
+  for (const empty of ["", "Category 1", "GROUP 1", "What these 4 share"]) {
+    assert.throws(() => parseGeneratedConnections(connRaw.replace('"G1"', JSON.stringify(empty))), /no real name/);
+  }
 
   const crossRaw = '```json\n{"title":"Mini","grid":["#SPY#","ATLAS","REACH","CACHE","#MET#"],'
     + '"across":[{"num":1,"clue":"Agent"}],"down":[{"num":1,"clue":"Vapor"}]}\n```';
