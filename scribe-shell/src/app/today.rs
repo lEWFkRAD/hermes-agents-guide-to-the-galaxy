@@ -507,7 +507,9 @@ impl App {
                     break;
                 }
                 canvas.stroke_rect(Rect::new(left_x + 2, ly + 10, 30, 30), 3, BLACK);
-                ly = self.draw_serif_block(canvas, left_x + 54, ly, col_w - 54, item, 36.0, SERIF, BLACK, 48, 2) + 16;
+                let top = ly;
+                ly = self.draw_serif_block(canvas, left_x + 54, ly, col_w - 100, item, 36.0, SERIF, BLACK, 48, 2) + 16;
+                self.draw_talk_key(canvas, Rect::new(left_x, top - 8, col_w, ly - top), item, "To do");
             }
         }
 
@@ -576,7 +578,9 @@ impl App {
                 break;
             }
             canvas.fill_circle(right_x + 10, ry + 26, 7, BLACK);
-            ry = self.draw_serif_block(canvas, right_x + 40, ry, col_w - 40, item, 36.0, SERIF, BLACK, 48, 2) + 16;
+            let top = ry;
+            ry = self.draw_serif_block(canvas, right_x + 40, ry, col_w - 86, item, 36.0, SERIF, BLACK, 48, 2) + 16;
+            self.draw_talk_key(canvas, Rect::new(right_x, top - 8, col_w, ry - top), item, "Waiting on you");
         }
         if queued == 0 && waiting.is_empty() {
             self.fonts.draw_serif(canvas, right_x, ry, "Nothing is waiting on you.", 36.0, SERIF_ITALIC, DARK_GRAY, Some(col_w));
@@ -642,6 +646,47 @@ impl App {
                 self.draw_button(canvas, right_r, "Sync Now", true, BtnAction::SyncOutbox);
             }
         }
+    }
+
+    /// Makes a line of the page something to tap: a small arrow at its end, and the whole row as the key.
+    fn draw_talk_key(&mut self, canvas: &mut Canvas, row: Rect, item: &str, list: &'static str) {
+        let (x, y) = (row.x + row.w - 22, row.y + 32);
+        for i in 0..12 {
+            canvas.fill_rect(Rect::new(x + i, y - 12 + i, 3, 3), DARK_GRAY);
+            canvas.fill_rect(Rect::new(x + i, y + 12 - i, 3, 3), DARK_GRAY);
+        }
+        self.buttons.push(HitButton { rect: row, action: BtnAction::Discuss(item.to_string(), list) });
+    }
+
+    /// Opens a conversation about one line of the page, on a paper page of its own. The agent looks it up and
+    /// begins; the owner goes on with the pen. The same line tapped again goes back to that page.
+    pub(super) fn discuss(&mut self, item: String, list: &'static str, display: &mut Display) {
+        self.sync_current_paper_page();
+        if let Some(idx) = self.paper_pages.iter().rposition(|p| p.title == item && !p.is_blank()) {
+            self.load_paper_page(idx);
+            self.screen = Screen::Paper;
+            self.render(display, Waveform::Gl16);
+            return;
+        }
+        if self.pending_paper_job.is_some() {
+            self.set_toast("An answer is still on its way. Tap again when it is there.");
+            self.render(display, Waveform::Du);
+            return;
+        }
+        self.start_new_paper(display);
+        let top = self.paper_content_bottom_world_y(self.canvas_rect) + 40;
+        self.paper_replies.push(PaperReply { text: item.clone(), start_y: top, host: "You".to_string(), ..Default::default() });
+        if let Some(page) = self.paper_pages.get_mut(self.paper_page_idx) {
+            page.title = item.clone();
+        }
+        self.sync_current_paper_page();
+        self.store.save_paper_pages(&mut self.paper_pages);
+        let ask = format!(
+            "Let's talk about this line from my Today page, under \"{list}\": \"{item}\"\n\n\
+             First look up what you know about it. Then tell me in a few short lines what it is about, what is still open and what you suggest as the next step, \
+             and ask me the one thing you need from me. We are only talking: do not send, change, delete or decide anything until I say so."
+        );
+        self.send_paper_payload(Some(&ask), None, false, None, display);
     }
 
     // ---- Sleep cover --------------------------------------------------

@@ -301,6 +301,8 @@ struct HitButton {
 enum BtnAction {
     GoHome,
     RefreshToday,
+    /// A line of the Today page, and the heading it stands under.
+    Discuss(String, &'static str),
     OpenReview(String),
     OpenDesk,
     DeskRefresh,
@@ -1106,6 +1108,10 @@ impl App {
     // ---- Rendering --------------------------------------------------------
 
     pub fn render(&mut self, display: &mut Display, waveform: Waveform) {
+        // The cover stays while the Kindle sleeps: a page on top of it looks awake and answers no touch. Waking draws the screen.
+        if self.sleeping {
+            return;
+        }
         // Black and white only would wipe the ruled lines and the gray strips off the page.
         let waveform = if matches!(waveform, Waveform::Du) && self.on_pages() && self.keyboard.is_none() { Waveform::Gl16 } else { waveform };
         self.compose(display);
@@ -2686,6 +2692,14 @@ impl App {
             if reply.text.trim().is_empty() {
                 if !reply.waiting.is_empty() {
                     self.draw_waiting_answer(canvas, crect, reply);
+                } else if is_live && r_idx > 0 && self.paper_pages.get(self.paper_page_idx).is_some_and(|p| p.title == replies[r_idx - 1].text) {
+                    // A talk about a line of the Today page: looking it up takes a while, and an empty page looks dead.
+                    let (x, y) = view.world_to_screen(crect, text_x_world, reply.start_y.max(80));
+                    if y >= crect.y && y + 60 < safe_bottom {
+                        let (left, _) = view.world_to_screen(crect, 42, 0);
+                        canvas.fill_rect(Rect::new(left.max(0), y - 6, crect.w - 2 * left.max(0), 74), WHITE);
+                        self.fonts.draw_text(canvas, x, y, &format!("{} is looking this up…", reply.host), h1_sz, true, BLACK, Some(crect.w - x - 64));
+                    }
                 }
                 continue;
             }
@@ -6503,6 +6517,7 @@ impl App {
             BtnAction::OpenManga => self.open_manga(display),
             BtnAction::OpenNewspaper => self.open_newspaper(display),
             BtnAction::OpenFleetOps => self.open_fleet_ops(display),
+            BtnAction::Discuss(item, list) => self.discuss(item, list, display),
             BtnAction::OpenReview(id) => self.open_review(&id, display),
             BtnAction::OpenDesk => self.open_desk(display),
             BtnAction::DeskRefresh => {

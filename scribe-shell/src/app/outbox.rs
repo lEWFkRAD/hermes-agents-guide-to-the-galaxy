@@ -406,6 +406,84 @@ mod tests {
     const LONG: &str = "{\"ok\":true,\"sessionId\":\"my3essvr-abc\",\"text\":\"One.\\n\\nTwo.\\n\\nThree.\\n\\nFour.\\n\\nFive.\"}";
 
     #[test]
+    fn a_line_on_the_today_page_opens_a_talk_about_it_once() {
+        let (port, asked) = small_bridge(LONG);
+        let cfg = ShellConfig { active_host: "modesty".into(), onyx_bridge_url: format!("http://127.0.0.1:{port}"), notebook_session_id: "older-talk".into(), ..Default::default() };
+        let (mut app, mut display, dir) = shell("talk", cfg);
+        app.today = Some(crate::bridge::TodaySnapshot { date: String::new(), ..crate::bridge::TodaySnapshot::sample() });
+        let today = app.today.clone().unwrap();
+        let home = |app: &mut App, display: &mut Display| {
+            app.screen = Screen::Home;
+            app.last_tap_at = None; // the guard against double taps
+            app.render(display, Waveform::Gl16);
+            app.buttons.iter().filter_map(|b| matches!(&b.action, BtnAction::Discuss(..)).then(|| (b.rect, b.action.clone()))).collect::<Vec<_>>()
+        };
+        let rows = home(&mut app, &mut display);
+        assert!(!today.priorities.is_empty() && !today.waiting.is_empty(), "the sample has both lists");
+        assert_eq!(rows.len(), today.priorities.len().min(5) + today.waiting.len().min(4), "every line of both lists");
+        let sends = |asked: &Arc<Mutex<Vec<(String, String)>>>| asked.lock().unwrap().iter().filter(|a| a.0.contains("/api/send")).map(|a| a.1.clone()).collect::<Vec<_>>();
+
+        let pages = app.paper_pages.len();
+        for (n, (row, action)) in [rows[0].clone(), rows[rows.len() - 1].clone()].into_iter().enumerate() {
+            home(&mut app, &mut display);
+            app.handle_tap(row.x + row.w / 2, row.y + row.h / 2, &mut display);
+            run_until(&mut app, &mut display, |app| app.pending_paper_job.is_none());
+            let BtnAction::Discuss(item, list) = action else { unreachable!() };
+            assert!(app.screen == Screen::Paper);
+            assert_eq!((app.paper_replies[0].host.as_str(), &app.paper_replies[0].text), ("You", &item));
+            assert!(app.paper_replies[1].text.starts_with("One."), "the answer is under it");
+            let sent = sends(&asked);
+            assert_eq!(sent.len(), n + 1);
+            assert!(sent[n].contains(&item) && sent[n].contains(list) && sent[n].contains("do not send, change, delete or decide"));
+            assert!(!sent[n].contains("older-talk"), "a talk of its own");
+        }
+        assert_eq!(app.paper_pages.len(), pages + 2);
+
+        home(&mut app, &mut display);
+        app.handle_tap(rows[0].0.x + 20, rows[0].0.y + 20, &mut display);
+        assert_eq!((app.paper_pages.len(), sends(&asked).len()), (pages + 2, 2), "tapped again it goes back to the same page");
+        assert_eq!(app.paper_replies[0].text, today.priorities[0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_talk_says_at_once_that_it_is_being_looked_up() {
+        let (port, _) = small_bridge(LONG);
+        let cfg = ShellConfig { active_host: "modesty".into(), onyx_bridge_url: format!("http://127.0.0.1:{port}"), ..Default::default() };
+        let (mut app, mut display, dir) = shell("lookup", cfg);
+        app.discuss("Water the plants".into(), "To do", &mut display);
+        let dark = |display: &Display, app: &App| {
+            let (_, y) = app.paper_view.world_to_screen(app.canvas_rect, 0, app.paper_replies[1].start_y);
+            (y..y + 60).flat_map(|y| (100..900).map(move |x| (x, y))).filter(|(x, y)| display.panel.pixels[*y as usize * display.panel.width + *x as usize] == BLACK).count()
+        };
+        assert!(app.pending_paper_job.is_some() && app.paper_replies[1].text.is_empty());
+        assert!(dark(&display, &app) > 2000, "large words where the answer will stand, already on the panel");
+        run_until(&mut app, &mut display, |app| app.pending_paper_job.is_none());
+        let after = display.panel.pixels.clone();
+        app.render(&mut display, Waveform::Gl16);
+        assert!(after == display.panel.pixels, "nothing of it stays behind");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_answer_that_comes_during_sleep_leaves_the_cover_alone() {
+        let (port, _) = small_bridge(LONG);
+        let cfg = ShellConfig { active_host: "modesty".into(), onyx_bridge_url: format!("http://127.0.0.1:{port}"), ..Default::default() };
+        let (mut app, mut display, dir) = shell("asleep", cfg);
+        app.discuss("Water the plants".into(), "To do", &mut display);
+        app.sleeping = true;
+        app.draw_sleep_cover(&mut display);
+        let cover = display.panel.pixels.clone();
+        run_until(&mut app, &mut display, |app| app.pending_paper_job.is_none());
+        assert!(app.paper_replies[1].text.starts_with("One."), "the answer is kept");
+        assert!(cover == display.panel.pixels, "the cover is still there");
+        app.sleeping = false;
+        app.render(&mut display, Waveform::Gl16);
+        assert!(cover != display.panel.pixels);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_note_from_offline_is_answered_in_its_place_by_the_agent_it_was_for() {
         let (port, asked) = small_bridge(LONG);
         let cfg = ShellConfig {

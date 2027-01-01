@@ -1202,13 +1202,13 @@ async function postDirectOcrCompletion({ systemPrompt, userPrompt, imageDataUrl,
 }
 
 /** One short answer about a picture from the vision model. Empty when none is set up. */
-async function lookAtPicture(png, question) {
+async function lookAtPicture(png, question, { maxTokens = 80 } = {}) {
   if (!directOcrEndpoint) return "";
   const { raw } = await postDirectOcrCompletion({
     systemPrompt: "You look at drawings and answer in one short line, without a preamble.",
     userPrompt: question,
     imageDataUrl: `data:image/png;base64,${png.toString("base64")}`,
-    maxTokens: 80,
+    maxTokens,
     timeoutMs: 12_000
   });
   return raw.split("\n")[0].trim();
@@ -3967,7 +3967,8 @@ async function handleArtProofs(req, res, url) {
         marked: body.markedDataUrl ? image("markedDataUrl") : null,
         want: body.want,
         marks: body.marks === true,
-        place: String(body.place || "")
+        place: String(body.place || ""),
+        title: String(body.title || "")
       });
       return ok({ order, cutDataUrl: `data:image/png;base64,${picture.toString("base64")}` });
     }
