@@ -4,7 +4,7 @@ Archanum is the native Rust e-ink workstation (`hermes-shell`) for the jailbroke
 
 ## Included Workstations
 
-- **Home & Fleet Switcher** — Minimal e-ink launcher with bridge health telemetry, multi-host agent switcher (Hermes hosts, Modesty/Barbatos, and discovered fleet peers), and quick status banner.
+- **Home & Fleet Switcher** — Minimal e-ink launcher with bridge health telemetry, multi-host agent switcher (Hermes hosts, Modesty/Barbatos, and discovered fleet peers), and quick status banner. A tap on a to-do or on something that waits on you opens a talk about it.
 - **Hermes Paper** — Flowing stylus notebook with ruled/blank modes, fast OCR-to-text, inline image/PDF/document cards, on-screen keyboard fallback, and continuous threads.
 - **All pages** — Every page at a glance and a search in what is written on them.
 - **The Desk** — Pages your agents build, with their drafts: mark up, ask, approve, and a sketch page to start one of your own.

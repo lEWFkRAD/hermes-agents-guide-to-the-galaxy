@@ -21,7 +21,7 @@ Archanum turns a jailbroken Kindle Scribe into a pen-and-paper desk for your own
 - **Story Adventure.** A book with pictures that listens: choose, write or draw what you do, and roll the die.
 - **18 games**, from chess and sudoku to Draw and Guess.
 - **The Desk.** Pages your agents build wait here for your pen: mark up, ask, approve.
-- **Today and the sleep screen** show your day while the Kindle rests.
+- **Today and the sleep screen** show your day while the Kindle rests. Tap a to-do, or something that waits on you, and talk it over with your agent.
 
 **[Install Archanum](docs/ARCHANUM.md)** · [Download for Kindle Scribe](https://github.com/lEWFkRAD/hermes-agents-guide-to-the-galaxy/releases)
 

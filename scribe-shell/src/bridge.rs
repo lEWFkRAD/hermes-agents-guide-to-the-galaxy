@@ -951,6 +951,8 @@ pub struct ArtChange<'a> {
     pub marks: bool,
     /// Where in the cut-out the spot is: "the middle", "the top left".
     pub place: &'a str,
+    /// The title of the whole picture. It names what it shows and its style: "Cat at a window, ink".
+    pub title: &'a str,
 }
 
 fn png_url(bytes: &[u8]) -> serde_json::Value {
@@ -1868,7 +1870,7 @@ impl BridgeClient {
 
     /// Changes a cut-out of the picture. Returns the new cut-out.
     pub fn art_change(&mut self, cfg: &ShellConfig, change: &ArtChange) -> Result<Vec<u8>, String> {
-        let mut body = json!({ "cutDataUrl": png_url(change.cut), "want": change.want, "marks": change.marks, "whole": change.mask.is_none(), "place": change.place });
+        let mut body = json!({ "cutDataUrl": png_url(change.cut), "want": change.want, "marks": change.marks, "whole": change.mask.is_none(), "place": change.place, "title": change.title });
         if let Some(mask) = change.mask {
             body["maskDataUrl"] = png_url(mask);
         }

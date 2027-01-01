@@ -551,6 +551,7 @@ struct ChangeJob {
     rings: Vec<Note>,
     drawn: Option<Canvas>,
     want: String,
+    title: String,
     /// What was drawn, black on the faded picture, so that it can be told what it is.
     pale: Option<Canvas>,
 }
@@ -561,7 +562,7 @@ impl ChangeJob {
         let marks = self.drawn.is_some();
         if self.rings.is_empty() && !marks {
             let cut = self.art.resized(SENT.0, SENT.1).encode_png()?;
-            let new = client.art_change(cfg, &ArtChange { cut: &cut, mask: None, marked: None, want: &self.want, marks, place: "" })?;
+            let new = client.art_change(cfg, &ArtChange { cut: &cut, mask: None, marked: None, want: &self.want, marks, place: "", title: &self.title })?;
             return Ok(Canvas::decode_image(&new)?.resized(SHEET_W as usize, SHEET_H as usize));
         }
         let mut mask = self.drawn.unwrap_or_else(|| {
@@ -589,7 +590,7 @@ impl ChangeJob {
         });
         let marked = marked.map(|m| m.encode_png()).transpose()?;
         let (cut, mask) = (cut.encode_png()?, mask.crop(area).encode_mask()?);
-        let new = client.art_change(cfg, &ArtChange { cut: &cut, mask: Some(&mask), marked: marked.as_deref(), want: &self.want, marks, place: place_in(area, spot) })?;
+        let new = client.art_change(cfg, &ArtChange { cut: &cut, mask: Some(&mask), marked: marked.as_deref(), want: &self.want, marks, place: place_in(area, spot), title: &self.title })?;
         let new = Canvas::decode_image(&new)?;
         if (new.width as i32, new.height as i32) != (area.w, area.h) {
             return Err("The changed part came back in another size".to_string());
@@ -1791,7 +1792,7 @@ impl App {
         self.art.wish_seen = true;
         self.art.word = None;
         self.art_repaint(self.canvas_rect, display);
-        let job = ChangeJob { art, rings, drawn, pale, want };
+        let job = ChangeJob { art, rings, drawn, pale, want, title: self.art.full.title.clone() };
         self.art_beside(move |client, cfg, tx| {
             let _ = tx.send(ArtMsg::Changed(asked, job.run(client, cfg)));
         });

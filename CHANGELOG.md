@@ -21,6 +21,7 @@ Physical acceptance remains pending for stock Kindle sleep/wake, airplane-mode r
 - **Story Adventure (`lib/story*.mjs`)** — illustrated stories with choices, drawn answers and dice.
 - **More games** — Spelling Bee, Word Search, Hangman, Checkers, Reversi, Dots and Boxes, Battleship, Solitaire, and Draw and Guess.
 - **Streaming answers on Paper** — words appear while the agent is still writing.
+- **Talk about a line of the Today page** — a tap on a line under To do or Waiting on you opens a paper page of its own. The agent looks the line up, says what is open and asks one question. The same line tapped again goes back to that page.
 - **Multi-Page Site Review Studio & CLI (`/review`, `lib/site-review.mjs`, `public/review.*`, `scripts/scribe-review/`)** — Capture every route of a website via Playwright into Kindle Scribe-proportioned (`1488x1984`) e-ink markup sheets and a bookmarked write-on PDF; annotate across pages with auto-saved per-page ink; submit crimson redline composites, optional vision OCR readings, and `EDITS.md` + `edits.json` bundles straight back to the target workspace.
 - **Native Rust Scribe OS (`scribe-shell/`)** — Direct Linux `/dev/fb0` e-ink workstation featuring Paper, Builder, Art Studio, Morning Newspaper, Executive Daily Agenda, Sheets, Reader, Manga, Remote Desktop, Games, Fleet Ops, PIN lock, palm rejection, and Air-Gap mode.
 - **KOReader Lua Plugin Suite (`koreader/`)** — Native `hermes-deck`, `notebook`, and `artstudio` plugins with offline Lua regression tests.
@@ -31,6 +32,8 @@ Physical acceptance remains pending for stock Kindle sleep/wake, airplane-mode r
 
 ### Changed
 
+- **Changing a circled spot (`lib/art-proofs.mjs`)** — the picture service is told which finished picture it edits, its style, and the size and place of the new part. A circle and words written with a drawing tool count as a note and are taken out of the picture again.
+- An answer that arrives while the Kindle sleeps no longer covers the sleep screen.
 - The handwriting font for quotes is now Courgette (SIL OFL). Licence texts for all bundled fonts and word lists ship with the source.
 - Page copies go to the primary bridge when no second one is set up.
 - Overhauled `README.md`, `scribe-shell/README.md`, `docs/USER_GUIDE.md`, and `site/index.html` to document all current surfaces, studios, environment variables, and Site Review workflows.
